@@ -4,6 +4,7 @@
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE UndecidableInstances #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE DeriveAnyClass #-}
 {-# OPTIONS_HADDOCK show-extensions #-}
 {-|
@@ -258,7 +259,8 @@ instance Notation SInterval where
 -- spc are based on the line of fifth
 
 newtype SIC = SIC { sFifth :: Int }
-  deriving (Eq, Ord, Show, Generic, NFData, Hashable)
+  deriving (Eq, Ord, Show, Generic)
+  deriving anyclass (NFData, Hashable)
 
 instance ToJSON SIC -- TODO: better keys in object
 instance FromJSON SIC
