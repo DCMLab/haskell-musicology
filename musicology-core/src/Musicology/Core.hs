@@ -11,6 +11,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE DeriveAnyClass #-}
+{-# LANGUAGE GADTs #-}
 module Musicology.Core
   ( module Musicology.Pitch
   , Timed(..)
@@ -18,6 +19,8 @@ module Musicology.Core
   , Pitched(..)
   , HasInterval(..)
   , HasPitch(..)
+  , AsWritten(..)
+  , asWrittenL
   , Identifiable(..)
   , TimedEvent(..)
   , timedEventContent
@@ -95,12 +98,13 @@ class (Pitched a) => HasPitch a where
            => Pitch p2 -> a -> ReTypeInterval a p2
   setPitch = set pitchL
 
--- some container helpers (put in separate module?)
+-- A newtype wrapper to indicate that a note is to be interpreted "as written", not as heard.
+-- Helpful for defining separate instances for written notes.
+newtype AsWritten a = AsWritten a
+  deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
 
--- class (Pitch (PitchOf c), PitchContainer c) => AbsPitchContainer c where
---   refPitch :: c -> PitchOf c
---   transposeTo :: PitchOf c -> c -> c
---   transposeTo p c = transposeBy (p ^-^ refPitch c) c
+asWrittenL :: Lens (AsWritten a) (AsWritten b) a b
+asWrittenL f (AsWritten a) = fmap (\b -> AsWritten b) (f a)
 
 -- some default instances
 -------------------------
@@ -210,6 +214,13 @@ instance (Num t, Ord t) => Timed (NoteId p t i) where
 instance (Num t, Ord t) => HasTime (NoteId p t i) where
   onsetL f (NoteId p on off id) = fmap (\on' -> NoteId p on' off id) (f on)
   offsetL f (NoteId p on off id) = fmap (\off' -> NoteId p on off' id) (f off)
+
+instance (Num t, Ord t) => Timed (AsWritten (NoteId p t i)) where
+  type TimeOf (AsWritten (NoteId p t i)) = t
+
+instance (Num t, Ord t) => HasTime (AsWritten (NoteId p t i)) where
+  onsetL = asWrittenL . onsetL
+  offsetL = asWrittenL . onsetL
 
 instance Interval p => Pitched (NoteId p t i) where
   type IntervalOf (NoteId p t i) = p

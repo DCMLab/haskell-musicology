@@ -1,13 +1,14 @@
 {-# LANGUAGE InstanceSigs #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE OverloadedStrings #-}
 module Musicology.MusicXML
   ( parseWithIds, parseWithoutIds, idfy
-  , XmlNote(..), XmlRecord, AsWritten(..)
+  , XmlNote(..), XmlRecord
   , xmlNoteToRecord, notesToFrame
   , asNoteWritten, asNoteWithIdWritten
   , asNoteHeard, asNoteWithIdHeard
@@ -134,9 +135,6 @@ data XmlNote = XmlNote
   }
   deriving (Eq, Ord, Show)
 
-newtype AsWritten = AsWritten XmlNote
-  deriving (Eq, Ord, Show)
-
 instance Timed XmlNote where
   type TimeOf XmlNote = Ratio Int
 
@@ -144,10 +142,10 @@ instance HasTime XmlNote where
   onsetL f note = fmap (\on' -> note { _onsetHeard = on' }) (f $ _onsetHeard note)
   offsetL f note = fmap (\off' -> note { _offsetHeard = off' }) (f $ _offsetHeard note)
 
-instance Timed AsWritten where
-  type TimeOf AsWritten = Ratio Int
+instance Timed (AsWritten XmlNote) where
+  type TimeOf (AsWritten XmlNote) = Ratio Int
 
-instance HasTime AsWritten where
+instance HasTime (AsWritten XmlNote) where
   onsetL f (AsWritten note) =
     fmap (\on' -> AsWritten $ note { _onsetWritten = on' }) (f $ _onsetWritten note)
   offsetL f (AsWritten note) =
@@ -162,14 +160,18 @@ instance HasPitch XmlNote where
   pitchL f note = fmap updatePitch (f $ _pitch note)
     where updatePitch p = note { _pitch  = p }
 
-instance Pitched AsWritten where
-  type IntervalOf AsWritten = SInterval
-  type ReTypeInterval AsWritten p2 = AsWritten
+instance Pitched (AsWritten XmlNote) where
+  type IntervalOf (AsWritten XmlNote) = SInterval
+  type ReTypeInterval (AsWritten XmlNote) p2 = AsWritten XmlNote
 
-instance HasPitch AsWritten where
-  pitchL :: Lens' AsWritten SPitch
+instance HasPitch (AsWritten XmlNote) where
+  pitchL :: Lens' (AsWritten XmlNote) SPitch
   pitchL f (AsWritten note) = fmap updatePitch (f $ _pitch note)
     where updatePitch p = AsWritten $ note { _pitch  = p }
+
+instance Identifiable XmlNote where
+  type IdOf XmlNote = String
+  getId note = fromMaybe "" $ _id note
 
 type instance VectorFor (Ratio Int) = V.Vector
 type instance VectorFor (Maybe String) = V.Vector

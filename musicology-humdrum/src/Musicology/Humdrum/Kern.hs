@@ -1,24 +1,30 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TypeFamilies #-}
 
 module Musicology.Humdrum.Kern where
 
-import Musicology.Core (Tied (..))
+import Musicology.Core (AsWritten (..), HasPitch (..), HasTime (..), Pitched (..), Tied (..), Timed (..), asWrittenL)
 import Musicology.Humdrum
-import Musicology.Humdrum.DataFrame
 import Musicology.Pitch qualified as P
 
-import Control.Monad (foldM)
-import Data.Bifunctor (first)
+import Control.Monad (foldM, unless, when)
+import Control.Monad.Trans.Class (lift)
+import Control.Monad.Trans.Writer.CPS (WriterT, runWriterT, tell)
+import Data.Bifunctor (Bifunctor (second), first)
 import Data.Char (isLower, isUpper, toLower)
+import Data.Foldable (Foldable (toList))
 import Data.Functor (($>), (<&>))
-import Data.Maybe (catMaybes)
+import Data.IntMap qualified as IntMap
+import Data.List qualified as L
+import Data.List.NonEmpty qualified as NE
+import Data.Maybe (catMaybes, mapMaybe)
 import Data.Ratio (Ratio, (%))
+import Data.Sequence qualified as Seq
+import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.IO qualified as T
 import Data.Void (Void)
-import DataFrame ((|>))
-import DataFrame qualified as D
-import DataFrame.Functions qualified as DF
-import DataFrame.Typed qualified as DT
+import Debug.Trace qualified as Debug
 import Lens.Micro (Lens', mapMOf, (&), _1, _2, _3, _4, _5)
 import Text.Megaparsec hiding (Token)
 import Text.Megaparsec.Char
@@ -30,13 +36,13 @@ import Text.Megaparsec.Char.Lexer qualified as L
 -- Pitch
 -- -----
 
-parsePitch :: Parser P.SPitch
+parsePitch :: HDParser P.SPitch
 parsePitch = do
   stemtone <- parseStemtone
   acc <- parseAccidentals
   pure $ stemtone P.+^ (P.chromaticSemitone P.^* acc)
 
-parseStemtone :: Parser P.SPitch
+parseStemtone :: HDParser P.SPitch
 parseStemtone = do
   letters <- choice $ parseLetters <$> ['a' .. 'g'] ++ ['A' .. 'G']
   let letter = T.head letters -- must have at least 1 (takeWhile1P)
@@ -55,7 +61,7 @@ parseStemtone = do
  where
   parseLetters a = takeWhile1P (Just "note-name letter") (== a)
 
-parseAccidentals :: Parser Int
+parseAccidentals :: HDParser Int
 parseAccidentals = sharps <|> flats <|> nat
  where
   nat = optional (char 'n') >> pure 0
@@ -72,7 +78,7 @@ data KernPitch
     KernRest Bool
   deriving (Show, Eq)
 
-parsePitchOrRest :: Parser KernPitch
+parsePitchOrRest :: HDParser KernPitch
 parsePitchOrRest =
   (string "rr" >> pure (KernRest True))
     <|> (char 'r' >> pure (KernRest False))
@@ -81,7 +87,7 @@ parsePitchOrRest =
 -- Recip
 -- -----
 
-parseRecip :: Parser (Ratio Int)
+parseRecip :: HDParser (Ratio Int)
 parseRecip = do
   recip <- L.decimal
   dots <- takeWhileP (Just ".") (== '.') >>= pure . T.length
@@ -100,7 +106,7 @@ instance Show TieMarker where
   show TieContinue = "_"
   show TieClose = "]"
 
-parseTie :: Parser TieMarker
+parseTie :: HDParser TieMarker
 parseTie = open <|> continue <|> close
  where
   open = char '[' >> pure TieOpen
@@ -113,7 +119,7 @@ parseTie = open <|> continue <|> close
 data GraceMarker = Appoggiatura | Appoggiated | Acciaccatura | Groupetto
   deriving (Show, Eq)
 
-parseGrace :: Parser GraceMarker
+parseGrace :: HDParser GraceMarker
 parseGrace =
   (char 'q' $> Acciaccatura)
     <|> (char 'Q' $> Groupetto)
@@ -131,13 +137,13 @@ data PercMarker
   | KernSemiPitched
   deriving (Show, Eq)
 
-parsePercMarker :: Parser PercMarker
+parsePercMarker :: HDParser PercMarker
 parsePercMarker = (string "RR" $> KernSemiPitched) <|> (char 'R' $> KernUnpitched)
 
--- Basic Kern Note
--- ---------------
+-- Basic Kern Note Token
+-- ---------------------
 
-{- | The essential information nedded to correctly interpret a **kern note:
+{- | The essential information nedded to correctly interpret a **kern note token:
 - pitch
 - duration in whole notes (except of grace notes)
 - tie status
@@ -146,34 +152,34 @@ parsePercMarker = (string "RR" $> KernSemiPitched) <|> (char 'R' $> KernUnpitche
 Non-essential information (slurs, articulations, ornaments, or stems and beams)
 is not encoded.
 -}
-data KernNote
-  = KernNote KernPitch (Ratio Int) Tied (Maybe GraceMarker) (Maybe PercMarker)
-  | KernGraceNote KernPitch Tied (Maybe PercMarker)
+data KernToken
+  = KernToken KernPitch (Ratio Int) Tied (Maybe GraceMarker) (Maybe PercMarker)
+  | KernGraceToken KernPitch Tied (Maybe PercMarker)
   deriving (Show, Eq)
 
-kernNotePitch :: KernNote -> KernPitch
-kernNotePitch (KernNote p _ _ _ _) = p
-kernNotePitch (KernGraceNote p _ _) = p
+kernTokenPitch :: KernToken -> KernPitch
+kernTokenPitch (KernToken p _ _ _ _) = p
+kernTokenPitch (KernGraceToken p _ _) = p
 
-kernNoteDuration :: KernNote -> Maybe (Ratio Int)
-kernNoteDuration (KernNote _ d _ _ _) = Just d
-kernNoteDuration _ = Nothing
+kernTokenDuration :: KernToken -> Maybe (Ratio Int)
+kernTokenDuration (KernToken _ d _ _ _) = Just d
+kernTokenDuration _ = Nothing
 
-kernNoteTie :: KernNote -> Tied
-kernNoteTie (KernNote _ _ t _ _) = t
-kernNoteTie (KernGraceNote _ t _) = t
+kernTokenTie :: KernToken -> Tied
+kernTokenTie (KernToken _ _ t _ _) = t
+kernTokenTie (KernGraceToken _ t _) = t
 
-kernNoteGrace :: KernNote -> Maybe GraceMarker
-kernNoteGrace (KernNote _ _ _ g _) = g
-kernNoteGrace _ = Just Acciaccatura
+kernTokenGrace :: KernToken -> Maybe GraceMarker
+kernTokenGrace (KernToken _ _ _ g _) = g
+kernTokenGrace _ = Just Acciaccatura
 
-kernNotePerc :: KernNote -> Maybe PercMarker
-kernNotePerc (KernNote _ _ _ _ p) = p
-kernNotePerc (KernGraceNote _ _ p) = p
+kernTokenPerc :: KernToken -> Maybe PercMarker
+kernTokenPerc (KernToken _ _ _ _ p) = p
+kernTokenPerc (KernGraceToken _ _ p) = p
 
 type NoteInfos = (Maybe KernPitch, Maybe (Ratio Int), Maybe TieMarker, Maybe GraceMarker, Maybe PercMarker)
 
-parseBasicNote :: Parser KernNote
+parseBasicNote :: HDParser KernToken
 parseBasicNote = do
   (pitch, dur, tie, grace, perc) <- parseNote initInfos
   pitch' <- case pitch of
@@ -185,10 +191,10 @@ parseBasicNote = do
         Just TieContinue -> Continues
         Just TieClose -> Stops
   case grace of
-    Just Acciaccatura -> pure $ KernGraceNote pitch' tie' perc
+    Just Acciaccatura -> pure $ KernGraceToken pitch' tie' perc
     _ -> case dur of
       Nothing -> fail "Missing duration value in note."
-      Just dur' -> pure $ KernNote pitch' dur' tie' grace perc
+      Just dur' -> pure $ KernToken pitch' dur' tie' grace perc
  where
   initInfos :: NoteInfos
   initInfos = (Nothing, Nothing, Nothing, Nothing, Nothing)
@@ -200,7 +206,7 @@ parseBasicNote = do
       Just infos' -> parseNote infos'
 
   -- parses and interprets a single part of a note token
-  parseNotePart :: NoteInfos -> Parser NoteInfos
+  parseNotePart :: NoteInfos -> HDParser NoteInfos
   parseNotePart infos =
     (parsePitchOrRest >>= at _1 interpretPitch infos)
       <|> (parseRecip >>= at _2 (accept1 "duration") infos)
@@ -212,14 +218,14 @@ parseBasicNote = do
 
   -- ornaments can be followed by R and need to be treated separately
   ornaments = choice $ parseOrnament <$> ("tTmMwWS$O" :: [Char])
-  parseOrnament :: Char -> Parser ()
+  parseOrnament :: Char -> HDParser ()
   parseOrnament o = (string (T.pack [o, 'R']) $> ()) <|> (char o $> ())
 
   -- Applies a parsing action to one element of the parsing tuple.
-  at :: Lens' infos a -> (input -> a -> Parser a) -> infos -> input -> Parser infos
+  at :: Lens' infos a -> (input -> a -> HDParser a) -> infos -> input -> HDParser infos
   at lens f infos input = mapMOf lens (f input) infos
 
-  interpretPitch :: KernPitch -> (Maybe KernPitch) -> Parser (Maybe KernPitch)
+  interpretPitch :: KernPitch -> (Maybe KernPitch) -> HDParser (Maybe KernPitch)
   interpretPitch new given =
     case (given, new) of
       (Nothing, _) -> pure (Just new)
@@ -232,32 +238,190 @@ parseBasicNote = do
     Nothing -> pure (Just new)
     Just _ -> fail $ "Duplicate " <> thing <> " in note."
 
--- Dataframe Utilities for **kern
--- ==============================
+-- Basic Kern Note
+-- ---------------
 
--- | Parses the tokens in a dataframe as kern and adds a "kern" column
-parseKernTokens df =
-  df
-    |> filterDataTokens
-    |> DT.filterWhere (DT.col @"exclusive" DT..==. DT.lit (Just @T.Text "kern"))
-    |> getKernNotes
-    |> first (T.pack . errorBundlePretty)
- where
-  parseToken :: T.Text -> Either (ParseErrorBundle T.Text Void) KernNote
-  parseToken = parse parseBasicNote ""
-  getKernNotes df = do
-    notes <- traverse parseToken $ DT.columnAsList @"token" df
-    pure $ DT.insert @"kern" notes df
+{- | The essential information representing a **kern note event.
+Rests are excluded and ties are merged.
+- pitch
+- onset and duration in whole notes (except of grace notes)
+- marker for percussive (unpitched) notes
 
-{- | Adds columns for individual kern note features.
-Requires a "kern" column in the input.
+Non-essential information (slurs, articulations, ornaments, or stems and beams)
+is not encoded.
 -}
-addKernColumns df =
-  df
-    |> DT.derive @"pitch" (DT.lift kernNotePitch $ DT.col @"kern")
-    |> DT.derive @"duration" (DT.lift kernNoteDuration $ DT.col @"kern")
-    |> DT.derive @"tie" (DT.lift kernNoteTie $ DT.col @"kern")
-    |> DT.derive @"grace" (DT.lift kernNoteGrace $ DT.col @"kern")
-    |> DT.derive @"perc" (DT.lift kernNotePerc $ DT.col @"kern")
+data KernNote
+  = KernNote
+  { knPitch :: P.SPitch
+  , knOnset :: Ratio Int
+  , knDuration :: Ratio Int
+  , knGrace :: Maybe GraceMarker
+  , knPerc :: Maybe PercMarker
+  }
+  deriving (Show, Eq)
 
-kernBySpine df = df |> DT.select @["kern", "spine"] |> DT.groupBy @'["spine"] |> DT.aggregate (DT.as @"kern_notes" (DT.collect (DT.col @"kern")))
+instance Timed KernNote where
+  type TimeOf KernNote = Ratio Int
+
+instance HasTime KernNote where
+  onsetL f note = fmap (\on' -> note{knOnset = on'}) (f $ knOnset note)
+  offsetL f note = fmap (\off' -> note{knDuration = off' - knDuration note}) (f $ knOnset note + knDuration note)
+
+instance Timed (AsWritten KernNote) where
+  type TimeOf (AsWritten KernNote) = Ratio Int
+
+instance HasTime (AsWritten KernNote) where
+  onsetL = asWrittenL . onsetL
+  offsetL = asWrittenL . offsetL
+
+instance Pitched KernNote where
+  type IntervalOf KernNote = P.SInterval
+  type ReTypeInterval KernNote _ = KernNote
+
+instance HasPitch KernNote where
+  pitchL f note = fmap (\pitch' -> note{knPitch = pitch'}) (f $ knPitch note)
+
+-- Processing **kern spines
+-- ========================
+
+{- | Takes a list of tokens and returns spine trees
+for all spines containing kern representations.
+-}
+getKernSpines :: (Foldable t) => t (Token a) -> Either Text [SpineTree (LocalToken a)]
+getKernSpines tokens = tokensToSpineTrees kernTokens
+ where
+  kernTokens = filter (\t -> tkExclusive t == "kern") localTokens
+  localTokens = mapMaybe (tokenGetLocal . tkToken) $ toList tokens
+
+-- | Takes a traversable of local tokens and tries to parse every data token as kern.
+parseKernSpine :: (Traversable t) => t (LocalToken Text) -> Either Text (t (LocalToken KernToken))
+parseKernSpine tokens = traverse parseToken tokens & first (T.pack . errorBundlePretty)
+ where
+  parseToken token = traverse (parse parseBasicNote "") token
+
+-- | Internal: State used while exctracting notes from a kern spine
+data GetKernNotesState = GKNS
+  { gknsTime :: Ratio Int
+  -- ^ current onset time
+  , gknsOpenNotes :: [KernNote]
+  -- ^ currently open ties
+  }
+  deriving (Show)
+
+-- | Represents a warning about notes broken ties between notes.
+data TieWarning
+  = -- | notes with discontinued ties
+    TieWarningDiscontinued [KernNote]
+  | -- | a note that starts with a broken tie
+    TieWarningStarted KernNote
+  deriving (Eq)
+
+instance Show TieWarning where
+  show (TieWarningDiscontinued notes) =
+    "Found notes with discontinued ties:\n" <> unlines (show <$> notes)
+  show (TieWarningStarted note) =
+    "Note continues a tie that doesn't exist: " <> show note
+
+{- | Takes a spine tree of parsed kern tokens and tries to extract kern notes
+with explicit onsets and know duration.
+Returns the notes together with a list of warnings collected while trying to merge ties.
+-}
+getKernNotes :: SpineTree (LocalToken KernToken) -> Either Text ([KernNote], [(TieWarning, Ratio Int)])
+getKernNotes tree = fmap (second toList) $ runWriterT $ do
+  (notes, leftover) <- go initState tree
+  pure $ leftover <> notes
+ where
+  initState = GKNS 0 []
+
+  go state@(GKNS time open) tree = case tree of
+    -- leaf: no new notes
+    STEnd ->
+      -- Debug.trace ("end state: " <> show state) $
+      pure ([], open)
+    -- branch: collect notes from both branches, reset open notes for new spine
+    STBranch branchType left right -> do
+      -- Debug.traceM $ "branch state: " <> show state
+      -- handling of leftover notes:
+      -- If branch is "new", handle branches independently, combine leftovers.
+      -- If branch is "split", leftovers from left become open for right,
+      -- and leftovers from right are total leftovers.
+      (leftNotes, leftLeftover) <- go state left
+      (rightNotes, rightLeftover) <-
+        if branchType == New
+          then go state{gknsOpenNotes = []} right
+          else go state{gknsOpenNotes = leftLeftover} right
+      let leftover =
+            if branchType == New
+              then leftLeftover <> rightLeftover
+              else rightLeftover
+      pure $ (leftNotes <> rightNotes, leftover)
+    -- new token: take notes and update state
+    STToken token rest ->
+      -- Debug.trace ("token state: " <> show state) $
+      case tkContent token of
+        TCData _ subtokens@(tok0 NE.:| _) -> do
+          let dur = case tok0 of
+                KernToken _ dur _ _ _ -> dur
+                KernGraceToken _ _ _ -> 0
+          (stillOpen, notes', nowOpen) <- foldM (mkNote dur time) (open, [], []) subtokens
+          -- warn if previously open notes have not been continued
+          let state' = GKNS (gknsTime state + dur) (reverse nowOpen)
+          (restNotes, restLeftover) <- go state' rest
+          unless (null restLeftover) $ tell $ Seq.singleton (TieWarningDiscontinued stillOpen, time)
+          pure $ (reverse notes' <> restLeftover <> restNotes, stillOpen)
+        _ -> go state rest
+
+  mkNote tokenDur time (open, acc, newOpen) token = case token of
+    KernToken pitch dur tie grace perc -> do
+      -- check that duration matches, otherwise throw error
+      when (tokenDur /= dur) $ lift $ Left $ "Subtoken " <> T.show token <> " has wrong duration, expected " <> T.show tokenDur <> "."
+      case pitch of
+        KernRest _ -> pure (open, acc, newOpen)
+        KernPitch pitch -> case tie of
+          -- single: just add the new note
+          Single -> pure (open, KernNote pitch time dur grace perc : acc, newOpen)
+          -- tie starts: add new note to newOpen
+          Starts ->
+            let note = KernNote pitch time dur grace perc
+             in pure (open, acc, note : newOpen)
+          -- tie stops: combine with open note and remove that one
+          Stops -> case L.find (\o -> knPitch o == pitch) open of
+            Nothing -> do
+              let note = KernNote pitch time dur grace perc
+              tell $ Seq.singleton (TieWarningStarted note, time)
+              pure (open, note : acc, newOpen)
+            Just o@(KernNote _ oOnset oDur _ _) ->
+              let note = KernNote pitch oOnset (oDur + dur) grace perc
+               in pure (L.delete o open, note : acc, newOpen)
+          -- tie continues: combine with open note and remove that one,
+          --   add new note to newOpen
+          Continues -> case L.find (\o -> knPitch o == pitch) open of
+            Nothing -> do
+              let note = KernNote pitch time dur grace perc
+              tell $ Seq.singleton (TieWarningStarted note, time)
+              pure (open, acc, note : newOpen)
+            Just o@(KernNote _ oOnset oDur _ _) ->
+              let note = KernNote pitch oOnset (oDur + dur) grace perc
+               in pure (L.delete o open, acc, note : newOpen)
+
+-- testing
+-- -------
+
+fileKernNotesTest fn = do
+  records <- parseHumdrumFile fn
+  let out = do
+        tokens <- records >>= interpretHumdrum
+        spines <- getKernSpines tokens
+        -- pure spines
+        kernSpines <- traverse parseKernSpine spines
+        pure kernSpines
+        traverse getKernNotes kernSpines
+  case out of
+    Left err -> T.putStrLn err
+    Right res -> mapM_ printOut res
+ where
+  printOut (notes, warnings) = do
+    putStrLn "notes:"
+    mapM_ print notes
+    putStrLn "warnings:"
+    mapM_ print warnings

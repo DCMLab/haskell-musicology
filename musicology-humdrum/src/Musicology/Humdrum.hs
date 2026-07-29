@@ -9,24 +9,40 @@ import Control.Monad.Trans.Except (ExceptT (..), runExceptT, withExceptT)
 import Control.Monad.Trans.State as ST (StateT (StateT, runStateT), get, modify')
 import Data.Bifunctor (Bifunctor (first))
 import Data.Foldable (toList)
+import Data.Function ((&))
+import Data.IntMap qualified as IntMap
+import Data.List (intersperse)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
+import Data.Map qualified as M
+import Data.Maybe (mapMaybe)
 import Data.Sequence qualified as Seq
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as T
 import Data.Void (Void)
+import Debug.Trace qualified as Debug
 import Text.Megaparsec hiding (Token)
 import Text.Megaparsec.Char
 
-type Parser = Parsec Void Text
+-- Helpers
+-- =======
 
-parseFile :: FilePath -> Parser a -> IO (Either (ParseErrorBundle Text Void) a)
+maybeToEither :: a -> Maybe b -> Either a b
+maybeToEither a Nothing = Left a
+maybeToEither _ (Just b) = Right b
+
+-- Parsing the Humdrum Syntax
+-- ==========================
+
+type HDParser = Parsec Void Text
+
+parseFile :: FilePath -> HDParser a -> IO (Either (ParseErrorBundle Text Void) a)
 parseFile fn parser = do
   str <- T.readFile fn
   pure $ parse parser fn str
 
-parseFileTest :: (Show a) => FilePath -> Parser a -> IO ()
+parseFileTest :: (Show a) => FilePath -> HDParser a -> IO ()
 parseFileTest fn parser = do
   str <- T.readFile fn
   parseTest parser str
@@ -40,13 +56,13 @@ notTab a = a /= '\t' && notEol a
 notSpace :: Char -> Bool
 notSpace a = a /= ' ' && notTab a
 
-endOfLine :: Parser ()
+endOfLine :: HDParser ()
 endOfLine = eof <|> void eol
 
-endOfToken :: Parser ()
+endOfToken :: HDParser ()
 endOfToken = void tab <|> endOfLine
 
-endOfSubToken :: Parser ()
+endOfSubToken :: HDParser ()
 endOfSubToken = void (char ' ') <|> endOfToken
 
 newtype GlobalComment = GlobalComment Text
@@ -55,7 +71,7 @@ newtype GlobalComment = GlobalComment Text
 -- >>> parse parseGlobalComment "" "!!test\n!!test"
 -- Right (GlobalComment "test")
 
-parseGlobalComment :: Parser GlobalComment
+parseGlobalComment :: HDParser GlobalComment
 parseGlobalComment = do
   string "!!"
   content <- takeWhile1P Nothing (notEol)
@@ -67,7 +83,7 @@ newtype LocalComments = LocalComments (NonEmpty Text)
 -- >>> parse parseLocalComments "" "!comment1\t!comment2"
 -- Right (LocalComments ("comment1" :| ["comment2"]))
 
-parseLocalComments :: Parser LocalComments
+parseLocalComments :: HDParser LocalComments
 parseLocalComments = LocalComments <$> NE.sepBy1 parseLocalComment tab
  where
   parseLocalComment = do
@@ -84,7 +100,7 @@ newtype DataRecord = DataRecord (NonEmpty RawToken)
 -- >>> parse parseDataRecord "" "test\tsub1 sub2"
 -- Right (DataRecord (Token ("test" :| []) :| [Token ("sub1" :| ["sub2"])]))
 
-parseDataRecord :: Parser DataRecord
+parseDataRecord :: HDParser DataRecord
 parseDataRecord = DataRecord <$> NE.sepBy1 parseToken tab
  where
   parseToken = fmap RawToken $ NE.sepBy1 parseSubToken (char ' ')
@@ -109,16 +125,16 @@ getTandem :: Interpretation -> Maybe Text
 getTandem (Tandem td) = Just td
 getTandem _ = Nothing
 
-data PathIndicator
-  = PIAdd
+data PathIndicator a
+  = PIAdd a
   | PITerminate
   | PISplit
   | PIJoin
   | PISwap
   deriving (Eq)
 
-instance Show PathIndicator where
-  show PIAdd = "*+"
+instance (Show a) => Show (PathIndicator a) where
+  show (PIAdd a) = "*+" <> show a
   show PITerminate = "*-"
   show PISplit = "*^"
   show PIJoin = "*v"
@@ -126,7 +142,7 @@ instance Show PathIndicator where
 
 data Interpretations
   = DataInterpretations (NonEmpty (Maybe Interpretation))
-  | SpineInterpretations (NonEmpty (Maybe PathIndicator))
+  | SpineInterpretations (NonEmpty (Maybe (PathIndicator ())))
   deriving (Show, Eq)
 
 {-
@@ -137,7 +153,7 @@ Right (DataInterpretations (Just (Exclusive "kern") :| [Nothing,Just (Tandem "G"
 Right (SpineInterpretations (Just PIAdd :| [Just PITerminate,Just PISplit,Just PIJoin,Just PISwap,Nothing]))
 -}
 
-parseInterpretationRecord :: Parser Interpretations
+parseInterpretationRecord :: HDParser Interpretations
 parseInterpretationRecord = do
   lookAhead $ char '*'
   try parsePathIndicators <|> parseInterpretations
@@ -145,16 +161,16 @@ parseInterpretationRecord = do
 -- >>> parse parsePathIndicators "" "*+\t*-\t*^\t*v\t*x\t*"
 -- Right (SpineInterpretations (Just PIAdd :| [Just PITerminate,Just PISplit,Just PIJoin,Just PISwap,Nothing]))
 
-parsePathIndicators :: Parser Interpretations
+parsePathIndicators :: HDParser Interpretations
 parsePathIndicators = SpineInterpretations <$> NE.sepBy1 parseIndicator tab
  where
-  parseIndicator :: Parser (Maybe PathIndicator)
+  parseIndicator :: HDParser (Maybe (PathIndicator ()))
   parseIndicator = do
     char '*'
     pi <-
       optional $
         choice
-          [ char '+' >> pure PIAdd
+          [ char '+' >> pure (PIAdd ())
           , char '-' >> pure PITerminate
           , char '^' >> pure PISplit
           , char 'v' >> pure PIJoin
@@ -166,7 +182,7 @@ parsePathIndicators = SpineInterpretations <$> NE.sepBy1 parseIndicator tab
 -- >>> parse parseInterpretations "" "**kern\t*\t*G"
 -- Right (DataInterpretations (Just (Exclusive "kern") :| [Nothing,Just (Tandem "G")]))
 
-parseInterpretations :: Parser Interpretations
+parseInterpretations :: HDParser Interpretations
 parseInterpretations = DataInterpretations <$> NE.sepBy1 parseInterpretation tab
  where
   parseInterpretation = do
@@ -185,7 +201,7 @@ data HumdrumRecord
   | HRData DataRecord
   deriving (Show, Eq)
 
-humdrumParser :: Parser [HumdrumRecord]
+humdrumParser :: HDParser [HumdrumRecord]
 humdrumParser = do
   records <-
     flip sepEndBy eol $
@@ -225,36 +241,46 @@ data Token a = Token
   , tkToken :: Token' a
   -- ^ the token (global or local)
   }
-  deriving (Eq)
+  deriving (Eq, Functor, Foldable, Traversable)
 
 instance (Show a) => Show (Token a) where
   show (Token r t) = show r <> ": " <> show t
 
 data Token' a
-  = LocalToken
-      { tkContent :: TokenContent a
-      -- ^ the content of the token
-      , tkSpine :: Int
-      -- ^ the number of the top-level spine from left to right, starting at 0
-      , tkPath :: [PathDirection]
-      {- ^ the path from the root of the spine as a list of branching directions (last to first)
-      , tkStop :: Int
-      -- ^ the subtoken index, starting at 0
-      -}
-      , tkExclusive :: Text
-      -- ^ the currently active exclusive interpretation of the token
-      , tkInterpretations :: [Interpretation]
-      -- ^ all previous exclusive and tandem interpretations in this spine in order of appearance
-      , tkBar :: Int
-      -- ^ the bar number (0 before the first bar line)
-      , tkDoubleBar :: Int
-      -- ^ the number of double bar lines that have been passed
-      }
-  | GlobalCommentToken Text
-  deriving (Eq)
+  = TokenLocal (LocalToken a)
+  | TokenGlobalComment Text
+  deriving (Eq, Functor, Foldable, Traversable)
 
 instance (Show a) => Show (Token' a) where
-  show (GlobalCommentToken g) = "!! " <> show g
+  show (TokenGlobalComment g) = "!! " <> show g
+  show (TokenLocal t) = show t
+
+tokenGetLocal :: Token' a -> Maybe (LocalToken a)
+tokenGetLocal (TokenLocal tl) = Just tl
+tokenGetLocal _ = Nothing
+
+data LocalToken a = LocalToken
+  { tkContent :: TokenContent a
+  -- ^ the content of the token
+  , tkSpine :: Int
+  -- ^ the number of the top-level spine from left to right, starting at 0
+  , tkPath :: SpinePath
+  {- ^ the path from the root of the spine as a list of branching directions (last to first)
+      , tkStop :: Int
+      -- ^ the subtoken index, starting at 0
+  -}
+  , tkExclusive :: Text
+  -- ^ the currently active exclusive interpretation of the token
+  , tkInterpretations :: [Interpretation]
+  -- ^ all previous exclusive and tandem interpretations in this spine in order of appearance
+  , tkBar :: Int
+  -- ^ the bar number (0 before the first bar line)
+  , tkDoubleBar :: Int
+  -- ^ the number of double bar lines that have been passed
+  }
+  deriving (Eq, Functor, Foldable, Traversable)
+
+instance (Show a) => Show (LocalToken a) where
   show (LocalToken c s p ex int bar dbar) =
     show bar <> "|" <> show dbar <> "\t" <> show c <> "\t@" <> show s <> "**" <> T.unpack ex <> show p <> "\t" <> show int
 
@@ -262,7 +288,7 @@ data TokenContent a
   = -- | a comment
     TCComment Text
   | -- | a path indicator
-    TCPathIndicator PathIndicator
+    TCPathIndicator (PathIndicator Int)
   | -- | an exclusive interpretation
     TCExclusive Text
   | -- | a tandem interpretation
@@ -277,12 +303,10 @@ data TokenContent a
     TCData
       { tcDataRecord :: Int
       -- ^ data record index (starting at 0, only counts data records)
-      , tcStop :: Int
-      -- ^ local subtoken index (starting at 0)
-      , tcData :: a
+      , tcData :: NE.NonEmpty a
       -- ^ data content
       }
-  deriving (Eq)
+  deriving (Eq, Functor, Foldable, Traversable)
 
 instance (Show a) => Show (TokenContent a) where
   show (TCComment c) = "!" <> T.unpack c
@@ -292,14 +316,14 @@ instance (Show a) => Show (TokenContent a) where
   show TCNullInterpretation = "*"
   show (TCBarLine bar) = "=" <> T.unpack bar
   show (TCNullData drec) = show drec <> ": ."
-  show (TCData drec stop d) = "r" <> show drec <> "s" <> show stop <> ": " <> show d
+  show (TCData drec d) = "r" <> show drec <> ": " <> show (NE.toList d)
 
-data PathDirection = LeftPath | RightPath
-  deriving (Show, Eq)
+data SpinePath = RootSpine Int | AddedTo Int Int | LeftChildOf SpinePath | RightChildOf SpinePath
+  deriving (Show, Eq, Ord)
 
 data SpineState = SpineState
   { ssSpine :: Int
-  , ssPath :: [PathDirection]
+  , ssPath :: SpinePath
   , ssExclusive :: Maybe Text
   , ssInterpretations :: [Interpretation]
   , ssBar :: Int
@@ -335,22 +359,20 @@ mkTokenIn :: HState -> SpineState -> TokenContent a -> Either Text (Token a)
 mkTokenIn state spineSt@(SpineState spine path exclusiveM tandem bar dbar) content =
   case exclusiveM of
     Nothing -> errorAt state $ "Missing exclusive interpretation in spine " <> T.show spine
-    Just exclusive -> Right $ mkTokenAt state $ LocalToken content spine path exclusive tandem bar dbar
+    Just exclusive -> Right $ mkTokenAt state $ TokenLocal $ LocalToken content spine path exclusive tandem bar dbar
 
 interpretRecord :: HState -> HumdrumRecord -> Either Text (HState, [Token Text])
 interpretRecord state record = do
   (state', tokens) <- case record of
     HRGlobal (GlobalComment comment) ->
       let
-        token = mkTokenAt state $ GlobalCommentToken comment
+        token = mkTokenAt state $ TokenGlobalComment comment
        in
         Right (state, [token])
     HRLocal cs -> interpretLocalComments state cs
     HRInterpretations is -> interpretInterpretations state is
     HRData ds -> interpretData state ds
   Right (state'{hsRecord = hsRecord state' + 1}, tokens)
- where
-  interpretNothing = Right (state, [])
 
 interpretLocalComments :: HState -> LocalComments -> Either Text (HState, [Token Text])
 interpretLocalComments state (LocalComments neComments)
@@ -369,7 +391,7 @@ interpretInterpretations state (DataInterpretations isNE)
   | spines == [] = case sequence (fmap (>>= getExclusive) inters) of
       Nothing -> errorAt state $ "All spines must be started with an exclusive interpretation."
       Just exs ->
-        let (tokens, spines') = unzip $ zipWith mkNewSpine exs [0 ..]
+        let (tokens, spines') = unzip $ zipWith mkNewSpine exs [hsSpineIdx state ..]
             state' = state{hsSpines = spines', hsSpineIdx = hsSpineIdx state + length exs}
          in Right (state', tokens)
   | length inters /= length spines = errorSpineMismatch state spines inters
@@ -379,10 +401,10 @@ interpretInterpretations state (DataInterpretations isNE)
  where
   spines = hsSpines state
   inters = NE.toList isNE
-  mkExclusiveToken (SpineState spine path _exOld td bar dbar) ex = mkTokenAt state $ LocalToken (TCExclusive ex) spine path ex td bar dbar
+  mkExclusiveToken (SpineState spine path _exOld td bar dbar) ex = mkTokenAt state $ TokenLocal $ LocalToken (TCExclusive ex) spine path ex td bar dbar
   mkNewSpine exclusive i = (token, spine')
    where
-    spine = SpineState i [] (Just exclusive) [] 0 0
+    spine = SpineState i (RootSpine i) (Just exclusive) [] 0 0
     token = mkExclusiveToken spine exclusive
     spine' = spine{ssInterpretations = [Exclusive exclusive]}
   mkInterToken inter spine = case inter of
@@ -407,7 +429,7 @@ interpretInterpretations state (SpineInterpretations is)
   -- consumes a path indicator and the corrensponding spine states one-by-one.
   -- emits a list of tokens and a list of new spine states.
   -- updates the running spine index if necessary.
-  go :: [(Maybe PathIndicator, SpineState)] -> StateT Int (Either Text) ([Token Text], [SpineState])
+  go :: [(Maybe (PathIndicator ()), SpineState)] -> StateT Int (Either Text) ([Token Text], [SpineState])
   go [] = lift $ Right ([], [])
   go ((inter, spine) : rest) = case inter of
     -- null token: do nothing to spines
@@ -416,11 +438,11 @@ interpretInterpretations state (SpineInterpretations is)
       (tokens', spines') <- go rest
       lift $ Right (token : tokens', spine : spines')
     -- add: introduce a new spine to the right
-    Just PIAdd -> do
-      token <- lift $ mkTokenIn state spine (TCPathIndicator PIAdd)
+    Just (PIAdd ()) -> do
       newIdx <- ST.get
-      let newSpine = SpineState newIdx [] Nothing [] (ssBar spine) (ssDoubleBar spine)
       ST.modify' (+ 1)
+      token <- lift $ mkTokenIn state spine (TCPathIndicator (PIAdd newIdx))
+      let newSpine = SpineState newIdx (newIdx `AddedTo` (ssSpine spine)) Nothing [] (ssBar spine) (ssDoubleBar spine)
       (tokens', spines') <- go rest
       lift $ Right (token : tokens', spine : newSpine : spines')
     -- terminate: remove spine from list
@@ -430,9 +452,11 @@ interpretInterpretations state (SpineInterpretations is)
       lift $ Right (token : tokens', spines')
     -- split the spine, cons a new element to the paths
     Just PISplit -> do
+      newIdx <- ST.get
+      ST.modify' (+ 1)
       token <- lift $ mkTokenIn state spine (TCPathIndicator PISplit)
-      let spinel = spine{ssPath = LeftPath : ssPath spine}
-          spiner = spine{ssPath = RightPath : ssPath spine}
+      let spinel = spine{ssPath = LeftChildOf $ ssPath spine}
+          spiner = spine{ssPath = RightChildOf $ ssPath spine, ssSpine = newIdx}
       (tokens', spines') <- go rest
       lift $ Right (token : tokens', spinel : spiner : spines')
     -- collect following "join" spines, keep left
@@ -481,19 +505,18 @@ interpretData state (DataRecord tokensNE)
     "." NE.:| _other -> errorAt state "Cannot have several null subtokens."
     -- bar line
     ('=' T.:< bar) NE.:| [] -> do
-      token <- mkTokenIn state spine (TCBarLine bar)
       let spine' = spine{ssBar = ssBar spine + 1}
           spine'' = case bar of
             '=' T.:< _ -> spine'{ssDoubleBar = ssDoubleBar spine' + 1}
             _ -> spine'
-      Right (spine, [token])
+      token <- mkTokenIn state spine'' (TCBarLine bar)
+      Right (spine'', [token])
     -- bar line with other subtokens -> error
     ('=' T.:< bar) NE.:| _other -> errorAt state "Cannot have several barline subtokens."
     -- other: data (sub)tokens
-    subtokens -> do
-      tokens' <- zipWithM (mkSubToken spine) (NE.toList subtokens) [0 ..]
-      Right (spine, tokens')
-  mkSubToken spine content stop = mkTokenIn state spine $ TCData (hsDataRecord state) stop content
+    dat -> do
+      token <- mkTokenIn state spine $ TCData (hsDataRecord state) dat
+      Right (spine, [token])
 
 interpretHumdrum :: [HumdrumRecord] -> Either Text (Seq.Seq (Token Text))
 interpretHumdrum records = do
@@ -511,3 +534,82 @@ readHdFileTest fn = do
   case parsed >>= interpretHumdrum of
     Left err -> T.putStrLn err
     Right tokens -> mapM_ print tokens
+
+-- Working with splitting spines
+-- =============================
+
+data SpineStart = Split | New
+  deriving (Eq)
+
+instance Show SpineStart where
+  show Split = "^"
+  show New = "+"
+
+data SpineTree a
+  = STEnd
+  | STToken a (SpineTree a)
+  | STBranch SpineStart (SpineTree a) (SpineTree a)
+  deriving (Eq, Functor, Foldable, Traversable)
+
+showTreeLines :: (Show a) => SpineTree a -> [String]
+showTreeLines STEnd = ["┴"]
+showTreeLines (STToken a rest) = "├ " <> show a : showTreeLines rest
+showTreeLines (STBranch start left right) = [show start <> "─┐"] <> linesr <> linesl
+ where
+  linesr = zipWith (<>) (repeat "│ ") $ showTreeLines right
+  linesl = showTreeLines left
+
+instance (Show a) => Show (SpineTree a) where
+  show tree = mconcat $ intersperse "\n" $ showTreeLines tree
+
+tokensToSpineTrees :: [LocalToken a] -> Either Text [SpineTree (LocalToken a)]
+tokensToSpineTrees tokens = toList <$> finalForest
+ where
+  finalForest = foldM consumeToken initForest $ reverse tokens
+  initForest = M.empty
+  -- walks over the tokens from back to front, updating the spine forest
+  consumeToken
+    :: M.Map SpinePath (SpineTree (LocalToken a))
+    -> LocalToken a
+    -> Either Text (M.Map SpinePath (SpineTree (LocalToken a)))
+  consumeToken forest token =
+    case tkContent token of
+      TCPathIndicator PISplit -> do
+        -- unsplit
+        let leftPath = LeftChildOf currentPath
+            rightPath = RightChildOf currentPath
+        leftChild <- findTree leftPath forest
+        rightChild <- findTree rightPath forest
+        let parentTree = STBranch Split leftChild rightChild
+            forest' =
+              forest
+                & M.delete leftPath
+                & M.delete rightPath
+                & M.insert currentPath parentTree
+        Right forest'
+      TCPathIndicator (PIAdd idx) -> do
+        -- unadd
+        let addedPath = idx `AddedTo` (tkSpine token)
+        addedTree <- findTree addedPath forest
+        currentTree <- findTree currentPath forest
+        let parentTree = STBranch New currentTree addedTree
+            forest' = forest & M.delete addedPath & M.insert currentPath parentTree
+        Right forest'
+      _ -> case M.lookup currentPath forest of
+        Nothing -> Right $ M.insert currentPath (STToken token $ STEnd) forest
+        Just currentTree -> Right $ M.insert currentPath (STToken token currentTree) forest
+   where
+    findTree path forest = maybeToEither ("Cannot find spine " <> T.show path <> ".") $ M.lookup path forest
+    currentPath = tkPath token
+
+-- testing
+-- -------
+
+fileSpineTrees fn = do
+  records <- parseHumdrumFile fn
+  let out = do
+        tokens <- records >>= interpretHumdrum
+        tokensToSpineTrees $ mapMaybe (tokenGetLocal . tkToken) $ toList tokens
+  case out of
+    Left err -> T.putStrLn err
+    Right res -> mapM_ print res
