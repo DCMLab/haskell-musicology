@@ -26,9 +26,10 @@ import Data.Text.IO qualified as T
 import Data.Void (Void)
 import Debug.Trace qualified as Debug
 import Lens.Micro (Lens', mapMOf, (&), _1, _2, _3, _4, _5)
+import Musicology.Time (TimeSignature (..))
 import Text.Megaparsec hiding (Token)
 import Text.Megaparsec.Char
-import Text.Megaparsec.Char.Lexer qualified as L
+import Text.Megaparsec.Char.Lexer qualified as Lex
 
 -- core symbols
 -- ============
@@ -89,7 +90,7 @@ parsePitchOrRest =
 
 parseRecip :: HDParser (Ratio Int)
 parseRecip = do
-  recip <- L.decimal
+  recip <- Lex.decimal
   dots <- takeWhileP (Just ".") (== '.') >>= pure . T.length
   let baseDuration = if recip == 0 then 2 else 1 % recip
       dotFactor = 2 - (1 % (2 ^ dots))
@@ -406,6 +407,41 @@ getKernNotes tree = fmap (second toList) $ runWriterT $ do
             let note = KernNote pitch oOnset (oDur + dur) grace perc
              in pure (L.delete o open, acc, note : newOpen)
 
+-- Time Signatures
+-- ===============
+
+parseTimeSig :: HDParser TimeSignature
+parseTimeSig = do
+  char 'M'
+  num <- Lex.decimal
+  char '/'
+  denom <- Lex.decimal
+  pure $ TS num denom
+
+getKernTimeSigs :: SpineTree (LocalToken KernToken) -> [(Ratio Int, TimeSignature)]
+getKernTimeSigs tree = go (0 % 1) tree
+ where
+  go time STEnd = []
+  go time (STBranch _branchType left _right) = go time left
+  go time (STToken token rest) =
+    let
+      (time', newsig) = case tkContent token of
+        -- data token: just advance time
+        TCData _ (tok0 NE.:| _) -> case tok0 of
+          KernToken _ dur _ _ _ -> (dur, Nothing)
+          KernGraceToken _ _ _ -> (0, Nothing)
+        -- tandem token: try to parse timesig
+        TCTandem str -> case parseMaybe parseTimeSig str of
+          Nothing -> (0, Nothing)
+          Just timesig -> (0, Just (time, timesig))
+        -- other: do nothing
+        _ -> (0, Nothing)
+      otherSigs = go time' rest
+     in
+      case newsig of
+        Just sig -> sig : otherSigs
+        Nothing -> otherSigs
+
 -- testing
 -- -------
 
@@ -427,3 +463,24 @@ fileKernNotesTest fn = do
     mapM_ print notes
     putStrLn "warnings:"
     mapM_ print warnings
+
+fileKernTimesigsTest fn = do
+  records <- parseHumdrumFile fn
+  let out = do
+        tokens <- records >>= interpretHumdrum
+        spines <- getKernSpines tokens
+        -- pure spines
+        kernSpine <- case spines of
+          [] -> Left "no kern spines"
+          spine : _ -> parseKernSpine spine
+        pure $ getKernTimeSigs kernSpine
+  case out of
+    Left err -> T.putStrLn err
+    Right res -> mapM_ print res
+ where
+
+-- printOut (notes, warnings) = do
+--   putStrLn "notes:"
+--   mapM_ print notes
+--   putStrLn "warnings:"
+--   mapM_ print warnings
