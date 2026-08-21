@@ -1,10 +1,11 @@
 module Musicology.Time where
 
-import           Data.Ratio
-import           Data.Maybe                     ( fromMaybe
-                                                , listToMaybe
-                                                )
-import           Data.Fixed                     ( mod' )
+import Data.Fixed (mod')
+import Data.Maybe
+  ( fromMaybe
+  , listToMaybe
+  )
+import Data.Ratio
 
 data MBS = MBS Int Int (Ratio Int)
   deriving (Eq, Ord)
@@ -25,30 +26,32 @@ newtype Meter = MeterGroups [Int]
 
 defaultMeter :: TimeSignature -> Meter
 defaultMeter (TS num denom)
-  | num == 1         = MeterGroups [1]
+  | num == 1 = MeterGroups [1]
   | num `mod` 3 == 0 = MeterGroups $ replicate (num `div` 3) 3
-  | even num         = MeterGroups $ replicate (num `div` 2) 2
-  | otherwise        = MeterGroups $ replicate num 1
+  | even num = MeterGroups $ replicate (num `div` 2) 2
+  | otherwise = MeterGroups $ replicate num 1
 
-timeToMBS :: [(Ratio Int, TimeSignature)] -> Ratio Int -> MBS
-timeToMBS sigs t = go (0 :: Int)
-                      (fromMaybe (0 % 1, TS 4 4) (listToMaybe sigs))
-                      sigs
+timeToMBS :: [(Ratio Int, TimeSignature)] -> Ratio Int -> Maybe MBS
+timeToMBS [] t = Nothing
+timeToMBS (sig0 : sigs) t = go (0 :: Int) sig0 sigs
  where
-  go :: Int -> (Ratio Int, TimeSignature) -> [(Ratio Int, TimeSignature)] -> MBS
+  go :: Int -> (Ratio Int, TimeSignature) -> [(Ratio Int, TimeSignature)] -> Maybe MBS
   go bars (currOn, currSig) [] = complete bars currOn currSig
-  go bars (currOn, currSig) ((nextOn, nextSig) : rest) = if t < nextOn
-    then complete bars currOn currSig
-    else go (ceiling $ (nextOn - currOn) / measureDuration currSig)
-            (nextOn, nextSig)
-            rest
-  complete bars on sig = MBS measure beat subb
+  go bars (currOn, currSig) ((nextOn, nextSig) : rest)
+    | t < currOn = Nothing
+    | t < nextOn = complete bars currOn currSig
+    | otherwise =
+        go
+          (ceiling $ (nextOn - currOn) / measureDuration currSig)
+          (nextOn, nextSig)
+          rest
+  complete bars on sig = Just $ MBS measure beat subb
    where
-    barlen  = measureDuration sig
+    barlen = measureDuration sig
     beatlen = 1 % tsDenom sig
     reltime = t - on
-    relbar  = floor (reltime / barlen)
-    inbar   = reltime `mod'` barlen
+    relbar = floor (reltime / barlen)
+    inbar = reltime `mod'` barlen
     measure = relbar + bars
-    beat    = floor (inbar / beatlen)
-    subb    = (inbar / beatlen) `mod'` 1
+    beat = floor (inbar / beatlen)
+    subb = (inbar / beatlen) `mod'` 1
