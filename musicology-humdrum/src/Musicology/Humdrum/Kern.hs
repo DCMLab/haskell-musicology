@@ -371,38 +371,40 @@ getKernNotes tree = fmap (second toList) $ runWriterT $ do
           pure $ (reverse notes' <> restLeftover <> restNotes, stillOpen)
         _ -> go state rest
 
-  mkNote tokenDur time (open, acc, newOpen) token = case token of
-    KernToken pitch dur tie grace perc -> do
-      -- check that duration matches, otherwise throw error
-      when (tokenDur /= dur) $ lift $ Left $ "Subtoken " <> T.show token <> " has wrong duration, expected " <> T.show tokenDur <> "."
-      case pitch of
-        KernRest _ -> pure (open, acc, newOpen)
-        KernPitch pitch -> case tie of
-          -- single: just add the new note
-          Single -> pure (open, KernNote pitch time dur grace perc : acc, newOpen)
-          -- tie starts: add new note to newOpen
-          Starts ->
+  mkNote tokenDur time (open, acc, newOpen) token = do
+    let (pitch, dur, tie, grace, perc) = case token of
+          KernToken pitch dur tie grace perc -> (pitch, dur, tie, grace, perc)
+          KernGraceToken pitch tie perc -> (pitch, 0, tie, Just Acciaccatura, perc)
+    -- check that duration matches, otherwise throw error
+    when (tokenDur /= dur) $ lift $ Left $ "Subtoken " <> T.show token <> " has wrong duration, expected " <> T.show tokenDur <> "."
+    case pitch of
+      KernRest _ -> pure (open, acc, newOpen)
+      KernPitch pitch -> case tie of
+        -- single: just add the new note
+        Single -> pure (open, KernNote pitch time dur grace perc : acc, newOpen)
+        -- tie starts: add new note to newOpen
+        Starts ->
+          let note = KernNote pitch time dur grace perc
+           in pure (open, acc, note : newOpen)
+        -- tie stops: combine with open note and remove that one
+        Stops -> case L.find (\o -> knPitch o == pitch) open of
+          Nothing -> do
             let note = KernNote pitch time dur grace perc
-             in pure (open, acc, note : newOpen)
-          -- tie stops: combine with open note and remove that one
-          Stops -> case L.find (\o -> knPitch o == pitch) open of
-            Nothing -> do
-              let note = KernNote pitch time dur grace perc
-              tell $ Seq.singleton (TieWarningStarted note, time)
-              pure (open, note : acc, newOpen)
-            Just o@(KernNote _ oOnset oDur _ _) ->
-              let note = KernNote pitch oOnset (oDur + dur) grace perc
-               in pure (L.delete o open, note : acc, newOpen)
-          -- tie continues: combine with open note and remove that one,
-          --   add new note to newOpen
-          Continues -> case L.find (\o -> knPitch o == pitch) open of
-            Nothing -> do
-              let note = KernNote pitch time dur grace perc
-              tell $ Seq.singleton (TieWarningStarted note, time)
-              pure (open, acc, note : newOpen)
-            Just o@(KernNote _ oOnset oDur _ _) ->
-              let note = KernNote pitch oOnset (oDur + dur) grace perc
-               in pure (L.delete o open, acc, note : newOpen)
+            tell $ Seq.singleton (TieWarningStarted note, time)
+            pure (open, note : acc, newOpen)
+          Just o@(KernNote _ oOnset oDur _ _) ->
+            let note = KernNote pitch oOnset (oDur + dur) grace perc
+             in pure (L.delete o open, note : acc, newOpen)
+        -- tie continues: combine with open note and remove that one,
+        --   add new note to newOpen
+        Continues -> case L.find (\o -> knPitch o == pitch) open of
+          Nothing -> do
+            let note = KernNote pitch time dur grace perc
+            tell $ Seq.singleton (TieWarningStarted note, time)
+            pure (open, acc, note : newOpen)
+          Just o@(KernNote _ oOnset oDur _ _) ->
+            let note = KernNote pitch oOnset (oDur + dur) grace perc
+             in pure (L.delete o open, acc, note : newOpen)
 
 -- testing
 -- -------
