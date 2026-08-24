@@ -8,18 +8,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Musicology.MusicXML
   ( parseWithIds, parseWithoutIds, idfy
-  , XmlNote(..), XmlRecord
-  , xmlNoteToRecord, notesToFrame
+  , XmlNote(..)
   , asNoteWritten, asNoteWithIdWritten
   , asNoteHeard, asNoteWithIdHeard
   , xmlNotes, parseScore
   ) where
 
 import Text.XML.Light
-import Frames
-import Frames.InCore (VectorFor)
-import Data.Vinyl.Core (Rec(..))
-import qualified Data.Vector as V
 import qualified Data.Map as M
 
 import Data.Foldable (for_)
@@ -172,26 +167,6 @@ instance HasPitch (AsWritten XmlNote) where
 instance Identifiable XmlNote where
   type IdOf XmlNote = String
   getId note = fromMaybe "" $ _id note
-
-type instance VectorFor (Ratio Int) = V.Vector
-type instance VectorFor (Maybe String) = V.Vector
-type instance VectorFor SPitch = V.Vector
-
-type XmlRecord = Record '[ "onsetWritten" :-> Ratio Int
-                         , "offsetWritten" :-> Ratio Int
-                         , "onsetHeard" :-> Ratio Int
-                         , "offsetHeard" :-> Ratio Int
-                         , "pitch" :-> SPitch
-                         , "part" :-> Int
-                         , "id" :-> Maybe String
-                         ]
-
-xmlNoteToRecord :: XmlNote -> XmlRecord
-xmlNoteToRecord (XmlNote onW offW onH offH p part id) =
-  onW &: offW &: onH &: offH &: p &: part &: id &: RNil
-
-notesToFrame :: [XmlNote] -> Frame XmlRecord
-notesToFrame notes = toFrame $ map xmlNoteToRecord notes
 
 asNoteWritten :: XmlNote -> Note SInterval (Ratio Int)
 asNoteWritten (XmlNote on off _ _ p _ _) = Note p on off

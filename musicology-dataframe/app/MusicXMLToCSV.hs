@@ -4,6 +4,7 @@
 module Main where
 
 import Musicology.MusicXML
+import Musicology.MusicXML.DataFrame
 import Musicology.Pitch (SPitch, showNotationT)
 import qualified Pipes as P
 import Frames.CSV (produceCSV)
