@@ -1,0 +1,668 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE FlexibleInstances #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE MultiParamTypeClasses #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE OverloadedStrings #-}</span><span>
+</span><span id="line-5"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-6"></span><span class="hs-pragma">{-# LANGUAGE TypeFamilies #-}</span><span>
+</span><span id="line-7"></span><span class="hs-pragma">{-# LANGUAGE UndecidableInstances #-}</span><span>
+</span><span id="line-8"></span><span>
+</span><span id="line-9"></span><span class="annot"><span class="hs-comment">{- | Approximate RBF-kernel SVM via Random Fourier Features (Rahimi &amp; Recht): map
+each row through @z(x) = &#8730;(2/D)&#183;cos(W x + b)@ with @W ~ N(0, 2&#947;I)@ (seeded), then
+fit a linear SVC in the random-feature space. 'predict' compiles to a closed
+@&#931;_r &#946;_r&#183;cos(&#8230;)@ expression of size @O(D&#183;d)@, independent of the row count.
+-}</span></span><span>
+</span><span id="line-14"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.SVM.RFF.html"><span class="hs-identifier">DataFrame.SVM.RFF</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-15"></span><span>    </span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFConfig"><span class="hs-identifier">RFFConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.SVM.RFF.html#defaultRFFConfig"><span class="hs-identifier">defaultRFFConfig</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span>    </span><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFSVMModel"><span class="hs-identifier">RFFSVMModel</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-19"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-20"></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.List</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">sort</span></span><span class="hs-special">)</span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-25"></span><span>
+</span><span id="line-26"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Featurize.Internal</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">featureNames</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">numericMatrix</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">targetValues</span></span><span class="hs-special">)</span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Functions</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">F</span></span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Column</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Columnable</span></span><span class="hs-special">)</span><span>
+</span><span id="line-29"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">DataFrame</span></span><span class="hs-special">)</span><span>
+</span><span id="line-30"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-31"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearAlgebra</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">dot</span></span><span class="hs-special">)</span><span>
+</span><span id="line-32"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearSolver</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">LinearModel</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">SolverConfig</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">fitProx</span></span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearSolver.Loss</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">sqHingeLoss</span></span><span class="hs-special">)</span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Operators</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-operator">(.*.)</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-operator">(.+.)</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-operator">(.&gt;.)</span></span><span class="hs-special">)</span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Random</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Gen</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">gaussianVector</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">mkGen</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">nextDouble</span></span><span class="hs-special">)</span><span>
+</span><span id="line-37"></span><span>
+</span><span id="line-38"></span><span class="hs-keyword">data</span><span> </span><span id="RFFConfig"><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFConfig"><span class="hs-identifier hs-var">RFFConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="RFFConfig"><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFConfig"><span class="hs-identifier hs-var">RFFConfig</span></a></span></span><span>
+</span><span id="line-39"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="rffD"><span class="annot"><span class="annottext">RFFConfig -&gt; Int
+</span><a href="DataFrame.SVM.RFF.html#rffD"><span class="hs-identifier hs-var hs-var">rffD</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-40"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffGamma"><span class="annot"><span class="annottext">RFFConfig -&gt; Double
+</span><a href="DataFrame.SVM.RFF.html#rffGamma"><span class="hs-identifier hs-var hs-var">rffGamma</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-41"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffC"><span class="annot"><span class="annottext">RFFConfig -&gt; Double
+</span><a href="DataFrame.SVM.RFF.html#rffC"><span class="hs-identifier hs-var hs-var">rffC</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-42"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffMaxIter"><span class="annot"><span class="annottext">RFFConfig -&gt; Int
+</span><a href="DataFrame.SVM.RFF.html#rffMaxIter"><span class="hs-identifier hs-var hs-var">rffMaxIter</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-43"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffTol"><span class="annot"><span class="annottext">RFFConfig -&gt; Double
+</span><a href="DataFrame.SVM.RFF.html#rffTol"><span class="hs-identifier hs-var hs-var">rffTol</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-44"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffSeed"><span class="annot"><span class="annottext">RFFConfig -&gt; Int
+</span><a href="DataFrame.SVM.RFF.html#rffSeed"><span class="hs-identifier hs-var hs-var">rffSeed</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-45"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-46"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679133824"><span id="local-6989586621679133833"><span class="annot"><span class="annottext">RFFConfig -&gt; RFFConfig -&gt; Bool
+(RFFConfig -&gt; RFFConfig -&gt; Bool)
+-&gt; (RFFConfig -&gt; RFFConfig -&gt; Bool) -&gt; Eq RFFConfig
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: RFFConfig -&gt; RFFConfig -&gt; Bool
+== :: RFFConfig -&gt; RFFConfig -&gt; Bool
+$c/= :: RFFConfig -&gt; RFFConfig -&gt; Bool
+/= :: RFFConfig -&gt; RFFConfig -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679133838"><span id="local-6989586621679133850"><span id="local-6989586621679133854"><span class="annot"><span class="annottext">Int -&gt; RFFConfig -&gt; ShowS
+[RFFConfig] -&gt; ShowS
+RFFConfig -&gt; String
+(Int -&gt; RFFConfig -&gt; ShowS)
+-&gt; (RFFConfig -&gt; String)
+-&gt; ([RFFConfig] -&gt; ShowS)
+-&gt; Show RFFConfig
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; RFFConfig -&gt; ShowS
+showsPrec :: Int -&gt; RFFConfig -&gt; ShowS
+$cshow :: RFFConfig -&gt; String
+show :: RFFConfig -&gt; String
+$cshowList :: [RFFConfig] -&gt; ShowS
+showList :: [RFFConfig] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-47"></span><span>
+</span><span id="line-48"></span><span class="annot"><a href="DataFrame.SVM.RFF.html#defaultRFFConfig"><span class="hs-identifier hs-type">defaultRFFConfig</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFConfig"><span class="hs-identifier hs-type">RFFConfig</span></a></span><span>
+</span><span id="line-49"></span><span id="defaultRFFConfig"><span class="annot"><span class="annottext">defaultRFFConfig :: RFFConfig
+</span><a href="DataFrame.SVM.RFF.html#defaultRFFConfig"><span class="hs-identifier hs-var hs-var">defaultRFFConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-50"></span><span>    </span><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFConfig"><span class="hs-identifier hs-type">RFFConfig</span></a></span><span>
+</span><span id="line-51"></span><span>        </span><span class="hs-special">{</span><span> </span><span class="annot"><span class="annottext">rffD :: Int
+</span><a href="DataFrame.SVM.RFF.html#rffD"><span class="hs-identifier hs-var">rffD</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">100</span></span><span>
+</span><span id="line-52"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">rffGamma :: Double
+</span><a href="DataFrame.SVM.RFF.html#rffGamma"><span class="hs-identifier hs-var">rffGamma</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0.1</span></span><span>
+</span><span id="line-53"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">rffC :: Double
+</span><a href="DataFrame.SVM.RFF.html#rffC"><span class="hs-identifier hs-var">rffC</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.0</span></span><span>
+</span><span id="line-54"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">rffMaxIter :: Int
+</span><a href="DataFrame.SVM.RFF.html#rffMaxIter"><span class="hs-identifier hs-var">rffMaxIter</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1000</span></span><span>
+</span><span id="line-55"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">rffTol :: Double
+</span><a href="DataFrame.SVM.RFF.html#rffTol"><span class="hs-identifier hs-var">rffTol</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.0e-4</span></span><span>
+</span><span id="line-56"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">rffSeed :: Int
+</span><a href="DataFrame.SVM.RFF.html#rffSeed"><span class="hs-identifier hs-var">rffSeed</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-57"></span><span>        </span><span class="hs-special">}</span><span>
+</span><span id="line-58"></span><span>
+</span><span id="line-59"></span><span class="annot"><span class="hs-comment">{- | A fitted RFF SVM (binary). 'rffW' / 'rffB' are the random projection;
+'rffCoef' / 'rffIntercept' the linear SVC in feature space.
+-}</span></span><span>
+</span><span id="line-62"></span><span class="hs-keyword">data</span><span> </span><span id="RFFSVMModel"><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFSVMModel"><span class="hs-identifier hs-var">RFFSVMModel</span></a></span></span><span> </span><span id="local-6989586621679133678"><span class="annot"><a href="#local-6989586621679133678"><span class="hs-identifier hs-type">a</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="RFFSVMModel"><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFSVMModel"><span class="hs-identifier hs-var">RFFSVMModel</span></a></span></span><span>
+</span><span id="line-63"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="rffW"><span class="annot"><span class="annottext">forall a. RFFSVMModel a -&gt; Vector (Vector Double)
+</span><a href="DataFrame.SVM.RFF.html#rffW"><span class="hs-identifier hs-var hs-var">rffW</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-64"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffB"><span class="annot"><span class="annottext">forall a. RFFSVMModel a -&gt; Vector Double
+</span><a href="DataFrame.SVM.RFF.html#rffB"><span class="hs-identifier hs-var hs-var">rffB</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-65"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffCoef"><span class="annot"><span class="annottext">forall a. RFFSVMModel a -&gt; Vector Double
+</span><a href="DataFrame.SVM.RFF.html#rffCoef"><span class="hs-identifier hs-var hs-var">rffCoef</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-66"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffIntercept"><span class="annot"><span class="annottext">forall a. RFFSVMModel a -&gt; Double
+</span><a href="DataFrame.SVM.RFF.html#rffIntercept"><span class="hs-identifier hs-var hs-var">rffIntercept</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-67"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffScale"><span class="annot"><span class="annottext">forall a. RFFSVMModel a -&gt; Double
+</span><a href="DataFrame.SVM.RFF.html#rffScale"><span class="hs-identifier hs-var hs-var">rffScale</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-68"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffNegClass"><span class="annot"><span class="annottext">forall a. RFFSVMModel a -&gt; a
+</span><a href="DataFrame.SVM.RFF.html#rffNegClass"><span class="hs-identifier hs-var hs-var">rffNegClass</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="#local-6989586621679133678"><span class="hs-identifier hs-type">a</span></a></span><span>
+</span><span id="line-69"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffPosClass"><span class="annot"><span class="annottext">forall a. RFFSVMModel a -&gt; a
+</span><a href="DataFrame.SVM.RFF.html#rffPosClass"><span class="hs-identifier hs-var hs-var">rffPosClass</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="#local-6989586621679133678"><span class="hs-identifier hs-type">a</span></a></span><span>
+</span><span id="line-70"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rffFeatureNames"><span class="annot"><span class="annottext">forall a. RFFSVMModel a -&gt; Vector Text
+</span><a href="DataFrame.SVM.RFF.html#rffFeatureNames"><span class="hs-identifier hs-var hs-var">rffFeatureNames</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">)</span><span>
+</span><span id="line-71"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-72"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679133869"><span id="local-6989586621679133884"><span id="local-6989586621679133888"><span class="annot"><span class="annottext">Int -&gt; RFFSVMModel a -&gt; ShowS
+[RFFSVMModel a] -&gt; ShowS
+RFFSVMModel a -&gt; String
+(Int -&gt; RFFSVMModel a -&gt; ShowS)
+-&gt; (RFFSVMModel a -&gt; String)
+-&gt; ([RFFSVMModel a] -&gt; ShowS)
+-&gt; Show (RFFSVMModel a)
+forall a. Show a =&gt; Int -&gt; RFFSVMModel a -&gt; ShowS
+forall a. Show a =&gt; [RFFSVMModel a] -&gt; ShowS
+forall a. Show a =&gt; RFFSVMModel a -&gt; String
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: forall a. Show a =&gt; Int -&gt; RFFSVMModel a -&gt; ShowS
+showsPrec :: Int -&gt; RFFSVMModel a -&gt; ShowS
+$cshow :: forall a. Show a =&gt; RFFSVMModel a -&gt; String
+show :: RFFSVMModel a -&gt; String
+$cshowList :: forall a. Show a =&gt; [RFFSVMModel a] -&gt; ShowS
+showList :: [RFFSVMModel a] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-73"></span><span>
+</span><span id="line-74"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679133706"><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679133706"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679133706"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Model.html#Fit"><span class="hs-identifier hs-type">Fit</span></a></span><span> </span><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFConfig"><span class="hs-identifier hs-type">RFFConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679133706"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-75"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="ModelOf"><span class="annot"><a href="DataFrame.Model.html#ModelOf"><span class="hs-identifier hs-var">ModelOf</span></a></span></span><span> </span><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFConfig"><span class="hs-identifier hs-type">RFFConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679133706"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFSVMModel"><span class="hs-identifier hs-type">RFFSVMModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679133706"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-76"></span><span>    </span><span id="local-6989586621679133900"><span class="annot"><span class="annottext">fit :: CheckFrame (FrameReq RFFConfig (Expr a)) (FrameFor (Expr a)) =&gt;
+RFFConfig
+-&gt; Expr a
+-&gt; FrameFor (Expr a)
+-&gt; FitResult (FrameFor (Expr a)) (ModelOf RFFConfig (Expr a))
+</span><a href="#local-6989586621679133900"><span class="hs-identifier hs-var hs-var hs-var">fit</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">RFFConfig -&gt; Expr a -&gt; DataFrame -&gt; RFFSVMModel a
+RFFConfig
+-&gt; Expr a
+-&gt; FrameFor (Expr a)
+-&gt; FitResult (FrameFor (Expr a)) (ModelOf RFFConfig (Expr a))
+forall a.
+(Columnable a, Ord a) =&gt;
+RFFConfig -&gt; Expr a -&gt; DataFrame -&gt; RFFSVMModel a
+</span><a href="DataFrame.SVM.RFF.html#fitRFFSVM"><span class="hs-identifier hs-var">fitRFFSVM</span></a></span><span>
+</span><span id="line-77"></span><span>
+</span><span id="line-78"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679133713"><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679133713"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Model.html#Predict"><span class="hs-identifier hs-type">Predict</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFSVMModel"><span class="hs-identifier hs-type">RFFSVMModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679133713"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-79"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="Prediction"><span class="annot"><a href="DataFrame.Model.html#Prediction"><span class="hs-identifier hs-var">Prediction</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFSVMModel"><span class="hs-identifier hs-type">RFFSVMModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679133713"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679133713"><span class="hs-identifier hs-type">a</span></a></span><span>
+</span><span id="line-80"></span><span>    </span><span id="local-6989586621679133968"><span class="annot"><span class="annottext">predict :: RFFSVMModel a -&gt; Prediction (RFFSVMModel a)
+</span><a href="DataFrame.Model.html#predict"><span class="hs-identifier hs-var hs-var hs-var">predict</span></a></span></span><span> </span><span id="local-6989586621679133969"><span class="annot"><span class="annottext">RFFSVMModel a
+</span><a href="#local-6989586621679133969"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-81"></span><span>        </span><span class="annot"><span class="annottext">Expr Bool -&gt; Expr a -&gt; Expr a -&gt; Expr a
+forall a. Columnable a =&gt; Expr Bool -&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-identifier hs-var">If</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679133971"><span class="hs-identifier hs-var">margin</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double -&gt; Expr Bool
+forall a. (Columnable a, Ord a) =&gt; Expr a -&gt; Expr a -&gt; Expr Bool
+</span><span class="hs-operator hs-var">.&gt;.</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Expr Double
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.lit</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a -&gt; Expr a
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">Lit</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RFFSVMModel a -&gt; a
+forall a. RFFSVMModel a -&gt; a
+</span><a href="DataFrame.SVM.RFF.html#rffPosClass"><span class="hs-identifier hs-var">rffPosClass</span></a></span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a
+</span><a href="#local-6989586621679133969"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a -&gt; Expr a
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">Lit</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RFFSVMModel a -&gt; a
+forall a. RFFSVMModel a -&gt; a
+</span><a href="DataFrame.SVM.RFF.html#rffNegClass"><span class="hs-identifier hs-var">rffNegClass</span></a></span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a
+</span><a href="#local-6989586621679133969"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-82"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-83"></span><span>        </span><span id="local-6989586621679133974"><span class="annot"><span class="annottext">names :: [Text]
+</span><a href="#local-6989586621679133974"><span class="hs-identifier hs-var hs-var">names</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Text -&gt; [Text]
+forall a. Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">V.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RFFSVMModel a -&gt; Vector Text
+forall a. RFFSVMModel a -&gt; Vector Text
+</span><a href="DataFrame.SVM.RFF.html#rffFeatureNames"><span class="hs-identifier hs-var">rffFeatureNames</span></a></span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a
+</span><a href="#local-6989586621679133969"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-84"></span><span>        </span><span id="local-6989586621679133971"><span class="annot"><span class="annottext">margin :: Expr Double
+</span><a href="#local-6989586621679133971"><span class="hs-identifier hs-var hs-var">margin</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-85"></span><span>            </span><span class="annot"><span class="annottext">(Expr Double -&gt; Expr Double -&gt; Expr Double)
+-&gt; Expr Double -&gt; [Expr Double] -&gt; Expr Double
+forall a b. (a -&gt; b -&gt; b) -&gt; b -&gt; [a] -&gt; b
+forall (t :: * -&gt; *) a b.
+Foldable t =&gt;
+(a -&gt; b -&gt; b) -&gt; b -&gt; t a -&gt; b
+</span><span class="hs-identifier hs-var">foldr</span></span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double -&gt; Expr Double
+forall a. (Columnable a, Num a) =&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-operator hs-var">(.+.)</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Expr Double
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.lit</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RFFSVMModel a -&gt; Double
+forall a. RFFSVMModel a -&gt; Double
+</span><a href="DataFrame.SVM.RFF.html#rffIntercept"><span class="hs-identifier hs-var">rffIntercept</span></a></span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a
+</span><a href="#local-6989586621679133969"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">([Expr Double] -&gt; Expr Double) -&gt; [Expr Double] -&gt; Expr Double
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span>
+</span><span id="line-86"></span><span>                </span><span class="hs-special">[</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Expr Double
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.lit</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RFFSVMModel a -&gt; Vector Double
+forall a. RFFSVMModel a -&gt; Vector Double
+</span><a href="DataFrame.SVM.RFF.html#rffCoef"><span class="hs-identifier hs-var">rffCoef</span></a></span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a
+</span><a href="#local-6989586621679133969"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133978"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a -&gt; Double
+forall a. RFFSVMModel a -&gt; Double
+</span><a href="DataFrame.SVM.RFF.html#rffScale"><span class="hs-identifier hs-var">rffScale</span></a></span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a
+</span><a href="#local-6989586621679133969"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double -&gt; Expr Double
+forall a. (Columnable a, Num a) =&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-operator hs-var">.*.</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Expr Double
+</span><a href="#local-6989586621679133980"><span class="hs-identifier hs-var">cosTerm</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133978"><span class="hs-identifier hs-var">r</span></a></span><span>
+</span><span id="line-87"></span><span>                </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679133978"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133978"><span class="hs-identifier hs-var">r</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RFFSVMModel a -&gt; Vector (Vector Double)
+forall a. RFFSVMModel a -&gt; Vector (Vector Double)
+</span><a href="DataFrame.SVM.RFF.html#rffW"><span class="hs-identifier hs-var">rffW</span></a></span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a
+</span><a href="#local-6989586621679133969"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span>
+</span><span id="line-88"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a -&gt; Vector Double
+forall a. RFFSVMModel a -&gt; Vector Double
+</span><a href="DataFrame.SVM.RFF.html#rffCoef"><span class="hs-identifier hs-var">rffCoef</span></a></span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a
+</span><a href="#local-6989586621679133969"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133978"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-89"></span><span>                </span><span class="hs-special">]</span><span>
+</span><span id="line-90"></span><span>        </span><span id="local-6989586621679133980"><span class="annot"><span class="annottext">cosTerm :: Int -&gt; Expr Double
+</span><a href="#local-6989586621679133980"><span class="hs-identifier hs-var hs-var">cosTerm</span></a></span></span><span> </span><span id="local-6989586621679133983"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133983"><span class="hs-identifier hs-var">r</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">cos</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; Double -&gt; Expr Double
+</span><a href="#local-6989586621679133985"><span class="hs-identifier hs-var">linComb</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RFFSVMModel a -&gt; Vector (Vector Double)
+forall a. RFFSVMModel a -&gt; Vector (Vector Double)
+</span><a href="DataFrame.SVM.RFF.html#rffW"><span class="hs-identifier hs-var">rffW</span></a></span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a
+</span><a href="#local-6989586621679133969"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133983"><span class="hs-identifier hs-var">r</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RFFSVMModel a -&gt; Vector Double
+forall a. RFFSVMModel a -&gt; Vector Double
+</span><a href="DataFrame.SVM.RFF.html#rffB"><span class="hs-identifier hs-var">rffB</span></a></span><span> </span><span class="annot"><span class="annottext">RFFSVMModel a
+</span><a href="#local-6989586621679133969"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133983"><span class="hs-identifier hs-var">r</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-91"></span><span>        </span><span id="local-6989586621679133985"><span class="annot"><span class="annottext">linComb :: Vector Double -&gt; Double -&gt; Expr Double
+</span><a href="#local-6989586621679133985"><span class="hs-identifier hs-var hs-var">linComb</span></a></span></span><span> </span><span id="local-6989586621679133987"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679133987"><span class="hs-identifier hs-var">w</span></a></span></span><span> </span><span id="local-6989586621679133988"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679133988"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-92"></span><span>            </span><span class="annot"><span class="annottext">(Expr Double -&gt; Expr Double -&gt; Expr Double)
+-&gt; Expr Double -&gt; [Expr Double] -&gt; Expr Double
+forall a b. (a -&gt; b -&gt; b) -&gt; b -&gt; [a] -&gt; b
+forall (t :: * -&gt; *) a b.
+Foldable t =&gt;
+(a -&gt; b -&gt; b) -&gt; b -&gt; t a -&gt; b
+</span><span class="hs-identifier hs-var">foldr</span></span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double -&gt; Expr Double
+forall a. (Columnable a, Num a) =&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-operator hs-var">(.+.)</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Expr Double
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.lit</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679133988"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">([Expr Double] -&gt; Expr Double) -&gt; [Expr Double] -&gt; Expr Double
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span>
+</span><span id="line-93"></span><span>                </span><span class="hs-special">[</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Expr Double
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.lit</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679133987"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133989"><span class="hs-identifier hs-var">j</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double -&gt; Expr Double
+forall a. (Columnable a, Num a) =&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-operator hs-var">.*.</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text -&gt; Expr Double
+forall a. Columnable a =&gt; Text -&gt; Expr a
+</span><span class="hs-identifier hs-var">Col</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679133991"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-94"></span><span>                </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679133989"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133989"><span class="hs-identifier hs-var">j</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679133991"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679133991"><span class="hs-identifier hs-var">n</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; [Text] -&gt; [(Int, Text)]
+forall a b. [a] -&gt; [b] -&gt; [(a, b)]
+</span><span class="hs-identifier hs-var">zip</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679133974"><span class="hs-identifier hs-var">names</span></a></span><span>
+</span><span id="line-95"></span><span>                </span><span class="hs-special">]</span><span>
+</span><span id="line-96"></span><span>
+</span><span id="line-97"></span><span class="annot"><span class="hs-comment">-- | Fit a binary RFF SVM. Targets with more than two classes are rejected.</span></span><span>
+</span><span id="line-98"></span><span id="local-6989586621679133708"><span class="annot"><a href="DataFrame.SVM.RFF.html#fitRFFSVM"><span class="hs-identifier hs-type">fitRFFSVM</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-99"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679133708"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679133708"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFConfig"><span class="hs-identifier hs-type">RFFConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679133708"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.SVM.RFF.html#RFFSVMModel"><span class="hs-identifier hs-type">RFFSVMModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679133708"><span class="hs-identifier hs-type">a</span></a></span></span><span>
+</span><span id="line-100"></span><span id="fitRFFSVM"><span class="annot"><span class="annottext">fitRFFSVM :: forall a.
+(Columnable a, Ord a) =&gt;
+RFFConfig -&gt; Expr a -&gt; DataFrame -&gt; RFFSVMModel a
+</span><a href="DataFrame.SVM.RFF.html#fitRFFSVM"><span class="hs-identifier hs-var hs-var">fitRFFSVM</span></a></span></span><span> </span><span id="local-6989586621679134028"><span class="annot"><span class="annottext">RFFConfig
+</span><a href="#local-6989586621679134028"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679134029"><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679134029"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span id="local-6989586621679134030"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679134030"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-101"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679134031"><span class="hs-identifier hs-var">classes</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-102"></span><span>        </span><span class="hs-special">[</span><span id="local-6989586621679134032"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134032"><span class="hs-identifier hs-var">neg</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679134033"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134033"><span class="hs-identifier hs-var">pos</span></a></span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; RFFSVMModel a
+</span><a href="#local-6989586621679134034"><span class="hs-identifier hs-var">build</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134032"><span class="hs-identifier hs-var">neg</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134033"><span class="hs-identifier hs-var">pos</span></a></span><span>
+</span><span id="line-103"></span><span>        </span><span class="annot"><span class="annottext">[a]
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">String -&gt; RFFSVMModel a
+forall a. HasCallStack =&gt; String -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">String
+</span><span class="hs-string">&quot;fitRFFSVM: binary classification only (got /= 2 classes)&quot;</span></span><span>
+</span><span id="line-104"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-105"></span><span>    </span><span id="local-6989586621679134036"><span class="annot"><span class="annottext">names :: [Text]
+</span><a href="#local-6989586621679134036"><span class="hs-identifier hs-var hs-var">names</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr a -&gt; DataFrame -&gt; [Text]
+forall a. Expr a -&gt; DataFrame -&gt; [Text]
+</span><span class="hs-identifier hs-var">featureNames</span></span><span> </span><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679134029"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679134030"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-106"></span><span>    </span><span class="hs-special">(</span><span id="local-6989586621679134037"><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679134037"><span class="hs-identifier hs-var">nameVec</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679134038"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679134038"><span class="hs-identifier hs-var">mat</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; DataFrame -&gt; (Vector Text, Vector (Vector Double))
+</span><span class="hs-identifier hs-var">numericMatrix</span></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679134036"><span class="hs-identifier hs-var">names</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679134030"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-107"></span><span>    </span><span id="local-6989586621679134039"><span class="annot"><span class="annottext">ys :: Vector a
+</span><a href="#local-6989586621679134039"><span class="hs-identifier hs-var hs-var">ys</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr a -&gt; DataFrame -&gt; Vector a
+forall a. Columnable a =&gt; Expr a -&gt; DataFrame -&gt; Vector a
+</span><span class="hs-identifier hs-var">targetValues</span></span><span> </span><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679134029"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679134030"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-108"></span><span>    </span><span id="local-6989586621679134031"><span class="annot"><span class="annottext">classes :: [a]
+</span><a href="#local-6989586621679134031"><span class="hs-identifier hs-var hs-var">classes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[a] -&gt; [a]
+forall a. Ord a =&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">sort</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(a -&gt; [a] -&gt; [a]) -&gt; [a] -&gt; [a] -&gt; [a]
+forall a b. (a -&gt; b -&gt; b) -&gt; b -&gt; [a] -&gt; b
+forall (t :: * -&gt; *) a b.
+Foldable t =&gt;
+(a -&gt; b -&gt; b) -&gt; b -&gt; t a -&gt; b
+</span><span class="hs-identifier hs-var">foldr</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; [a] -&gt; [a]
+forall {a}. Eq a =&gt; a -&gt; [a] -&gt; [a]
+</span><a href="#local-6989586621679134040"><span class="hs-identifier hs-var">dedup</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector a -&gt; [a]
+forall a. Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">V.toList</span></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679134039"><span class="hs-identifier hs-var">ys</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-109"></span><span>    </span><span id="local-6989586621679134040"><span class="annot"><span class="annottext">dedup :: a -&gt; [a] -&gt; [a]
+</span><a href="#local-6989586621679134040"><span class="hs-identifier hs-var hs-var">dedup</span></a></span></span><span> </span><span id="local-6989586621679134044"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134044"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span id="local-6989586621679134045"><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679134045"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134044"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; [a] -&gt; Bool
+forall a. Eq a =&gt; a -&gt; [a] -&gt; Bool
+forall (t :: * -&gt; *) a. (Foldable t, Eq a) =&gt; a -&gt; t a -&gt; Bool
+</span><span class="hs-operator hs-var">`elem`</span></span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679134045"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679134045"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134044"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; [a] -&gt; [a]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679134045"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-110"></span><span>    </span><span id="local-6989586621679134047"><span class="annot"><span class="annottext">d :: Int
+</span><a href="#local-6989586621679134047"><span class="hs-identifier hs-var hs-var">d</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Bool
+forall a. Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">V.null</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679134038"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Vector Double
+forall a. Vector a -&gt; a
+</span><span class="hs-identifier hs-var">V.head</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679134038"><span class="hs-identifier hs-var">mat</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-111"></span><span>    </span><span id="local-6989586621679134051"><span class="annot"><span class="annottext">bigD :: Int
+</span><a href="#local-6989586621679134051"><span class="hs-identifier hs-var hs-var">bigD</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RFFConfig -&gt; Int
+</span><a href="DataFrame.SVM.RFF.html#rffD"><span class="hs-identifier hs-var">rffD</span></a></span><span> </span><span class="annot"><span class="annottext">RFFConfig
+</span><a href="#local-6989586621679134028"><span class="hs-identifier hs-var">cfg</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-112"></span><span>    </span><span class="hs-special">(</span><span id="local-6989586621679134053"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679134053"><span class="hs-identifier hs-var">ws</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679134054"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679134054"><span class="hs-identifier hs-var">bs</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+-&gt; Int -&gt; Double -&gt; Gen -&gt; (Vector (Vector Double), Vector Double)
+</span><a href="DataFrame.SVM.RFF.html#sampleRFF"><span class="hs-identifier hs-var">sampleRFF</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134051"><span class="hs-identifier hs-var">bigD</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134047"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RFFConfig -&gt; Double
+</span><a href="DataFrame.SVM.RFF.html#rffGamma"><span class="hs-identifier hs-var">rffGamma</span></a></span><span> </span><span class="annot"><span class="annottext">RFFConfig
+</span><a href="#local-6989586621679134028"><span class="hs-identifier hs-var">cfg</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Gen
+</span><span class="hs-identifier hs-var">mkGen</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RFFConfig -&gt; Int
+</span><a href="DataFrame.SVM.RFF.html#rffSeed"><span class="hs-identifier hs-var">rffSeed</span></a></span><span> </span><span class="annot"><span class="annottext">RFFConfig
+</span><a href="#local-6989586621679134028"><span class="hs-identifier hs-var">cfg</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-113"></span><span>    </span><span id="local-6989586621679134056"><span class="annot"><span class="annottext">scale :: Double
+</span><a href="#local-6989586621679134056"><span class="hs-identifier hs-var hs-var">scale</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134051"><span class="hs-identifier hs-var">bigD</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-114"></span><span>    </span><span id="local-6989586621679134059"><span class="annot"><span class="annottext">z :: Vector (Vector Double)
+</span><a href="#local-6989586621679134059"><span class="hs-identifier hs-var hs-var">z</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Vector Double -&gt; Vector Double)
+-&gt; Vector (Vector Double) -&gt; Vector (Vector Double)
+forall a b. (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">V.map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double)
+-&gt; Vector Double -&gt; Double -&gt; Vector Double -&gt; Vector Double
+</span><a href="DataFrame.SVM.RFF.html#featureRow"><span class="hs-identifier hs-var">featureRow</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679134053"><span class="hs-identifier hs-var">ws</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679134054"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679134056"><span class="hs-identifier hs-var">scale</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679134038"><span class="hs-identifier hs-var">mat</span></a></span><span>
+</span><span id="line-115"></span><span>    </span><span id="local-6989586621679134062"><span class="annot"><span class="annottext">featNames :: Vector Text
+</span><a href="#local-6989586621679134062"><span class="hs-identifier hs-var hs-var">featNames</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; Vector Text
+forall a. [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.fromList</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;rff&quot;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">String -&gt; Text
+</span><span class="hs-identifier hs-var">T.pack</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; String
+forall a. Show a =&gt; a -&gt; String
+</span><span class="hs-identifier hs-var">show</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134066"><span class="hs-identifier hs-var">r</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679134066"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134066"><span class="hs-identifier hs-var">r</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134051"><span class="hs-identifier hs-var">bigD</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span class="hs-special">]</span><span>
+</span><span id="line-116"></span><span>    </span><span id="local-6989586621679134034"><span class="annot"><span class="annottext">build :: a -&gt; a -&gt; RFFSVMModel a
+</span><a href="#local-6989586621679134034"><span class="hs-identifier hs-var hs-var">build</span></a></span></span><span> </span><span id="local-6989586621679134067"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134067"><span class="hs-identifier hs-var">neg</span></a></span></span><span> </span><span id="local-6989586621679134068"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134068"><span class="hs-identifier hs-var">pos</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-117"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679134069"><span class="annot"><span class="annottext">labels :: Vector Double
+</span><a href="#local-6989586621679134069"><span class="hs-identifier hs-var hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Double) -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector a -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679134039"><span class="hs-identifier hs-var">ys</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679134071"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134071"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679134039"><span class="hs-identifier hs-var">ys</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int -&gt; a
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134071"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134068"><span class="hs-identifier hs-var">pos</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="hs-glyph">-</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-118"></span><span>            </span><span id="local-6989586621679134072"><span class="annot"><span class="annottext">solverCfg :: SolverConfig
+</span><a href="#local-6989586621679134072"><span class="hs-identifier hs-var hs-var">solverCfg</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-119"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">SolverConfig</span></span><span>
+</span><span id="line-120"></span><span>                    </span><span class="hs-special">{</span><span> </span><span class="annot"><span class="annottext">scL1Lambda :: Double
+</span><span class="hs-identifier hs-var">scL1Lambda</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-121"></span><span>                    </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scL2Lambda :: Double
+</span><span class="hs-identifier hs-var">scL2Lambda</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">RFFConfig -&gt; Double
+</span><a href="DataFrame.SVM.RFF.html#rffC"><span class="hs-identifier hs-var">rffC</span></a></span><span> </span><span class="annot"><span class="annottext">RFFConfig
+</span><a href="#local-6989586621679134028"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-122"></span><span>                    </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scMaxIter :: Int
+</span><span class="hs-identifier hs-var">scMaxIter</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">RFFConfig -&gt; Int
+</span><a href="DataFrame.SVM.RFF.html#rffMaxIter"><span class="hs-identifier hs-var">rffMaxIter</span></a></span><span> </span><span class="annot"><span class="annottext">RFFConfig
+</span><a href="#local-6989586621679134028"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-123"></span><span>                    </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scTol :: Double
+</span><span class="hs-identifier hs-var">scTol</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">RFFConfig -&gt; Double
+</span><a href="DataFrame.SVM.RFF.html#rffTol"><span class="hs-identifier hs-var">rffTol</span></a></span><span> </span><span class="annot"><span class="annottext">RFFConfig
+</span><a href="#local-6989586621679134028"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-124"></span><span>                    </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scSampleWeights :: Maybe (Vector Double)
+</span><span class="hs-identifier hs-var">scSampleWeights</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Double)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-125"></span><span>                    </span><span class="hs-special">}</span><span>
+</span><span id="line-126"></span><span>            </span><span id="local-6989586621679134079"><span class="annot"><span class="annottext">model :: LinearModel
+</span><a href="#local-6989586621679134079"><span class="hs-identifier hs-var hs-var">model</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SmoothLoss
+-&gt; SolverConfig
+-&gt; Vector (Vector Double)
+-&gt; Vector Double
+-&gt; Vector Text
+-&gt; LinearModel
+</span><span class="hs-identifier hs-var">fitProx</span></span><span> </span><span class="annot"><span class="annottext">SmoothLoss
+</span><span class="hs-identifier hs-var">sqHingeLoss</span></span><span> </span><span class="annot"><span class="annottext">SolverConfig
+</span><a href="#local-6989586621679134072"><span class="hs-identifier hs-var">solverCfg</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679134059"><span class="hs-identifier hs-var">z</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679134069"><span class="hs-identifier hs-var">labels</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679134062"><span class="hs-identifier hs-var">featNames</span></a></span><span>
+</span><span id="line-127"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+-&gt; Vector Double
+-&gt; Vector Double
+-&gt; Double
+-&gt; Double
+-&gt; a
+-&gt; a
+-&gt; Vector Text
+-&gt; RFFSVMModel a
+forall a.
+Vector (Vector Double)
+-&gt; Vector Double
+-&gt; Vector Double
+-&gt; Double
+-&gt; Double
+-&gt; a
+-&gt; a
+-&gt; Vector Text
+-&gt; RFFSVMModel a
+</span><a href="DataFrame.SVM.RFF.html#RFFSVMModel"><span class="hs-identifier hs-var">RFFSVMModel</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679134053"><span class="hs-identifier hs-var">ws</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679134054"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Vector Double
+</span><span class="hs-identifier hs-var">lmWeights</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679134079"><span class="hs-identifier hs-var">model</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Double
+</span><span class="hs-identifier hs-var">lmIntercept</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679134079"><span class="hs-identifier hs-var">model</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679134056"><span class="hs-identifier hs-var">scale</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134067"><span class="hs-identifier hs-var">neg</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679134068"><span class="hs-identifier hs-var">pos</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679134037"><span class="hs-identifier hs-var">nameVec</span></a></span><span>
+</span><span id="line-128"></span><span>
+</span><span id="line-129"></span><span class="annot"><a href="DataFrame.SVM.RFF.html#sampleRFF"><span class="hs-identifier hs-type">sampleRFF</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-130"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Gen</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-131"></span><span id="sampleRFF"><span class="annot"><span class="annottext">sampleRFF :: Int
+-&gt; Int -&gt; Double -&gt; Gen -&gt; (Vector (Vector Double), Vector Double)
+</span><a href="DataFrame.SVM.RFF.html#sampleRFF"><span class="hs-identifier hs-var hs-var">sampleRFF</span></a></span></span><span> </span><span id="local-6989586621679134082"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134082"><span class="hs-identifier hs-var">bigD</span></a></span></span><span> </span><span id="local-6989586621679134083"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134083"><span class="hs-identifier hs-var">d</span></a></span></span><span> </span><span id="local-6989586621679134084"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679134084"><span class="hs-identifier hs-var">gamma</span></a></span></span><span> </span><span id="local-6989586621679134085"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134085"><span class="hs-identifier hs-var">g0</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Vector Double] -&gt; Vector (Vector Double)
+forall a. [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.fromList</span></span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679134086"><span class="hs-identifier hs-var">ws</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; Vector Double
+forall a. Unbox a =&gt; [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.fromList</span></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679134088"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-132"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-133"></span><span>    </span><span id="local-6989586621679134089"><span class="annot"><span class="annottext">sigma :: Double
+</span><a href="#local-6989586621679134089"><span class="hs-identifier hs-var hs-var">sigma</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679134084"><span class="hs-identifier hs-var">gamma</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-134"></span><span>    </span><span class="hs-special">(</span><span id="local-6989586621679134086"><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679134086"><span class="hs-identifier hs-var">ws</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679134090"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134090"><span class="hs-identifier hs-var">g1</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Gen -&gt; [Vector Double] -&gt; ([Vector Double], Gen)
+</span><a href="#local-6989586621679134091"><span class="hs-identifier hs-var">goW</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134082"><span class="hs-identifier hs-var">bigD</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134085"><span class="hs-identifier hs-var">g0</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-135"></span><span>    </span><span id="local-6989586621679134091"><span class="annot"><span class="annottext">goW :: Int -&gt; Gen -&gt; [Vector Double] -&gt; ([Vector Double], Gen)
+</span><a href="#local-6989586621679134091"><span class="hs-identifier hs-var hs-var">goW</span></a></span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span id="local-6989586621679134092"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134092"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span id="local-6989586621679134093"><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679134093"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Vector Double] -&gt; [Vector Double]
+forall a. [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">reverse</span></span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679134093"><span class="hs-identifier hs-var">acc</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134092"><span class="hs-identifier hs-var">g</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-136"></span><span>    </span><span class="annot"><a href="#local-6989586621679134091"><span class="hs-identifier hs-var">goW</span></a></span><span> </span><span id="local-6989586621679134095"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134095"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679134096"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134096"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span id="local-6989586621679134097"><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679134097"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-137"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679134098"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679134098"><span class="hs-identifier hs-var">vec</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679134099"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134099"><span class="hs-identifier hs-var">g'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Gen -&gt; (Vector Double, Gen)
+</span><span class="hs-identifier hs-var">gaussianVector</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134083"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134096"><span class="hs-identifier hs-var">g</span></a></span><span>
+</span><span id="line-138"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Gen -&gt; [Vector Double] -&gt; ([Vector Double], Gen)
+</span><a href="#local-6989586621679134091"><span class="hs-identifier hs-var">goW</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134095"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134099"><span class="hs-identifier hs-var">g'</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Double) -&gt; Vector Double -&gt; Vector Double
+forall a b. (Unbox a, Unbox b) =&gt; (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">VU.map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679134089"><span class="hs-identifier hs-var">sigma</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679134098"><span class="hs-identifier hs-var">vec</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; [Vector Double] -&gt; [Vector Double]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679134097"><span class="hs-identifier hs-var">acc</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-139"></span><span>    </span><span id="local-6989586621679134088"><span class="annot"><span class="annottext">bs :: [Double]
+</span><a href="#local-6989586621679134088"><span class="hs-identifier hs-var hs-var">bs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; [Double] -&gt; [Double]
+forall a. Int -&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">take</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134082"><span class="hs-identifier hs-var">bigD</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Gen -&gt; [Double]
+</span><a href="#local-6989586621679134102"><span class="hs-identifier hs-var">goB</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134090"><span class="hs-identifier hs-var">g1</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-140"></span><span>    </span><span id="local-6989586621679134102"><span class="annot"><span class="annottext">goB :: Gen -&gt; [Double]
+</span><a href="#local-6989586621679134102"><span class="hs-identifier hs-var hs-var">goB</span></a></span></span><span> </span><span id="local-6989586621679134107"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134107"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679134108"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679134108"><span class="hs-identifier hs-var">u</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679134109"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134109"><span class="hs-identifier hs-var">g'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Gen -&gt; (Double, Gen)
+</span><span class="hs-identifier hs-var">nextDouble</span></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134107"><span class="hs-identifier hs-var">g</span></a></span><span> </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679134108"><span class="hs-identifier hs-var">u</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+forall a. Floating a =&gt; a
+</span><span class="hs-identifier hs-var">pi</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; [Double] -&gt; [Double]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">Gen -&gt; [Double]
+</span><a href="#local-6989586621679134102"><span class="hs-identifier hs-var">goB</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679134109"><span class="hs-identifier hs-var">g'</span></a></span><span>
+</span><span id="line-141"></span><span>
+</span><span id="line-142"></span><span class="annot"><a href="DataFrame.SVM.RFF.html#featureRow"><span class="hs-identifier hs-type">featureRow</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-143"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-144"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-145"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-146"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-147"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-148"></span><span id="featureRow"><span class="annot"><span class="annottext">featureRow :: Vector (Vector Double)
+-&gt; Vector Double -&gt; Double -&gt; Vector Double -&gt; Vector Double
+</span><a href="DataFrame.SVM.RFF.html#featureRow"><span class="hs-identifier hs-var hs-var">featureRow</span></a></span></span><span> </span><span id="local-6989586621679134111"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679134111"><span class="hs-identifier hs-var">ws</span></a></span></span><span> </span><span id="local-6989586621679134112"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679134112"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span id="local-6989586621679134113"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679134113"><span class="hs-identifier hs-var">scale</span></a></span></span><span> </span><span id="local-6989586621679134114"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679134114"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-149"></span><span>    </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Double) -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679134111"><span class="hs-identifier hs-var">ws</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">((Int -&gt; Double) -&gt; Vector Double)
+-&gt; (Int -&gt; Double) -&gt; Vector Double
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679134115"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134115"><span class="hs-identifier hs-var">r</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-150"></span><span>        </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679134113"><span class="hs-identifier hs-var">scale</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">cos</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; Vector Double -&gt; Double
+</span><span class="hs-identifier hs-var">dot</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679134111"><span class="hs-identifier hs-var">ws</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134115"><span class="hs-identifier hs-var">r</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679134114"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679134112"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679134115"><span class="hs-identifier hs-var">r</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-151"></span></pre></body></html>

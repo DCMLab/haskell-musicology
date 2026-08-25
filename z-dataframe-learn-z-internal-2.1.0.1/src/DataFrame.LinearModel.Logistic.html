@@ -1,0 +1,400 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE FlexibleInstances #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE MultiParamTypeClasses #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE TypeFamilies #-}</span><span>
+</span><span id="line-5"></span><span class="hs-pragma">{-# LANGUAGE UndecidableInstances #-}</span><span>
+</span><span id="line-6"></span><span>
+</span><span id="line-7"></span><span class="annot"><span class="hs-comment">{- | Logistic regression: binary and one-vs-rest multiclass over the FISTA
+solver. 'fit' trains a 'LogisticModel'; 'predict' is the arg-max class decision.
+Per-class margins and (normalized) probabilities stay available as named
+auxiliary expressions.
+-}</span></span><span>
+</span><span id="line-12"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html"><span class="hs-identifier">DataFrame.LinearModel.Logistic</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-13"></span><span>    </span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticConfig"><span class="hs-identifier">LogisticConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#defaultLogisticConfig"><span class="hs-identifier">defaultLogisticConfig</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticModel"><span class="hs-identifier">LogisticModel</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#logisticMarginExprs"><span class="hs-identifier">logisticMarginExprs</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span>    </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#logisticProbExprs"><span class="hs-identifier">logisticProbExprs</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-19"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-20"></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Parallel.Strategies</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Strategy</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">parList</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">rseq</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">using</span></span><span class="hs-special">)</span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.List</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">sort</span></span><span class="hs-special">)</span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Map.Strict</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">M</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-25"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-26"></span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Featurize.Internal</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-28"></span><span>    </span><span class="annot"><span class="hs-identifier">affineExpr</span></span><span class="hs-special">,</span><span>
+</span><span id="line-29"></span><span>    </span><span class="annot"><span class="hs-identifier">argMaxExpr</span></span><span class="hs-special">,</span><span>
+</span><span id="line-30"></span><span>    </span><span class="annot"><span class="hs-identifier">featureNames</span></span><span class="hs-special">,</span><span>
+</span><span id="line-31"></span><span>    </span><span class="annot"><span class="hs-identifier">numericMatrix</span></span><span class="hs-special">,</span><span>
+</span><span id="line-32"></span><span>    </span><span class="annot"><span class="hs-identifier">targetValues</span></span><span class="hs-special">,</span><span>
+</span><span id="line-33"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Functions</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">F</span></span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Column</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Columnable</span></span><span class="hs-special">)</span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">DataFrame</span></span><span class="hs-special">)</span><span>
+</span><span id="line-37"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span class="hs-special">)</span><span>
+</span><span id="line-38"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearSolver</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-39"></span><span>    </span><span class="annot"><span class="hs-identifier">LinearModel</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-40"></span><span>    </span><span class="annot"><span class="hs-identifier">SolverConfig</span></span><span class="hs-special">,</span><span>
+</span><span id="line-41"></span><span>    </span><span class="annot"><span class="hs-identifier">defaultSolverConfig</span></span><span class="hs-special">,</span><span>
+</span><span id="line-42"></span><span>    </span><span class="annot"><span class="hs-identifier">fitL1Logistic</span></span><span class="hs-special">,</span><span>
+</span><span id="line-43"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-44"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span>
+</span><span id="line-45"></span><span>
+</span><span id="line-46"></span><span class="annot"><span class="hs-comment">-- | Hyperparameters for logistic regression (the FISTA solver config).</span></span><span>
+</span><span id="line-47"></span><span class="hs-keyword">newtype</span><span> </span><span id="LogisticConfig"><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticConfig"><span class="hs-identifier hs-var">LogisticConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="LogisticConfig"><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticConfig"><span class="hs-identifier hs-var">LogisticConfig</span></a></span></span><span> </span><span class="hs-special">{</span><span id="lgSolver"><span class="annot"><span class="annottext">LogisticConfig -&gt; SolverConfig
+</span><a href="DataFrame.LinearModel.Logistic.html#lgSolver"><span class="hs-identifier hs-var hs-var">lgSolver</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">SolverConfig</span></span><span class="hs-special">}</span><span>
+</span><span id="line-48"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679130000"><span id="local-6989586621679130005"><span class="annot"><span class="annottext">LogisticConfig -&gt; LogisticConfig -&gt; Bool
+(LogisticConfig -&gt; LogisticConfig -&gt; Bool)
+-&gt; (LogisticConfig -&gt; LogisticConfig -&gt; Bool) -&gt; Eq LogisticConfig
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: LogisticConfig -&gt; LogisticConfig -&gt; Bool
+== :: LogisticConfig -&gt; LogisticConfig -&gt; Bool
+$c/= :: LogisticConfig -&gt; LogisticConfig -&gt; Bool
+/= :: LogisticConfig -&gt; LogisticConfig -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679130012"><span id="local-6989586621679130018"><span id="local-6989586621679130022"><span class="annot"><span class="annottext">Int -&gt; LogisticConfig -&gt; ShowS
+[LogisticConfig] -&gt; ShowS
+LogisticConfig -&gt; String
+(Int -&gt; LogisticConfig -&gt; ShowS)
+-&gt; (LogisticConfig -&gt; String)
+-&gt; ([LogisticConfig] -&gt; ShowS)
+-&gt; Show LogisticConfig
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; LogisticConfig -&gt; ShowS
+showsPrec :: Int -&gt; LogisticConfig -&gt; ShowS
+$cshow :: LogisticConfig -&gt; String
+show :: LogisticConfig -&gt; String
+$cshowList :: [LogisticConfig] -&gt; ShowS
+showList :: [LogisticConfig] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-49"></span><span>
+</span><span id="line-50"></span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#defaultLogisticConfig"><span class="hs-identifier hs-type">defaultLogisticConfig</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticConfig"><span class="hs-identifier hs-type">LogisticConfig</span></a></span><span>
+</span><span id="line-51"></span><span id="defaultLogisticConfig"><span class="annot"><span class="annottext">defaultLogisticConfig :: LogisticConfig
+</span><a href="DataFrame.LinearModel.Logistic.html#defaultLogisticConfig"><span class="hs-identifier hs-var hs-var">defaultLogisticConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SolverConfig -&gt; LogisticConfig
+</span><a href="DataFrame.LinearModel.Logistic.html#LogisticConfig"><span class="hs-identifier hs-var">LogisticConfig</span></a></span><span> </span><span class="annot"><span class="annottext">SolverConfig
+</span><span class="hs-identifier hs-var">defaultSolverConfig</span></span><span>
+</span><span id="line-52"></span><span>
+</span><span id="line-53"></span><span class="annot"><span class="hs-comment">{- | A fitted (one-vs-rest) logistic model: parallel vectors of class labels and
+their binary sub-models. 'lgModels' carries sklearn's per-class @coef_@.
+-}</span></span><span>
+</span><span id="line-56"></span><span class="hs-keyword">data</span><span> </span><span id="LogisticModel"><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticModel"><span class="hs-identifier hs-var">LogisticModel</span></a></span></span><span> </span><span id="local-6989586621679129854"><span class="annot"><a href="#local-6989586621679129854"><span class="hs-identifier hs-type">a</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="LogisticModel"><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticModel"><span class="hs-identifier hs-var">LogisticModel</span></a></span></span><span>
+</span><span id="line-57"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="lgClasses"><span class="annot"><span class="annottext">forall a. LogisticModel a -&gt; Vector a
+</span><a href="DataFrame.LinearModel.Logistic.html#lgClasses"><span class="hs-identifier hs-var hs-var">lgClasses</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679129854"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-58"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="lgModels"><span class="annot"><span class="annottext">forall a. LogisticModel a -&gt; Vector LinearModel
+</span><a href="DataFrame.LinearModel.Logistic.html#lgModels"><span class="hs-identifier hs-var hs-var">lgModels</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">LinearModel</span></span><span class="hs-special">)</span><span>
+</span><span id="line-59"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-60"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679130030"><span id="local-6989586621679130036"><span class="annot"><span class="annottext">LogisticModel a -&gt; LogisticModel a -&gt; Bool
+(LogisticModel a -&gt; LogisticModel a -&gt; Bool)
+-&gt; (LogisticModel a -&gt; LogisticModel a -&gt; Bool)
+-&gt; Eq (LogisticModel a)
+forall a. Eq a =&gt; LogisticModel a -&gt; LogisticModel a -&gt; Bool
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: forall a. Eq a =&gt; LogisticModel a -&gt; LogisticModel a -&gt; Bool
+== :: LogisticModel a -&gt; LogisticModel a -&gt; Bool
+$c/= :: forall a. Eq a =&gt; LogisticModel a -&gt; LogisticModel a -&gt; Bool
+/= :: LogisticModel a -&gt; LogisticModel a -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679130042"><span id="local-6989586621679130049"><span id="local-6989586621679130053"><span class="annot"><span class="annottext">Int -&gt; LogisticModel a -&gt; ShowS
+[LogisticModel a] -&gt; ShowS
+LogisticModel a -&gt; String
+(Int -&gt; LogisticModel a -&gt; ShowS)
+-&gt; (LogisticModel a -&gt; String)
+-&gt; ([LogisticModel a] -&gt; ShowS)
+-&gt; Show (LogisticModel a)
+forall a. Show a =&gt; Int -&gt; LogisticModel a -&gt; ShowS
+forall a. Show a =&gt; [LogisticModel a] -&gt; ShowS
+forall a. Show a =&gt; LogisticModel a -&gt; String
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: forall a. Show a =&gt; Int -&gt; LogisticModel a -&gt; ShowS
+showsPrec :: Int -&gt; LogisticModel a -&gt; ShowS
+$cshow :: forall a. Show a =&gt; LogisticModel a -&gt; String
+show :: LogisticModel a -&gt; String
+$cshowList :: forall a. Show a =&gt; [LogisticModel a] -&gt; ShowS
+showList :: [LogisticModel a] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-61"></span><span>
+</span><span id="line-62"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679129875"><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679129875"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679129875"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Model.html#Fit"><span class="hs-identifier hs-type">Fit</span></a></span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticConfig"><span class="hs-identifier hs-type">LogisticConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679129875"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-63"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="ModelOf"><span class="annot"><a href="DataFrame.Model.html#ModelOf"><span class="hs-identifier hs-var">ModelOf</span></a></span></span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticConfig"><span class="hs-identifier hs-type">LogisticConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679129875"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticModel"><span class="hs-identifier hs-type">LogisticModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679129875"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-64"></span><span>    </span><span id="local-6989586621679130064"><span class="annot"><span class="annottext">fit :: CheckFrame
+  (FrameReq LogisticConfig (Expr a)) (FrameFor (Expr a)) =&gt;
+LogisticConfig
+-&gt; Expr a
+-&gt; FrameFor (Expr a)
+-&gt; FitResult (FrameFor (Expr a)) (ModelOf LogisticConfig (Expr a))
+</span><a href="DataFrame.Model.html#fit"><span class="hs-identifier hs-var hs-var hs-var">fit</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">LogisticConfig -&gt; Expr a -&gt; DataFrame -&gt; LogisticModel a
+LogisticConfig
+-&gt; Expr a
+-&gt; FrameFor (Expr a)
+-&gt; FitResult (FrameFor (Expr a)) (ModelOf LogisticConfig (Expr a))
+forall a.
+(Columnable a, Ord a) =&gt;
+LogisticConfig -&gt; Expr a -&gt; DataFrame -&gt; LogisticModel a
+</span><a href="DataFrame.LinearModel.Logistic.html#fitLogistic"><span class="hs-identifier hs-var">fitLogistic</span></a></span><span>
+</span><span id="line-65"></span><span>
+</span><span id="line-66"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679129882"><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679129882"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679129882"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Model.html#Predict"><span class="hs-identifier hs-type">Predict</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticModel"><span class="hs-identifier hs-type">LogisticModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679129882"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-67"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="Prediction"><span class="annot"><a href="DataFrame.Model.html#Prediction"><span class="hs-identifier hs-var">Prediction</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticModel"><span class="hs-identifier hs-type">LogisticModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679129882"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679129882"><span class="hs-identifier hs-type">a</span></a></span><span>
+</span><span id="line-68"></span><span>    </span><span id="local-6989586621679130072"><span class="annot"><span class="annottext">predict :: LogisticModel a -&gt; Prediction (LogisticModel a)
+</span><a href="DataFrame.Model.html#predict"><span class="hs-identifier hs-var hs-var hs-var">predict</span></a></span></span><span> </span><span id="local-6989586621679130073"><span class="annot"><span class="annottext">LogisticModel a
+</span><a href="#local-6989586621679130073"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(a, Expr Double)] -&gt; Expr a
+forall a. Columnable a =&gt; [(a, Expr Double)] -&gt; Expr a
+</span><span class="hs-identifier hs-var">argMaxExpr</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogisticModel a -&gt; [(a, Expr Double)]
+forall a. LogisticModel a -&gt; [(a, Expr Double)]
+</span><a href="DataFrame.LinearModel.Logistic.html#labelledMargins"><span class="hs-identifier hs-var">labelledMargins</span></a></span><span> </span><span class="annot"><span class="annottext">LogisticModel a
+</span><a href="#local-6989586621679130073"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-69"></span><span>
+</span><span id="line-70"></span><span class="annot"><span class="hs-comment">-- | Fit one-vs-rest logistic regression; the target column supplies the classes.</span></span><span>
+</span><span id="line-71"></span><span id="local-6989586621679129877"><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#fitLogistic"><span class="hs-identifier hs-type">fitLogistic</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-72"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679129877"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679129877"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span>
+</span><span id="line-73"></span><span>    </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticConfig"><span class="hs-identifier hs-type">LogisticConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679129877"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticModel"><span class="hs-identifier hs-type">LogisticModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679129877"><span class="hs-identifier hs-type">a</span></a></span></span><span>
+</span><span id="line-74"></span><span id="fitLogistic"><span class="annot"><span class="annottext">fitLogistic :: forall a.
+(Columnable a, Ord a) =&gt;
+LogisticConfig -&gt; Expr a -&gt; DataFrame -&gt; LogisticModel a
+</span><a href="DataFrame.LinearModel.Logistic.html#fitLogistic"><span class="hs-identifier hs-var hs-var">fitLogistic</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticConfig"><span class="hs-identifier hs-type">LogisticConfig</span></a></span><span> </span><span id="local-6989586621679130089"><span class="annot"><span class="annottext">SolverConfig
+</span><a href="#local-6989586621679130089"><span class="hs-identifier hs-var">cfg</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679130090"><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679130090"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span id="local-6989586621679130091"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679130091"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-75"></span><span>    </span><span class="annot"><span class="annottext">Vector a -&gt; Vector LinearModel -&gt; LogisticModel a
+forall a. Vector a -&gt; Vector LinearModel -&gt; LogisticModel a
+</span><a href="DataFrame.LinearModel.Logistic.html#LogisticModel"><span class="hs-identifier hs-var">LogisticModel</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[a] -&gt; Vector a
+forall a. [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.fromList</span></span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679130093"><span class="hs-identifier hs-var">classes</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[LinearModel] -&gt; Vector LinearModel
+forall a. [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.fromList</span></span><span> </span><span class="annot"><span class="annottext">[LinearModel]
+</span><a href="#local-6989586621679130094"><span class="hs-identifier hs-var">models</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-76"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-77"></span><span>    </span><span id="local-6989586621679130095"><span class="annot"><span class="annottext">names :: [Text]
+</span><a href="#local-6989586621679130095"><span class="hs-identifier hs-var hs-var">names</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr a -&gt; DataFrame -&gt; [Text]
+forall a. Expr a -&gt; DataFrame -&gt; [Text]
+</span><span class="hs-identifier hs-var">featureNames</span></span><span> </span><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679130090"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679130091"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-78"></span><span>    </span><span class="hs-special">(</span><span id="local-6989586621679130096"><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679130096"><span class="hs-identifier hs-var">nameVec</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679130097"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679130097"><span class="hs-identifier hs-var">mat</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; DataFrame -&gt; (Vector Text, Matrix)
+</span><span class="hs-identifier hs-var">numericMatrix</span></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679130095"><span class="hs-identifier hs-var">names</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679130091"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-79"></span><span>    </span><span id="local-6989586621679130098"><span class="annot"><span class="annottext">ys :: Vector a
+</span><a href="#local-6989586621679130098"><span class="hs-identifier hs-var hs-var">ys</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr a -&gt; DataFrame -&gt; Vector a
+forall a. Columnable a =&gt; Expr a -&gt; DataFrame -&gt; Vector a
+</span><span class="hs-identifier hs-var">targetValues</span></span><span> </span><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679130090"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679130091"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-80"></span><span>    </span><span id="local-6989586621679130093"><span class="annot"><span class="annottext">classes :: [a]
+</span><a href="#local-6989586621679130093"><span class="hs-identifier hs-var hs-var">classes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[a] -&gt; [a]
+forall a. Ord a =&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">sort</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(a -&gt; [a] -&gt; [a]) -&gt; [a] -&gt; [a] -&gt; [a]
+forall a b. (a -&gt; b -&gt; b) -&gt; b -&gt; [a] -&gt; b
+forall (t :: * -&gt; *) a b.
+Foldable t =&gt;
+(a -&gt; b -&gt; b) -&gt; b -&gt; t a -&gt; b
+</span><span class="hs-identifier hs-var">foldr</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; [a] -&gt; [a]
+forall {a}. Eq a =&gt; a -&gt; [a] -&gt; [a]
+</span><a href="#local-6989586621679130100"><span class="hs-identifier hs-var">dedup</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector a -&gt; [a]
+forall a. Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">V.toList</span></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679130098"><span class="hs-identifier hs-var">ys</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-81"></span><span>    </span><span id="local-6989586621679130100"><span class="annot"><span class="annottext">dedup :: a -&gt; [a] -&gt; [a]
+</span><a href="#local-6989586621679130100"><span class="hs-identifier hs-var hs-var">dedup</span></a></span></span><span> </span><span id="local-6989586621679130105"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679130105"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span id="local-6989586621679130106"><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679130106"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679130105"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; [a] -&gt; Bool
+forall a. Eq a =&gt; a -&gt; [a] -&gt; Bool
+forall (t :: * -&gt; *) a. (Foldable t, Eq a) =&gt; a -&gt; t a -&gt; Bool
+</span><span class="hs-operator hs-var">`elem`</span></span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679130106"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679130106"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679130105"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; [a] -&gt; [a]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679130106"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-82"></span><span>    </span><span id="local-6989586621679130108"><span class="annot"><span class="annottext">fitOne :: a -&gt; LinearModel
+</span><a href="#local-6989586621679130108"><span class="hs-identifier hs-var hs-var">fitOne</span></a></span></span><span> </span><span id="local-6989586621679130109"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679130109"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-83"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679130110"><span class="annot"><span class="annottext">labels :: Vector Double
+</span><a href="#local-6989586621679130110"><span class="hs-identifier hs-var hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-84"></span><span>                </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Double) -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector a -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679130098"><span class="hs-identifier hs-var">ys</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679130113"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679130113"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679130098"><span class="hs-identifier hs-var">ys</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int -&gt; a
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679130113"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679130109"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="hs-glyph">-</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-85"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">SolverConfig
+-&gt; Matrix -&gt; Vector Double -&gt; Vector Text -&gt; LinearModel
+</span><span class="hs-identifier hs-var">fitL1Logistic</span></span><span> </span><span class="annot"><span class="annottext">SolverConfig
+</span><a href="#local-6989586621679130089"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679130097"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679130110"><span class="hs-identifier hs-var">labels</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679130096"><span class="hs-identifier hs-var">nameVec</span></a></span><span>
+</span><span id="line-86"></span><span>    </span><span class="hs-comment">-- Binary one-vs-rest fits two sign-mirrored models; solve once and negate.</span><span>
+</span><span id="line-87"></span><span>    </span><span class="hs-comment">-- Multiclass fits the per-class binary problems in parallel.</span><span>
+</span><span id="line-88"></span><span>    </span><span id="local-6989586621679130094"><span class="annot"><span class="annottext">models :: [LinearModel]
+</span><a href="#local-6989586621679130094"><span class="hs-identifier hs-var hs-var">models</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679130093"><span class="hs-identifier hs-var">classes</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-89"></span><span>        </span><span class="hs-special">[</span><span id="local-6989586621679130115"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679130115"><span class="hs-identifier hs-var">c0</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679130116"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679130116"><span class="hs-identifier hs-var">_c1</span></a></span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679130117"><span class="annot"><span class="annottext">m0 :: LinearModel
+</span><a href="#local-6989586621679130117"><span class="hs-identifier hs-var hs-var">m0</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a -&gt; LinearModel
+</span><a href="#local-6989586621679130108"><span class="hs-identifier hs-var">fitOne</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679130115"><span class="hs-identifier hs-var">c0</span></a></span><span> </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679130117"><span class="hs-identifier hs-var">m0</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">LinearModel -&gt; LinearModel
+</span><a href="DataFrame.LinearModel.Logistic.html#negateModel"><span class="hs-identifier hs-var">negateModel</span></a></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679130117"><span class="hs-identifier hs-var">m0</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-90"></span><span>        </span><span class="annot"><span class="annottext">[a]
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(a -&gt; LinearModel) -&gt; [a] -&gt; [LinearModel]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; LinearModel
+</span><a href="#local-6989586621679130108"><span class="hs-identifier hs-var">fitOne</span></a></span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679130093"><span class="hs-identifier hs-var">classes</span></a></span><span> </span><span class="annot"><span class="annottext">[LinearModel] -&gt; Strategy [LinearModel] -&gt; [LinearModel]
+forall a. a -&gt; Strategy a -&gt; a
+</span><span class="hs-operator hs-var">`using`</span></span><span> </span><span class="annot"><span class="annottext">Strategy LinearModel -&gt; Strategy [LinearModel]
+forall a. Strategy a -&gt; Strategy [a]
+</span><span class="hs-identifier hs-var">parList</span></span><span> </span><span class="annot"><span class="annottext">Strategy LinearModel
+</span><a href="DataFrame.LinearModel.Logistic.html#forceModel"><span class="hs-identifier hs-var">forceModel</span></a></span><span>
+</span><span id="line-91"></span><span>
+</span><span id="line-92"></span><span class="annot"><span class="hs-comment">{- | Sign-flip a fitted binary model (the other one-vs-rest class in a 2-class
+problem is its exact mirror).
+-}</span></span><span>
+</span><span id="line-95"></span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#negateModel"><span class="hs-identifier hs-type">negateModel</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">LinearModel</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">LinearModel</span></span><span>
+</span><span id="line-96"></span><span id="negateModel"><span class="annot"><span class="annottext">negateModel :: LinearModel -&gt; LinearModel
+</span><a href="DataFrame.LinearModel.Logistic.html#negateModel"><span class="hs-identifier hs-var hs-var">negateModel</span></a></span></span><span> </span><span id="local-6989586621679130120"><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679130120"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-97"></span><span>    </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679130120"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">{</span><span class="annot"><span class="hs-identifier hs-var">lmWeights</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.map</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">negate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-var">lmWeights</span></span><span> </span><span class="annot"><a href="#local-6989586621679130120"><span class="hs-identifier hs-type">m</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-var">lmIntercept</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">negate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-var">lmIntercept</span></span><span> </span><span class="annot"><a href="#local-6989586621679130120"><span class="hs-identifier hs-type">m</span></a></span><span class="hs-special">)</span><span class="hs-special">}</span><span>
+</span><span id="line-98"></span><span>
+</span><span id="line-99"></span><span class="annot"><span class="hs-comment">{- | Force a fitted model's solver work by evaluating its (unboxed, strict)
+weight vector, so 'parList' actually runs the per-class fits in parallel.
+-}</span></span><span>
+</span><span id="line-102"></span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#forceModel"><span class="hs-identifier hs-type">forceModel</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Strategy</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">LinearModel</span></span><span>
+</span><span id="line-103"></span><span id="forceModel"><span class="annot"><span class="annottext">forceModel :: Strategy LinearModel
+</span><a href="DataFrame.LinearModel.Logistic.html#forceModel"><span class="hs-identifier hs-var hs-var">forceModel</span></a></span></span><span> </span><span id="local-6989586621679130124"><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679130124"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">LinearModel -&gt; Vector Double
+</span><span class="hs-identifier hs-var">lmWeights</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679130124"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Eval LinearModel -&gt; Eval LinearModel
+forall a b. a -&gt; b -&gt; b
+</span><span class="hs-operator hs-var">`seq`</span></span><span> </span><span class="annot"><span class="annottext">Strategy LinearModel
+forall a. Strategy a
+</span><span class="hs-identifier hs-var">rseq</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679130124"><span class="hs-identifier hs-var">m</span></a></span><span>
+</span><span id="line-104"></span><span>
+</span><span id="line-105"></span><span class="annot"><span class="hs-comment">-- | The raw margin @Expr@ for each class.</span></span><span>
+</span><span id="line-106"></span><span id="local-6989586621679129913"><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#logisticMarginExprs"><span class="hs-identifier hs-type">logisticMarginExprs</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-107"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679129913"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679129913"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticModel"><span class="hs-identifier hs-type">LogisticModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679129913"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.Map</span></span><span> </span><span class="annot"><a href="#local-6989586621679129913"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span></span><span>
+</span><span id="line-108"></span><span id="logisticMarginExprs"><span class="annot"><span class="annottext">logisticMarginExprs :: forall a.
+(Columnable a, Ord a) =&gt;
+LogisticModel a -&gt; Map a (Expr Double)
+</span><a href="DataFrame.LinearModel.Logistic.html#logisticMarginExprs"><span class="hs-identifier hs-var hs-var">logisticMarginExprs</span></a></span></span><span> </span><span id="local-6989586621679130128"><span class="annot"><span class="annottext">LogisticModel a
+</span><a href="#local-6989586621679130128"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(a, Expr Double)] -&gt; Map a (Expr Double)
+forall k a. Ord k =&gt; [(k, a)] -&gt; Map k a
+</span><span class="hs-identifier hs-var">M.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogisticModel a -&gt; [(a, Expr Double)]
+forall a. LogisticModel a -&gt; [(a, Expr Double)]
+</span><a href="DataFrame.LinearModel.Logistic.html#labelledMargins"><span class="hs-identifier hs-var">labelledMargins</span></a></span><span> </span><span class="annot"><span class="annottext">LogisticModel a
+</span><a href="#local-6989586621679130128"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-109"></span><span>
+</span><span id="line-110"></span><span class="annot"><span class="hs-comment">-- | Per-class probability expressions: @1 / (1 + exp(-margin))@.</span></span><span>
+</span><span id="line-111"></span><span id="local-6989586621679130130"><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#logisticProbExprs"><span class="hs-identifier hs-type">logisticProbExprs</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-112"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679130130"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679130130"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticModel"><span class="hs-identifier hs-type">LogisticModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679130130"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.Map</span></span><span> </span><span class="annot"><a href="#local-6989586621679130130"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span></span><span>
+</span><span id="line-113"></span><span id="logisticProbExprs"><span class="annot"><span class="annottext">logisticProbExprs :: forall a.
+(Columnable a, Ord a) =&gt;
+LogisticModel a -&gt; Map a (Expr Double)
+</span><a href="DataFrame.LinearModel.Logistic.html#logisticProbExprs"><span class="hs-identifier hs-var hs-var">logisticProbExprs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Expr Double -&gt; Expr Double)
+-&gt; Map a (Expr Double) -&gt; Map a (Expr Double)
+forall a b k. (a -&gt; b) -&gt; Map k a -&gt; Map k b
+</span><span class="hs-identifier hs-var">M.map</span></span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double
+</span><a href="DataFrame.LinearModel.Logistic.html#sigmoidExpr"><span class="hs-identifier hs-var">sigmoidExpr</span></a></span><span> </span><span class="annot"><span class="annottext">(Map a (Expr Double) -&gt; Map a (Expr Double))
+-&gt; (LogisticModel a -&gt; Map a (Expr Double))
+-&gt; LogisticModel a
+-&gt; Map a (Expr Double)
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">LogisticModel a -&gt; Map a (Expr Double)
+forall a.
+(Columnable a, Ord a) =&gt;
+LogisticModel a -&gt; Map a (Expr Double)
+</span><a href="DataFrame.LinearModel.Logistic.html#logisticMarginExprs"><span class="hs-identifier hs-var">logisticMarginExprs</span></a></span><span>
+</span><span id="line-114"></span><span>
+</span><span id="line-115"></span><span id="local-6989586621679129884"><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#labelledMargins"><span class="hs-identifier hs-type">labelledMargins</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#LogisticModel"><span class="hs-identifier hs-type">LogisticModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679129884"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679129884"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">]</span></span><span>
+</span><span id="line-116"></span><span id="labelledMargins"><span class="annot"><span class="annottext">labelledMargins :: forall a. LogisticModel a -&gt; [(a, Expr Double)]
+</span><a href="DataFrame.LinearModel.Logistic.html#labelledMargins"><span class="hs-identifier hs-var hs-var">labelledMargins</span></a></span></span><span> </span><span id="local-6989586621679130144"><span class="annot"><span class="annottext">LogisticModel a
+</span><a href="#local-6989586621679130144"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-117"></span><span>    </span><span class="hs-special">[</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogisticModel a -&gt; Vector a
+forall a. LogisticModel a -&gt; Vector a
+</span><a href="DataFrame.LinearModel.Logistic.html#lgClasses"><span class="hs-identifier hs-var">lgClasses</span></a></span><span> </span><span class="annot"><span class="annottext">LogisticModel a
+</span><a href="#local-6989586621679130144"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int -&gt; a
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679130145"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">LinearModel -&gt; Expr Double
+</span><a href="DataFrame.LinearModel.Logistic.html#marginOf"><span class="hs-identifier hs-var">marginOf</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogisticModel a -&gt; Vector LinearModel
+forall a. LogisticModel a -&gt; Vector LinearModel
+</span><a href="DataFrame.LinearModel.Logistic.html#lgModels"><span class="hs-identifier hs-var">lgModels</span></a></span><span> </span><span class="annot"><span class="annottext">LogisticModel a
+</span><a href="#local-6989586621679130144"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Vector LinearModel -&gt; Int -&gt; LinearModel
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679130145"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-118"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679130145"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679130145"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogisticModel a -&gt; Vector a
+forall a. LogisticModel a -&gt; Vector a
+</span><a href="DataFrame.LinearModel.Logistic.html#lgClasses"><span class="hs-identifier hs-var">lgClasses</span></a></span><span> </span><span class="annot"><span class="annottext">LogisticModel a
+</span><a href="#local-6989586621679130144"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span>
+</span><span id="line-119"></span><span>    </span><span class="hs-special">]</span><span>
+</span><span id="line-120"></span><span>
+</span><span id="line-121"></span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#marginOf"><span class="hs-identifier hs-type">marginOf</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">LinearModel</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-122"></span><span id="marginOf"><span class="annot"><span class="annottext">marginOf :: LinearModel -&gt; Expr Double
+</span><a href="DataFrame.LinearModel.Logistic.html#marginOf"><span class="hs-identifier hs-var hs-var">marginOf</span></a></span></span><span> </span><span id="local-6989586621679130147"><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679130147"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-123"></span><span>    </span><span class="annot"><span class="annottext">Double -&gt; [(Double, Text)] -&gt; Expr Double
+</span><span class="hs-identifier hs-var">affineExpr</span></span><span>
+</span><span id="line-124"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Double
+</span><span class="hs-identifier hs-var">lmIntercept</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679130147"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-125"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; [Text] -&gt; [(Double, Text)]
+forall a b. [a] -&gt; [b] -&gt; [(a, b)]
+</span><span class="hs-identifier hs-var">zip</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; [Double]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Vector Double
+</span><span class="hs-identifier hs-var">lmWeights</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679130147"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Text -&gt; [Text]
+forall a. Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">V.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Vector Text
+</span><span class="hs-identifier hs-var">lmFeatureNames</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679130147"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-126"></span><span>
+</span><span id="line-127"></span><span class="annot"><a href="DataFrame.LinearModel.Logistic.html#sigmoidExpr"><span class="hs-identifier hs-type">sigmoidExpr</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-128"></span><span id="sigmoidExpr"><span class="annot"><span class="annottext">sigmoidExpr :: Expr Double -&gt; Expr Double
+</span><a href="DataFrame.LinearModel.Logistic.html#sigmoidExpr"><span class="hs-identifier hs-var hs-var">sigmoidExpr</span></a></span></span><span> </span><span id="local-6989586621679130150"><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679130150"><span class="hs-identifier hs-var">z</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Expr Double
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.lit</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double -&gt; Expr Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Expr Double
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.lit</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double -&gt; Expr Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">exp</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">negate</span></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679130150"><span class="hs-identifier hs-var">z</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-129"></span></pre></body></html>

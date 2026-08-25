@@ -1,0 +1,827 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span>
+</span><span id="line-3"></span><span class="annot"><span class="hs-comment">{- | Householder QR (for ordinary least squares) and Cholesky factorisation (for
+ridge normal equations and Gaussian log-densities). Pure, deterministic, no
+LAPACK; sound at the @d@ &#8804; low-hundreds scales this library targets.
+-}</span></span><span>
+</span><span id="line-7"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html"><span class="hs-identifier">DataFrame.LinearAlgebra.Solve</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-8"></span><span>    </span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#qrLeastSquares"><span class="hs-identifier">qrLeastSquares</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#cholesky"><span class="hs-identifier">cholesky</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#choleskySolve"><span class="hs-identifier">choleskySolve</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#logDetFromChol"><span class="hs-identifier">logDetFromChol</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#forwardSubst"><span class="hs-identifier">forwardSubst</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#backSubst"><span class="hs-identifier">backSubst</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-15"></span><span>
+</span><span id="line-16"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">forM_</span></span><span class="hs-special">)</span><span>
+</span><span id="line-17"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.ST</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">ST</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">runST</span></span><span class="hs-special">)</span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VUM</span></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.LinearAlgebra.html"><span class="hs-identifier">DataFrame.LinearAlgebra</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.LinearAlgebra.html#Matrix"><span class="hs-identifier">Matrix</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-22"></span><span>
+</span><span id="line-23"></span><span class="annot"><span class="hs-comment">{- | Solve @min &#8214;A x &#8722; b&#8214;&#8322;@ for an @n&#215;d@ matrix @A@ (@n &#8805; d@) via Householder QR.
+@Left cols@ reports rank deficiency (near-zero @R@ diagonal) with the offending
+column indices; @Right x@ is the least-squares solution.
+-}</span></span><span>
+</span><span id="line-27"></span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#qrLeastSquares"><span class="hs-identifier hs-type">qrLeastSquares</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.LinearAlgebra.html#Matrix"><span class="hs-identifier hs-type">Matrix</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Either</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">]</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-28"></span><span id="qrLeastSquares"><span class="annot"><span class="annottext">qrLeastSquares :: Matrix -&gt; Vector Double -&gt; Either [Int] (Vector Double)
+</span><a href="DataFrame.LinearAlgebra.Solve.html#qrLeastSquares"><span class="hs-identifier hs-var hs-var">qrLeastSquares</span></a></span></span><span> </span><span id="local-6989586621679117513"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679117513"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679117514"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679117514"><span class="hs-identifier hs-var">b</span></a></span></span><span>
+</span><span id="line-29"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Bool
+forall a. Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">V.null</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679117513"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Either [Int] (Vector Double)
+forall a b. b -&gt; Either a b
+</span><span class="hs-identifier hs-var">Right</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+forall a. Unbox a =&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.empty</span></span><span>
+</span><span id="line-30"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117517"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117519"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Either [Int] (Vector Double)
+forall a b. a -&gt; Either a b
+</span><span class="hs-identifier hs-var">Left</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117519"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span>
+</span><span id="line-31"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s (Either [Int] (Vector Double)))
+-&gt; Either [Int] (Vector Double)
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s (Either [Int] (Vector Double)))
+ -&gt; Either [Int] (Vector Double))
+-&gt; (forall s. ST s (Either [Int] (Vector Double)))
+-&gt; Either [Int] (Vector Double)
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-32"></span><span>        </span><span id="local-6989586621679117570"><span class="annot"><a href="#local-6989586621679117570"><span class="hs-identifier hs-var">mat</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ST s (MVector (PrimState (ST s)) Double)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.new</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117517"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117519"><span class="hs-identifier hs-var">d</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><a href="#local-6989586621679117517"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679117573"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117573"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-34"></span><span>            </span><span class="annot"><span class="annottext">[Int] -&gt; (Int -&gt; ST s ()) -&gt; ST s ()
+forall (t :: * -&gt; *) (m :: * -&gt; *) a b.
+(Foldable t, Monad m) =&gt;
+t a -&gt; (a -&gt; m b) -&gt; m ()
+</span><span class="hs-identifier hs-var">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117519"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">((Int -&gt; ST s ()) -&gt; ST s ()) -&gt; (Int -&gt; ST s ()) -&gt; ST s ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679117574"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117574"><span class="hs-identifier hs-var">j</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-35"></span><span>                </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Double -&gt; Int -&gt; Double -&gt; ST s ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.write</span></span><span> </span><span class="annot"><span class="annottext">STVector s Double
+MVector (PrimState (ST s)) Double
+</span><a href="#local-6989586621679117570"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117574"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117517"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117573"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679117513"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117573"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117574"><span class="hs-identifier hs-var">j</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-36"></span><span>        </span><span id="local-6989586621679117579"><span class="annot"><a href="#local-6989586621679117579"><span class="hs-identifier hs-var">rhs</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.new</span></span><span> </span><span class="annot"><a href="#local-6989586621679117517"><span class="hs-identifier hs-type">n</span></a></span><span>
+</span><span id="line-37"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><a href="#local-6989586621679117517"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679117580"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117580"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Double -&gt; Int -&gt; Double -&gt; ST s ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.write</span></span><span> </span><span class="annot"><span class="annottext">STVector s Double
+MVector (PrimState (ST s)) Double
+</span><a href="#local-6989586621679117579"><span class="hs-identifier hs-var">rhs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117580"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679117514"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117580"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-38"></span><span>        </span><span id="local-6989586621679117581"><span class="annot"><a href="#local-6989586621679117581"><span class="hs-identifier hs-var">deficient</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#householder"><span class="hs-identifier hs-type">householder</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117570"><span class="hs-identifier hs-type">mat</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117579"><span class="hs-identifier hs-type">rhs</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117517"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117519"><span class="hs-identifier hs-type">d</span></a></span><span>
+</span><span id="line-39"></span><span>        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="hs-identifier hs-type">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">null</span></span><span> </span><span class="annot"><a href="#local-6989586621679117581"><span class="hs-identifier hs-type">deficient</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-40"></span><span>            </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Left</span></span><span> </span><span class="annot"><a href="#local-6989586621679117581"><span class="hs-identifier hs-type">deficient</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-41"></span><span>            </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-42"></span><span>                </span><span id="local-6989586621679117585"><span class="annot"><a href="#local-6989586621679117585"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.new</span></span><span> </span><span class="annot"><a href="#local-6989586621679117519"><span class="hs-identifier hs-type">d</span></a></span><span>
+</span><span id="line-43"></span><span>                </span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#backSubstQR"><span class="hs-identifier hs-type">backSubstQR</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117570"><span class="hs-identifier hs-type">mat</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117579"><span class="hs-identifier hs-type">rhs</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117517"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117519"><span class="hs-identifier hs-type">d</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117585"><span class="hs-identifier hs-type">x</span></a></span><span>
+</span><span id="line-44"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">Right</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;$&gt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.freeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679117585"><span class="hs-identifier hs-type">x</span></a></span><span>
+</span><span id="line-45"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-46"></span><span>    </span><span id="local-6989586621679117517"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679117517"><span class="hs-identifier hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679117513"><span class="hs-identifier hs-var">a</span></a></span><span>
+</span><span id="line-47"></span><span>    </span><span id="local-6989586621679117519"><span class="annot"><span class="annottext">d :: Int
+</span><a href="#local-6989586621679117519"><span class="hs-identifier hs-var hs-var">d</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Matrix -&gt; Vector Double
+forall a. Vector a -&gt; a
+</span><span class="hs-identifier hs-var">V.head</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679117513"><span class="hs-identifier hs-var">a</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-48"></span><span>
+</span><span id="line-49"></span><span id="local-6989586621679117427"><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#householder"><span class="hs-identifier hs-type">householder</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-50"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VUM.STVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679117427"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.STVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679117427"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">ST</span></span><span> </span><span class="annot"><a href="#local-6989586621679117427"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">]</span></span><span>
+</span><span id="line-51"></span><span id="householder"><span class="annot"><span class="annottext">householder :: forall s.
+STVector s Double -&gt; STVector s Double -&gt; Int -&gt; Int -&gt; ST s [Int]
+</span><a href="DataFrame.LinearAlgebra.Solve.html#householder"><span class="hs-identifier hs-var hs-var">householder</span></a></span></span><span> </span><span id="local-6989586621679117596"><span class="annot"><span class="annottext">STVector s Double
+</span><a href="#local-6989586621679117596"><span class="hs-identifier hs-var">mat</span></a></span></span><span> </span><span id="local-6989586621679117597"><span class="annot"><span class="annottext">STVector s Double
+</span><a href="#local-6989586621679117597"><span class="hs-identifier hs-var">rhs</span></a></span></span><span> </span><span id="local-6989586621679117598"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117598"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679117599"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117599"><span class="hs-identifier hs-var">d</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; [Int] -&gt; ST s [Int]
+forall {f :: * -&gt; *}.
+(PrimState f ~ s, PrimMonad f) =&gt;
+Int -&gt; [Int] -&gt; f [Int]
+</span><a href="#local-6989586621679117600"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-52"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-53"></span><span>    </span><span id="local-6989586621679117604"><span class="annot"><span class="annottext">tol :: Double
+</span><a href="#local-6989586621679117604"><span class="hs-identifier hs-var hs-var">tol</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1e-10</span></span><span>
+</span><span id="line-54"></span><span>    </span><span id="local-6989586621679117600"><span class="annot"><span class="annottext">go :: Int -&gt; [Int] -&gt; f [Int]
+</span><a href="#local-6989586621679117600"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span id="local-6989586621679117670"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117670"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679117671"><span class="annot"><span class="annottext">[Int]
+</span><a href="#local-6989586621679117671"><span class="hs-identifier hs-var">acc</span></a></span></span><span>
+</span><span id="line-55"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117670"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117599"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; f [Int]
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Int] -&gt; [Int]
+forall a. [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">reverse</span></span><span> </span><span class="annot"><span class="annottext">[Int]
+</span><a href="#local-6989586621679117671"><span class="hs-identifier hs-var">acc</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-56"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-57"></span><span>            </span><span id="local-6989586621679117673"><span class="annot"><a href="#local-6989586621679117673"><span class="hs-identifier hs-var">normSq</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; f Double
+forall {f :: * -&gt; *}.
+(PrimState f ~ s, PrimMonad f) =&gt;
+Int -&gt; f Double
+</span><a href="#local-6989586621679117674"><span class="hs-identifier hs-var">sumSq</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117670"><span class="hs-identifier hs-var">k</span></a></span><span>
+</span><span id="line-58"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679117676"><span class="annot"><a href="#local-6989586621679117676"><span class="hs-identifier hs-var hs-var">alphaMag</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117673"><span class="hs-identifier hs-var">normSq</span></a></span><span>
+</span><span id="line-59"></span><span>            </span><span id="local-6989586621679117678"><span class="annot"><a href="#local-6989586621679117678"><span class="hs-identifier hs-var">akk</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.read</span></span><span> </span><span class="annot"><a href="#local-6989586621679117596"><span class="hs-identifier hs-type">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117598"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-60"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679117683"><span class="annot"><a href="#local-6989586621679117683"><span class="hs-identifier hs-var hs-var">alpha</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117678"><span class="hs-identifier hs-var">akk</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">negate</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117676"><span class="hs-identifier hs-var">alphaMag</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117676"><span class="hs-identifier hs-var">alphaMag</span></a></span><span>
+</span><span id="line-61"></span><span>            </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="#local-6989586621679117676"><span class="hs-identifier hs-type">alphaMag</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;</span></span><span> </span><span class="annot"><a href="#local-6989586621679117604"><span class="hs-identifier hs-type">tol</span></a></span><span>
+</span><span id="line-62"></span><span>                </span><span class="hs-keyword">then</span><span> </span><span class="annot"><a href="#local-6989586621679117600"><span class="hs-identifier hs-type">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">:</span></span><span> </span><span class="annot"><a href="#local-6989586621679117671"><span class="hs-identifier hs-type">acc</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-63"></span><span>                </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-64"></span><span>                    </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679117596"><span class="hs-identifier hs-type">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117598"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117678"><span class="hs-identifier hs-type">akk</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><a href="#local-6989586621679117683"><span class="hs-identifier hs-type">alpha</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-65"></span><span>                    </span><span id="local-6989586621679117685"><span class="annot"><a href="#local-6989586621679117685"><span class="hs-identifier hs-var">vNormSq</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679117674"><span class="hs-identifier hs-type">sumSq</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span>
+</span><span id="line-66"></span><span>                    </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="#local-6989586621679117685"><span class="hs-identifier hs-type">vNormSq</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;</span></span><span> </span><span class="annot"><a href="#local-6989586621679117604"><span class="hs-identifier hs-type">tol</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117604"><span class="hs-identifier hs-type">tol</span></a></span><span>
+</span><span id="line-67"></span><span>                        </span><span class="hs-keyword">then</span><span> </span><span class="annot"><a href="#local-6989586621679117600"><span class="hs-identifier hs-type">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679117671"><span class="hs-identifier hs-type">acc</span></a></span><span>
+</span><span id="line-68"></span><span>                        </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-69"></span><span>                            </span><span class="annot"><span class="hs-identifier hs-type">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><a href="#local-6989586621679117599"><span class="hs-identifier hs-type">d</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679117686"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117686"><span class="hs-identifier hs-var">j</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Double -&gt; f ()
+forall {m :: * -&gt; *}.
+(PrimState m ~ s, PrimMonad m) =&gt;
+Int -&gt; Int -&gt; Double -&gt; m ()
+</span><a href="#local-6989586621679117687"><span class="hs-identifier hs-var">reflectColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117670"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117686"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117685"><span class="hs-identifier hs-var">vNormSq</span></a></span><span>
+</span><span id="line-70"></span><span>                            </span><span class="annot"><a href="#local-6989586621679117688"><span class="hs-identifier hs-type">reflectRhs</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117685"><span class="hs-identifier hs-type">vNormSq</span></a></span><span>
+</span><span id="line-71"></span><span>                            </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679117596"><span class="hs-identifier hs-type">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117598"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679117683"><span class="hs-identifier hs-type">alpha</span></a></span><span>
+</span><span id="line-72"></span><span>                            </span><span class="annot"><a href="#local-6989586621679117600"><span class="hs-identifier hs-type">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117670"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679117671"><span class="hs-identifier hs-type">acc</span></a></span><span>
+</span><span id="line-73"></span><span>    </span><span id="local-6989586621679117674"><span class="annot"><span class="annottext">sumSq :: Int -&gt; f Double
+</span><a href="#local-6989586621679117674"><span class="hs-identifier hs-var hs-var">sumSq</span></a></span></span><span> </span><span id="local-6989586621679117700"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117700"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; f Double
+forall {f :: * -&gt; *}.
+(PrimState f ~ s, PrimMonad f) =&gt;
+Int -&gt; f Double
+</span><a href="#local-6989586621679117701"><span class="hs-identifier hs-var">foldRows</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117700"><span class="hs-identifier hs-var">k</span></a></span><span>
+</span><span id="line-74"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-75"></span><span>        </span><span id="local-6989586621679117701"><span class="annot"><span class="annottext">foldRows :: Int -&gt; f Double
+</span><a href="#local-6989586621679117701"><span class="hs-identifier hs-var hs-var">foldRows</span></a></span></span><span> </span><span id="local-6989586621679117728"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117728"><span class="hs-identifier hs-var">i</span></a></span></span><span>
+</span><span id="line-76"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117728"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117598"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; f Double
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-77"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-78"></span><span>                </span><span id="local-6989586621679117729"><span class="annot"><a href="#local-6989586621679117729"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Double -&gt; Int -&gt; f Double
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">STVector s Double
+MVector (PrimState f) Double
+</span><a href="#local-6989586621679117596"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117700"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117598"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117728"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-79"></span><span>                </span><span id="local-6989586621679117730"><span class="annot"><a href="#local-6989586621679117730"><span class="hs-identifier hs-var">rest</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679117701"><span class="hs-identifier hs-type">foldRows</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117728"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-80"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117729"><span class="hs-identifier hs-type">x</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117729"><span class="hs-identifier hs-type">x</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679117730"><span class="hs-identifier hs-type">rest</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-81"></span><span>    </span><span id="local-6989586621679117687"><span class="annot"><span class="annottext">reflectColumn :: Int -&gt; Int -&gt; Double -&gt; m ()
+</span><a href="#local-6989586621679117687"><span class="hs-identifier hs-var hs-var">reflectColumn</span></a></span></span><span> </span><span id="local-6989586621679117766"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117766"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679117767"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117767"><span class="hs-identifier hs-var">j</span></a></span></span><span> </span><span id="local-6989586621679117768"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117768"><span class="hs-identifier hs-var">vNormSq</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-82"></span><span>        </span><span id="local-6989586621679117769"><span class="annot"><a href="#local-6989586621679117769"><span class="hs-identifier hs-var">dotv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int -&gt; m Double
+forall {f :: * -&gt; *}.
+(PrimState f ~ s, PrimMonad f) =&gt;
+Int -&gt; Int -&gt; Int -&gt; f Double
+</span><a href="#local-6989586621679117770"><span class="hs-identifier hs-var">dotV</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117766"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117767"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117766"><span class="hs-identifier hs-var">k</span></a></span><span>
+</span><span id="line-83"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679117774"><span class="annot"><a href="#local-6989586621679117774"><span class="hs-identifier hs-var hs-var">beta</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117769"><span class="hs-identifier hs-var">dotv</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117768"><span class="hs-identifier hs-var">vNormSq</span></a></span><span>
+</span><span id="line-84"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><a href="#local-6989586621679117766"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><a href="#local-6989586621679117598"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679117776"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117776"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-85"></span><span>            </span><span id="local-6989586621679117777"><span class="annot"><a href="#local-6989586621679117777"><span class="hs-identifier hs-var">vi</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState m) Double -&gt; Int -&gt; m Double
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">STVector s Double
+MVector (PrimState m) Double
+</span><a href="#local-6989586621679117596"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117766"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117598"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117776"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-86"></span><span>            </span><span id="local-6989586621679117778"><span class="annot"><a href="#local-6989586621679117778"><span class="hs-identifier hs-var">aij</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.read</span></span><span> </span><span class="annot"><a href="#local-6989586621679117596"><span class="hs-identifier hs-type">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117767"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117598"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679117776"><span class="hs-identifier hs-type">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-87"></span><span>            </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679117596"><span class="hs-identifier hs-type">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117767"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117598"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679117776"><span class="hs-identifier hs-type">i</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117778"><span class="hs-identifier hs-type">aij</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><a href="#local-6989586621679117774"><span class="hs-identifier hs-type">beta</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117777"><span class="hs-identifier hs-type">vi</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-88"></span><span>    </span><span id="local-6989586621679117688"><span class="annot"><span class="annottext">reflectRhs :: Int -&gt; Double -&gt; m ()
+</span><a href="#local-6989586621679117688"><span class="hs-identifier hs-var hs-var">reflectRhs</span></a></span></span><span> </span><span id="local-6989586621679117810"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117810"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679117811"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117811"><span class="hs-identifier hs-var">vNormSq</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-89"></span><span>        </span><span id="local-6989586621679117812"><span class="annot"><a href="#local-6989586621679117812"><span class="hs-identifier hs-var">dotv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; m Double
+forall {f :: * -&gt; *}.
+(PrimState f ~ s, PrimMonad f) =&gt;
+Int -&gt; Int -&gt; f Double
+</span><a href="#local-6989586621679117813"><span class="hs-identifier hs-var">dotRhs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117810"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117810"><span class="hs-identifier hs-var">k</span></a></span><span>
+</span><span id="line-90"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679117817"><span class="annot"><a href="#local-6989586621679117817"><span class="hs-identifier hs-var hs-var">beta</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117812"><span class="hs-identifier hs-var">dotv</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117811"><span class="hs-identifier hs-var">vNormSq</span></a></span><span>
+</span><span id="line-91"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><a href="#local-6989586621679117810"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><a href="#local-6989586621679117598"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679117818"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117818"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-92"></span><span>            </span><span id="local-6989586621679117819"><span class="annot"><a href="#local-6989586621679117819"><span class="hs-identifier hs-var">vi</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState m) Double -&gt; Int -&gt; m Double
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">STVector s Double
+MVector (PrimState m) Double
+</span><a href="#local-6989586621679117596"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117810"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117598"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117818"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-93"></span><span>            </span><span id="local-6989586621679117820"><span class="annot"><a href="#local-6989586621679117820"><span class="hs-identifier hs-var">bi</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.read</span></span><span> </span><span class="annot"><a href="#local-6989586621679117597"><span class="hs-identifier hs-type">rhs</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117818"><span class="hs-identifier hs-type">i</span></a></span><span>
+</span><span id="line-94"></span><span>            </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679117597"><span class="hs-identifier hs-type">rhs</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117818"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117820"><span class="hs-identifier hs-type">bi</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><a href="#local-6989586621679117817"><span class="hs-identifier hs-type">beta</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117819"><span class="hs-identifier hs-type">vi</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-95"></span><span>    </span><span id="local-6989586621679117770"><span class="annot"><span class="annottext">dotV :: Int -&gt; Int -&gt; Int -&gt; f Double
+</span><a href="#local-6989586621679117770"><span class="hs-identifier hs-var hs-var">dotV</span></a></span></span><span> </span><span id="local-6989586621679117852"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117852"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679117853"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117853"><span class="hs-identifier hs-var">j</span></a></span></span><span> </span><span id="local-6989586621679117854"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117854"><span class="hs-identifier hs-var">i</span></a></span></span><span>
+</span><span id="line-96"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117854"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117598"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; f Double
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-97"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-98"></span><span>            </span><span id="local-6989586621679117855"><span class="annot"><a href="#local-6989586621679117855"><span class="hs-identifier hs-var">vi</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Double -&gt; Int -&gt; f Double
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">STVector s Double
+MVector (PrimState f) Double
+</span><a href="#local-6989586621679117596"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117852"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117598"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117854"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-99"></span><span>            </span><span id="local-6989586621679117856"><span class="annot"><a href="#local-6989586621679117856"><span class="hs-identifier hs-var">aij</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.read</span></span><span> </span><span class="annot"><a href="#local-6989586621679117596"><span class="hs-identifier hs-type">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117853"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117598"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679117854"><span class="hs-identifier hs-type">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-100"></span><span>            </span><span id="local-6989586621679117857"><span class="annot"><a href="#local-6989586621679117857"><span class="hs-identifier hs-var">rest</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679117770"><span class="hs-identifier hs-type">dotV</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117852"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117853"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117854"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-101"></span><span>            </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117855"><span class="hs-identifier hs-type">vi</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117856"><span class="hs-identifier hs-type">aij</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679117857"><span class="hs-identifier hs-type">rest</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-102"></span><span>    </span><span id="local-6989586621679117813"><span class="annot"><span class="annottext">dotRhs :: Int -&gt; Int -&gt; f Double
+</span><a href="#local-6989586621679117813"><span class="hs-identifier hs-var hs-var">dotRhs</span></a></span></span><span> </span><span id="local-6989586621679117887"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117887"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679117888"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117888"><span class="hs-identifier hs-var">i</span></a></span></span><span>
+</span><span id="line-103"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117888"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117598"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; f Double
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-104"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-105"></span><span>            </span><span id="local-6989586621679117889"><span class="annot"><a href="#local-6989586621679117889"><span class="hs-identifier hs-var">vi</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Double -&gt; Int -&gt; f Double
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">STVector s Double
+MVector (PrimState f) Double
+</span><a href="#local-6989586621679117596"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117887"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117598"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117888"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-106"></span><span>            </span><span id="local-6989586621679117890"><span class="annot"><a href="#local-6989586621679117890"><span class="hs-identifier hs-var">bi</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.read</span></span><span> </span><span class="annot"><a href="#local-6989586621679117597"><span class="hs-identifier hs-type">rhs</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117888"><span class="hs-identifier hs-type">i</span></a></span><span>
+</span><span id="line-107"></span><span>            </span><span id="local-6989586621679117891"><span class="annot"><a href="#local-6989586621679117891"><span class="hs-identifier hs-var">rest</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679117813"><span class="hs-identifier hs-type">dotRhs</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117887"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117888"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-108"></span><span>            </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117889"><span class="hs-identifier hs-type">vi</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117890"><span class="hs-identifier hs-type">bi</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679117891"><span class="hs-identifier hs-type">rest</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-109"></span><span>
+</span><span id="line-110"></span><span id="local-6989586621679117432"><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#backSubstQR"><span class="hs-identifier hs-type">backSubstQR</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-111"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VUM.STVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679117432"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-112"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VUM.STVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679117432"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-113"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-114"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-115"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VUM.STVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679117432"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-116"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">ST</span></span><span> </span><span class="annot"><a href="#local-6989586621679117432"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span></span><span>
+</span><span id="line-117"></span><span id="backSubstQR"><span class="annot"><span class="annottext">backSubstQR :: forall s.
+STVector s Double
+-&gt; STVector s Double -&gt; Int -&gt; Int -&gt; STVector s Double -&gt; ST s ()
+</span><a href="DataFrame.LinearAlgebra.Solve.html#backSubstQR"><span class="hs-identifier hs-var hs-var">backSubstQR</span></a></span></span><span> </span><span id="local-6989586621679117918"><span class="annot"><span class="annottext">STVector s Double
+</span><a href="#local-6989586621679117918"><span class="hs-identifier hs-var">mat</span></a></span></span><span> </span><span id="local-6989586621679117919"><span class="annot"><span class="annottext">STVector s Double
+</span><a href="#local-6989586621679117919"><span class="hs-identifier hs-var">rhs</span></a></span></span><span> </span><span id="local-6989586621679117920"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117920"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679117921"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117921"><span class="hs-identifier hs-var">d</span></a></span></span><span> </span><span id="local-6989586621679117922"><span class="annot"><span class="annottext">STVector s Double
+</span><a href="#local-6989586621679117922"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; (Int -&gt; ST s ()) -&gt; ST s ()
+forall (t :: * -&gt; *) (m :: * -&gt; *) a b.
+(Foldable t, Monad m) =&gt;
+t a -&gt; (a -&gt; m b) -&gt; m ()
+</span><span class="hs-identifier hs-var">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117921"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117921"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">((Int -&gt; ST s ()) -&gt; ST s ()) -&gt; (Int -&gt; ST s ()) -&gt; ST s ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679117923"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117923"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-118"></span><span>    </span><span id="local-6989586621679117924"><span class="annot"><a href="#local-6989586621679117924"><span class="hs-identifier hs-var">bi</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Double -&gt; Int -&gt; ST s Double
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">STVector s Double
+MVector (PrimState (ST s)) Double
+</span><a href="#local-6989586621679117919"><span class="hs-identifier hs-var">rhs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117923"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-119"></span><span>    </span><span id="local-6989586621679117925"><span class="annot"><a href="#local-6989586621679117925"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679117926"><span class="hs-identifier hs-type">sumAbove</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117923"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117923"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-number">0</span></span><span>
+</span><span id="line-120"></span><span>    </span><span id="local-6989586621679117927"><span class="annot"><a href="#local-6989586621679117927"><span class="hs-identifier hs-var">rii</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.read</span></span><span> </span><span class="annot"><a href="#local-6989586621679117918"><span class="hs-identifier hs-type">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117923"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117920"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679117923"><span class="hs-identifier hs-type">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-121"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679117922"><span class="hs-identifier hs-type">x</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117923"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117924"><span class="hs-identifier hs-type">bi</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><a href="#local-6989586621679117925"><span class="hs-identifier hs-type">s</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">/</span></span><span> </span><span class="annot"><a href="#local-6989586621679117927"><span class="hs-identifier hs-type">rii</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-122"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-123"></span><span>    </span><span id="local-6989586621679117926"><span class="annot"><span class="annottext">sumAbove :: Int -&gt; Int -&gt; Double -&gt; f Double
+</span><a href="#local-6989586621679117926"><span class="hs-identifier hs-var hs-var">sumAbove</span></a></span></span><span> </span><span id="local-6989586621679117954"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117954"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679117955"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117955"><span class="hs-identifier hs-var">j</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679117956"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117956"><span class="hs-identifier hs-var">acc</span></a></span></span><span>
+</span><span id="line-124"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117955"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117921"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; f Double
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679117956"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-125"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-126"></span><span>            </span><span id="local-6989586621679117957"><span class="annot"><a href="#local-6989586621679117957"><span class="hs-identifier hs-var">rij</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Double -&gt; Int -&gt; f Double
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">STVector s Double
+MVector (PrimState f) Double
+</span><a href="#local-6989586621679117918"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117955"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117920"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117954"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-127"></span><span>            </span><span id="local-6989586621679117958"><span class="annot"><a href="#local-6989586621679117958"><span class="hs-identifier hs-var">xj</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.read</span></span><span> </span><span class="annot"><a href="#local-6989586621679117922"><span class="hs-identifier hs-type">x</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117955"><span class="hs-identifier hs-type">j</span></a></span><span>
+</span><span id="line-128"></span><span>            </span><span class="annot"><a href="#local-6989586621679117926"><span class="hs-identifier hs-type">sumAbove</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117954"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117955"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679117956"><span class="hs-identifier hs-type">acc</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679117957"><span class="hs-identifier hs-type">rij</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117958"><span class="hs-identifier hs-type">xj</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-129"></span><span>
+</span><span id="line-130"></span><span class="annot"><span class="hs-comment">{- | Cholesky factor @L@ (lower-triangular, @A = L L&#7488;@) of a symmetric
+positive-definite matrix, or 'Nothing' if a non-positive pivot is hit.
+-}</span></span><span>
+</span><span id="line-133"></span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#cholesky"><span class="hs-identifier hs-type">cholesky</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.LinearAlgebra.html#Matrix"><span class="hs-identifier hs-type">Matrix</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.LinearAlgebra.html#Matrix"><span class="hs-identifier hs-type">Matrix</span></a></span><span>
+</span><span id="line-134"></span><span id="cholesky"><span class="annot"><span class="annottext">cholesky :: Matrix -&gt; Maybe Matrix
+</span><a href="DataFrame.LinearAlgebra.Solve.html#cholesky"><span class="hs-identifier hs-var hs-var">cholesky</span></a></span></span><span> </span><span id="local-6989586621679117959"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679117959"><span class="hs-identifier hs-var">a</span></a></span></span><span>
+</span><span id="line-135"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Bool
+forall a. Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">V.null</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679117959"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Maybe Matrix
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+forall a. Vector a
+</span><span class="hs-identifier hs-var">V.empty</span></span><span>
+</span><span id="line-136"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s (Maybe Matrix)) -&gt; Maybe Matrix
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s (Maybe Matrix)) -&gt; Maybe Matrix)
+-&gt; (forall s. ST s (Maybe Matrix)) -&gt; Maybe Matrix
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-137"></span><span>        </span><span id="local-6989586621679117972"><span class="annot"><a href="#local-6989586621679117972"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double -&gt; ST s (MVector (PrimState (ST s)) Double)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; a -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.replicate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117974"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117974"><span class="hs-identifier hs-var">d</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-138"></span><span>        </span><span id="local-6989586621679117975"><span class="annot"><a href="#local-6989586621679117975"><span class="hs-identifier hs-var">ok</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679117976"><span class="hs-identifier hs-type">buildL</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117972"><span class="hs-identifier hs-type">l</span></a></span><span>
+</span><span id="line-139"></span><span>        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="#local-6989586621679117975"><span class="hs-identifier hs-type">ok</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;$&gt;</span></span><span> </span><span class="annot"><a href="#local-6989586621679117977"><span class="hs-identifier hs-type">freezeLower</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679117972"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Nothing</span></span><span>
+</span><span id="line-140"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-141"></span><span>    </span><span id="local-6989586621679117974"><span class="annot"><span class="annottext">d :: Int
+</span><a href="#local-6989586621679117974"><span class="hs-identifier hs-var hs-var">d</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679117959"><span class="hs-identifier hs-var">a</span></a></span><span>
+</span><span id="line-142"></span><span>    </span><span id="local-6989586621679117976"><span class="annot"><span class="annottext">buildL :: MVector (PrimState f) Double -&gt; f Bool
+</span><a href="#local-6989586621679117976"><span class="hs-identifier hs-var hs-var">buildL</span></a></span></span><span> </span><span id="local-6989586621679117987"><span class="annot"><span class="annottext">MVector (PrimState f) Double
+</span><a href="#local-6989586621679117987"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; f Bool
+forall {f :: * -&gt; *}.
+(PrimState f ~ PrimState f, PrimMonad f) =&gt;
+Int -&gt; f Bool
+</span><a href="#local-6989586621679117988"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-143"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-144"></span><span>        </span><span id="local-6989586621679117988"><span class="annot"><span class="annottext">go :: Int -&gt; f Bool
+</span><a href="#local-6989586621679117988"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span id="local-6989586621679118041"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118041"><span class="hs-identifier hs-var">j</span></a></span></span><span>
+</span><span id="line-145"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118041"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117974"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; f Bool
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span>
+</span><span id="line-146"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-147"></span><span>                </span><span id="local-6989586621679118042"><span class="annot"><a href="#local-6989586621679118042"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Double
+-&gt; Int -&gt; Int -&gt; Int -&gt; Double -&gt; f Double
+forall {f :: * -&gt; *} {t}.
+(PrimMonad f, Unbox t, Num t) =&gt;
+MVector (PrimState f) t -&gt; Int -&gt; Int -&gt; Int -&gt; t -&gt; f t
+</span><a href="#local-6989586621679118043"><span class="hs-identifier hs-var">sumLk</span></a></span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Double
+MVector (PrimState f) Double
+</span><a href="#local-6989586621679117987"><span class="hs-identifier hs-var">l</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118041"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118041"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118041"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-148"></span><span>                </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679118045"><span class="annot"><a href="#local-6989586621679118045"><span class="hs-identifier hs-var hs-var">ajj</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679117959"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118041"><span class="hs-identifier hs-var">j</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118041"><span class="hs-identifier hs-var">j</span></a></span><span>
+</span><span id="line-149"></span><span>                    </span><span id="local-6989586621679118047"><span class="annot"><a href="#local-6989586621679118047"><span class="hs-identifier hs-var hs-var">diag</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679118045"><span class="hs-identifier hs-var">ajj</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679118042"><span class="hs-identifier hs-var">s</span></a></span><span>
+</span><span id="line-150"></span><span>                </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="#local-6989586621679118047"><span class="hs-identifier hs-type">diag</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;=</span></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span>
+</span><span id="line-151"></span><span>                    </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">False</span></span><span>
+</span><span id="line-152"></span><span>                    </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-153"></span><span>                        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679118050"><span class="annot"><a href="#local-6989586621679118050"><span class="hs-identifier hs-var hs-var">ljj</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679118047"><span class="hs-identifier hs-var">diag</span></a></span><span>
+</span><span id="line-154"></span><span>                        </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679117987"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118041"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117974"><span class="hs-identifier hs-type">d</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679118041"><span class="hs-identifier hs-type">j</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679118050"><span class="hs-identifier hs-type">ljj</span></a></span><span>
+</span><span id="line-155"></span><span>                        </span><span class="annot"><span class="hs-identifier hs-type">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><a href="#local-6989586621679118041"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><a href="#local-6989586621679117974"><span class="hs-identifier hs-type">d</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679118051"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118051"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-156"></span><span>                            </span><span id="local-6989586621679118052"><span class="annot"><a href="#local-6989586621679118052"><span class="hs-identifier hs-var">sij</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Double
+-&gt; Int -&gt; Int -&gt; Int -&gt; Double -&gt; f Double
+forall {f :: * -&gt; *} {t}.
+(PrimMonad f, Unbox t, Num t) =&gt;
+MVector (PrimState f) t -&gt; Int -&gt; Int -&gt; Int -&gt; t -&gt; f t
+</span><a href="#local-6989586621679118043"><span class="hs-identifier hs-var">sumLk</span></a></span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Double
+MVector (PrimState f) Double
+</span><a href="#local-6989586621679117987"><span class="hs-identifier hs-var">l</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118051"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118041"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118041"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-157"></span><span>                            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679118054"><span class="annot"><a href="#local-6989586621679118054"><span class="hs-identifier hs-var hs-var">aij</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679117959"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118051"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118041"><span class="hs-identifier hs-var">j</span></a></span><span>
+</span><span id="line-158"></span><span>                            </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679117987"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118051"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117974"><span class="hs-identifier hs-type">d</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679118041"><span class="hs-identifier hs-type">j</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118054"><span class="hs-identifier hs-type">aij</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><a href="#local-6989586621679118052"><span class="hs-identifier hs-type">sij</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">/</span></span><span> </span><span class="annot"><a href="#local-6989586621679118050"><span class="hs-identifier hs-type">ljj</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-159"></span><span>                        </span><span class="annot"><a href="#local-6989586621679117988"><span class="hs-identifier hs-type">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118041"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-160"></span><span>    </span><span id="local-6989586621679118043"><span class="annot"><span class="annottext">sumLk :: MVector (PrimState f) t -&gt; Int -&gt; Int -&gt; Int -&gt; t -&gt; f t
+</span><a href="#local-6989586621679118043"><span class="hs-identifier hs-var hs-var">sumLk</span></a></span></span><span> </span><span id="local-6989586621679118092"><span class="annot"><span class="annottext">MVector (PrimState f) t
+</span><a href="#local-6989586621679118092"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span id="local-6989586621679118093"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118093"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679118094"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118094"><span class="hs-identifier hs-var">j</span></a></span></span><span> </span><span id="local-6989586621679118095"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118095"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679118096"><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679118096"><span class="hs-identifier hs-var">acc</span></a></span></span><span>
+</span><span id="line-161"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118095"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">t -&gt; f t
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679118096"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-162"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-163"></span><span>            </span><span id="local-6989586621679118097"><span class="annot"><a href="#local-6989586621679118097"><span class="hs-identifier hs-var">lik</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) t -&gt; Int -&gt; f t
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) t
+</span><a href="#local-6989586621679118092"><span class="hs-identifier hs-var">l</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118093"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117974"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118095"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-164"></span><span>            </span><span id="local-6989586621679118098"><span class="annot"><a href="#local-6989586621679118098"><span class="hs-identifier hs-var">ljk</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.read</span></span><span> </span><span class="annot"><a href="#local-6989586621679118092"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118094"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679117974"><span class="hs-identifier hs-type">d</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679118095"><span class="hs-identifier hs-type">k</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-165"></span><span>            </span><span class="annot"><a href="#local-6989586621679118043"><span class="hs-identifier hs-type">sumLk</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118092"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118093"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118094"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118095"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118096"><span class="hs-identifier hs-type">acc</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679118097"><span class="hs-identifier hs-type">lik</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679118098"><span class="hs-identifier hs-type">ljk</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-166"></span><span>    </span><span id="local-6989586621679117977"><span class="annot"><span class="annottext">freezeLower :: MVector (PrimState m) a -&gt; m (Vector (Vector a))
+</span><a href="#local-6989586621679117977"><span class="hs-identifier hs-var hs-var">freezeLower</span></a></span></span><span> </span><span id="local-6989586621679118122"><span class="annot"><span class="annottext">MVector (PrimState m) a
+</span><a href="#local-6989586621679118122"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-167"></span><span>        </span><span id="local-6989586621679118123"><span class="annot"><a href="#local-6989586621679118123"><span class="hs-identifier hs-var">frozen</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState m) a -&gt; m (Vector a)
+forall a (m :: * -&gt; *).
+(Unbox a, PrimMonad m) =&gt;
+MVector (PrimState m) a -&gt; m (Vector a)
+</span><span class="hs-identifier hs-var">VU.freeze</span></span><span> </span><span class="annot"><span class="annottext">MVector (PrimState m) a
+</span><a href="#local-6989586621679118122"><span class="hs-identifier hs-var">l</span></a></span><span>
+</span><span id="line-168"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.generate</span></span><span> </span><span class="annot"><a href="#local-6989586621679117974"><span class="hs-identifier hs-type">d</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679118125"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118125"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Vector a -&gt; Vector a
+forall a. Unbox a =&gt; Int -&gt; Int -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.slice</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118125"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117974"><span class="hs-identifier hs-var">d</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679117974"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679118123"><span class="hs-identifier hs-var">frozen</span></a></span><span>
+</span><span id="line-169"></span><span>
+</span><span id="line-170"></span><span class="annot"><span class="hs-comment">-- | Solve @L y = b@ for lower-triangular @L@.</span></span><span>
+</span><span id="line-171"></span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#forwardSubst"><span class="hs-identifier hs-type">forwardSubst</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.LinearAlgebra.html#Matrix"><span class="hs-identifier hs-type">Matrix</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-172"></span><span id="forwardSubst"><span class="annot"><span class="annottext">forwardSubst :: Matrix -&gt; Vector Double -&gt; Vector Double
+</span><a href="DataFrame.LinearAlgebra.Solve.html#forwardSubst"><span class="hs-identifier hs-var hs-var">forwardSubst</span></a></span></span><span> </span><span id="local-6989586621679118127"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679118127"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span id="local-6989586621679118128"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679118128"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s (Vector Double)) -&gt; Vector Double
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s (Vector Double)) -&gt; Vector Double)
+-&gt; (forall s. ST s (Vector Double)) -&gt; Vector Double
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-173"></span><span>    </span><span id="local-6989586621679118152"><span class="annot"><a href="#local-6989586621679118152"><span class="hs-identifier hs-var">y</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ST s (MVector (PrimState (ST s)) Double)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.new</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118153"><span class="hs-identifier hs-var">d</span></a></span><span>
+</span><span id="line-174"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><a href="#local-6989586621679118153"><span class="hs-identifier hs-type">d</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679118154"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118154"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-175"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679118155"><span class="annot"><span class="annottext">row :: Vector Double
+</span><a href="#local-6989586621679118155"><span class="hs-identifier hs-var hs-var hs-var">row</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679118127"><span class="hs-identifier hs-var">l</span></a></span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118154"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-176"></span><span>        </span><span id="local-6989586621679118156"><span class="annot"><a href="#local-6989586621679118156"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Double
+-&gt; Vector Double -&gt; Int -&gt; Int -&gt; Double -&gt; ST s Double
+forall {f :: * -&gt; *} {t}.
+(PrimMonad f, Unbox t, Num t) =&gt;
+MVector (PrimState f) t -&gt; Vector t -&gt; Int -&gt; Int -&gt; t -&gt; f t
+</span><a href="#local-6989586621679118157"><span class="hs-identifier hs-var">sumKnown</span></a></span><span> </span><span class="annot"><span class="annottext">MVector s Double
+MVector (PrimState (ST s)) Double
+</span><a href="#local-6989586621679118152"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679118155"><span class="hs-identifier hs-var">row</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118154"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-177"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679118152"><span class="hs-identifier hs-type">y</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118154"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118128"><span class="hs-identifier hs-type">b</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">VU.!</span></span><span> </span><span class="annot"><a href="#local-6989586621679118154"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><a href="#local-6989586621679118156"><span class="hs-identifier hs-type">s</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">/</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118155"><span class="hs-identifier hs-type">row</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">VU.!</span></span><span> </span><span class="annot"><a href="#local-6989586621679118154"><span class="hs-identifier hs-type">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-178"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.freeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679118152"><span class="hs-identifier hs-type">y</span></a></span><span>
+</span><span id="line-179"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-180"></span><span>    </span><span id="local-6989586621679118153"><span class="annot"><span class="annottext">d :: Int
+</span><a href="#local-6989586621679118153"><span class="hs-identifier hs-var hs-var">d</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679118127"><span class="hs-identifier hs-var">l</span></a></span><span>
+</span><span id="line-181"></span><span>    </span><span id="local-6989586621679118157"><span class="annot"><span class="annottext">sumKnown :: MVector (PrimState f) t -&gt; Vector t -&gt; Int -&gt; Int -&gt; t -&gt; f t
+</span><a href="#local-6989586621679118157"><span class="hs-identifier hs-var hs-var">sumKnown</span></a></span></span><span> </span><span id="local-6989586621679118186"><span class="annot"><span class="annottext">MVector (PrimState f) t
+</span><a href="#local-6989586621679118186"><span class="hs-identifier hs-var">y</span></a></span></span><span> </span><span id="local-6989586621679118187"><span class="annot"><span class="annottext">Vector t
+</span><a href="#local-6989586621679118187"><span class="hs-identifier hs-var">row</span></a></span></span><span> </span><span id="local-6989586621679118188"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118188"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679118189"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118189"><span class="hs-identifier hs-var">j</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679118190"><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679118190"><span class="hs-identifier hs-var">acc</span></a></span></span><span>
+</span><span id="line-182"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118189"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118188"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">t -&gt; f t
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679118190"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-183"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-184"></span><span>            </span><span id="local-6989586621679118191"><span class="annot"><a href="#local-6989586621679118191"><span class="hs-identifier hs-var">yj</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) t -&gt; Int -&gt; f t
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) t
+</span><a href="#local-6989586621679118186"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118189"><span class="hs-identifier hs-var">j</span></a></span><span>
+</span><span id="line-185"></span><span>            </span><span class="annot"><a href="#local-6989586621679118157"><span class="hs-identifier hs-type">sumKnown</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118186"><span class="hs-identifier hs-type">y</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118187"><span class="hs-identifier hs-type">row</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118188"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118189"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118190"><span class="hs-identifier hs-type">acc</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118187"><span class="hs-identifier hs-type">row</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">VU.!</span></span><span> </span><span class="annot"><a href="#local-6989586621679118189"><span class="hs-identifier hs-type">j</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679118191"><span class="hs-identifier hs-type">yj</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-186"></span><span>
+</span><span id="line-187"></span><span class="annot"><span class="hs-comment">-- | Solve @L&#7488; x = y@ for lower-triangular @L@.</span></span><span>
+</span><span id="line-188"></span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#backSubst"><span class="hs-identifier hs-type">backSubst</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.LinearAlgebra.html#Matrix"><span class="hs-identifier hs-type">Matrix</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-189"></span><span id="backSubst"><span class="annot"><span class="annottext">backSubst :: Matrix -&gt; Vector Double -&gt; Vector Double
+</span><a href="DataFrame.LinearAlgebra.Solve.html#backSubst"><span class="hs-identifier hs-var hs-var">backSubst</span></a></span></span><span> </span><span id="local-6989586621679118192"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679118192"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span id="local-6989586621679118193"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679118193"><span class="hs-identifier hs-var">y</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s (Vector Double)) -&gt; Vector Double
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s (Vector Double)) -&gt; Vector Double)
+-&gt; (forall s. ST s (Vector Double)) -&gt; Vector Double
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-190"></span><span>    </span><span id="local-6989586621679118218"><span class="annot"><a href="#local-6989586621679118218"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ST s (MVector (PrimState (ST s)) Double)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.new</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118219"><span class="hs-identifier hs-var">d</span></a></span><span>
+</span><span id="line-191"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><a href="#local-6989586621679118219"><span class="hs-identifier hs-type">d</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679118219"><span class="hs-identifier hs-type">d</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">2</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="hs-number">0</span></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679118220"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118220"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-192"></span><span>        </span><span id="local-6989586621679118221"><span class="annot"><a href="#local-6989586621679118221"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Double
+-&gt; Int -&gt; Int -&gt; Double -&gt; ST s Double
+forall {f :: * -&gt; *}.
+PrimMonad f =&gt;
+MVector (PrimState f) Double -&gt; Int -&gt; Int -&gt; Double -&gt; f Double
+</span><a href="#local-6989586621679118222"><span class="hs-identifier hs-var">sumKnown</span></a></span><span> </span><span class="annot"><span class="annottext">MVector s Double
+MVector (PrimState (ST s)) Double
+</span><a href="#local-6989586621679118218"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118220"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118220"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-193"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679118218"><span class="hs-identifier hs-type">x</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118220"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118193"><span class="hs-identifier hs-type">y</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">VU.!</span></span><span> </span><span class="annot"><a href="#local-6989586621679118220"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><a href="#local-6989586621679118221"><span class="hs-identifier hs-type">s</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">/</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118192"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">V.!</span></span><span> </span><span class="annot"><a href="#local-6989586621679118220"><span class="hs-identifier hs-type">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">VU.!</span></span><span> </span><span class="annot"><a href="#local-6989586621679118220"><span class="hs-identifier hs-type">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-194"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.freeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679118218"><span class="hs-identifier hs-type">x</span></a></span><span>
+</span><span id="line-195"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-196"></span><span>    </span><span id="local-6989586621679118219"><span class="annot"><span class="annottext">d :: Int
+</span><a href="#local-6989586621679118219"><span class="hs-identifier hs-var hs-var">d</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679118192"><span class="hs-identifier hs-var">l</span></a></span><span>
+</span><span id="line-197"></span><span>    </span><span id="local-6989586621679118222"><span class="annot"><span class="annottext">sumKnown :: MVector (PrimState f) Double -&gt; Int -&gt; Int -&gt; Double -&gt; f Double
+</span><a href="#local-6989586621679118222"><span class="hs-identifier hs-var hs-var">sumKnown</span></a></span></span><span> </span><span id="local-6989586621679118243"><span class="annot"><span class="annottext">MVector (PrimState f) Double
+</span><a href="#local-6989586621679118243"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span id="local-6989586621679118244"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118244"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679118245"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118245"><span class="hs-identifier hs-var">j</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679118246"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679118246"><span class="hs-identifier hs-var">acc</span></a></span></span><span>
+</span><span id="line-198"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118245"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118219"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; f Double
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679118246"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-199"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-200"></span><span>            </span><span id="local-6989586621679118247"><span class="annot"><a href="#local-6989586621679118247"><span class="hs-identifier hs-var">xj</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Double -&gt; Int -&gt; f Double
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Double
+</span><a href="#local-6989586621679118243"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118245"><span class="hs-identifier hs-var">j</span></a></span><span>
+</span><span id="line-201"></span><span>            </span><span class="annot"><a href="#local-6989586621679118222"><span class="hs-identifier hs-type">sumKnown</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118243"><span class="hs-identifier hs-type">x</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118244"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118245"><span class="hs-identifier hs-type">j</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118246"><span class="hs-identifier hs-type">acc</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679118192"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">V.!</span></span><span> </span><span class="annot"><a href="#local-6989586621679118245"><span class="hs-identifier hs-type">j</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">VU.!</span></span><span> </span><span class="annot"><a href="#local-6989586621679118244"><span class="hs-identifier hs-type">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679118247"><span class="hs-identifier hs-type">xj</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-202"></span><span>
+</span><span id="line-203"></span><span class="annot"><span class="hs-comment">{- | Solve the SPD system @A x = b@ via Cholesky; 'Nothing' when @A@ is not
+positive-definite.
+-}</span></span><span>
+</span><span id="line-206"></span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#choleskySolve"><span class="hs-identifier hs-type">choleskySolve</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.LinearAlgebra.html#Matrix"><span class="hs-identifier hs-type">Matrix</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-207"></span><span id="choleskySolve"><span class="annot"><span class="annottext">choleskySolve :: Matrix -&gt; Vector Double -&gt; Maybe (Vector Double)
+</span><a href="DataFrame.LinearAlgebra.Solve.html#choleskySolve"><span class="hs-identifier hs-var hs-var">choleskySolve</span></a></span></span><span> </span><span id="local-6989586621679118248"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679118248"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679118249"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679118249"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-208"></span><span>    </span><span id="local-6989586621679118250"><span class="annot"><a href="#local-6989586621679118250"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Maybe Matrix
+</span><a href="DataFrame.LinearAlgebra.Solve.html#cholesky"><span class="hs-identifier hs-var">cholesky</span></a></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679118248"><span class="hs-identifier hs-var">a</span></a></span><span>
+</span><span id="line-209"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#backSubst"><span class="hs-identifier hs-type">backSubst</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118250"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#forwardSubst"><span class="hs-identifier hs-type">forwardSubst</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118250"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679118249"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-210"></span><span>
+</span><span id="line-211"></span><span class="annot"><span class="hs-comment">-- | @log det A = 2 &#931; log L&#7522;&#7522;@ from a Cholesky factor @L@.</span></span><span>
+</span><span id="line-212"></span><span class="annot"><a href="DataFrame.LinearAlgebra.Solve.html#logDetFromChol"><span class="hs-identifier hs-type">logDetFromChol</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.LinearAlgebra.html#Matrix"><span class="hs-identifier hs-type">Matrix</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-213"></span><span id="logDetFromChol"><span class="annot"><span class="annottext">logDetFromChol :: Matrix -&gt; Double
+</span><a href="DataFrame.LinearAlgebra.Solve.html#logDetFromChol"><span class="hs-identifier hs-var hs-var">logDetFromChol</span></a></span></span><span> </span><span id="local-6989586621679118251"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679118251"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. Num a =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">V.sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Int -&gt; Vector Double -&gt; Double) -&gt; Matrix -&gt; Vector Double
+forall a b. (Int -&gt; a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">V.imap</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679118254"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118254"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679118255"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679118255"><span class="hs-identifier hs-var">row</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">log</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679118255"><span class="hs-identifier hs-var">row</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679118254"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679118251"><span class="hs-identifier hs-var">l</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-214"></span></pre></body></html>

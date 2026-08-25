@@ -1,0 +1,546 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE OverloadedStrings #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE TypeApplications #-}</span><span>
+</span><span id="line-3"></span><span>
+</span><span id="line-4"></span><span class="annot"><span class="hs-comment">{- | Oblique split candidates: fit an L1-regularised logistic hyperplane to the
+care points (class-balanced) and convert it to a boolean condition, rejecting
+all-zero and degenerate (single-side) hyperplanes.
+-}</span></span><span>
+</span><span id="line-8"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html"><span class="hs-identifier">DataFrame.DecisionTree.Linear</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#bestLinearCandidate"><span class="hs-identifier">bestLinearCandidate</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#fitLinearCandidate"><span class="hs-identifier">fitLinearCandidate</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#careRowsFromFeatures"><span class="hs-identifier">careRowsFromFeatures</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#careLabels"><span class="hs-identifier">careLabels</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#featName"><span class="hs-identifier">featName</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#imputeMean"><span class="hs-identifier">imputeMean</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#materializeFeatureForCare"><span class="hs-identifier">materializeFeatureForCare</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-17"></span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Numeric.html"><span class="hs-identifier">DataFrame.DecisionTree.Numeric</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.DecisionTree.Numeric.html#NumExpr"><span class="hs-identifier">NumExpr</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Numeric.html#numericCols"><span class="hs-identifier">numericCols</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html"><span class="hs-identifier">DataFrame.DecisionTree.Types</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-20"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier">CarePoint</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-21"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Direction"><span class="hs-identifier">Direction</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-22"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#TreeConfig"><span class="hs-identifier">TreeConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-23"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Column</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">TypedColumn</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">toVector</span></span><span class="hs-special">)</span><span>
+</span><span id="line-25"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">DataFrame</span></span><span class="hs-special">)</span><span>
+</span><span id="line-26"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">getColumns</span></span><span class="hs-special">)</span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Interpreter</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">interpret</span></span><span class="hs-special">)</span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><a href="DataFrame.LinearSolver.html"><span class="hs-identifier">DataFrame.LinearSolver</span></a></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">LS</span></span><span>
+</span><span id="line-29"></span><span>
+</span><span id="line-30"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">catMaybes</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">fromMaybe</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">mapMaybe</span></span><span class="hs-special">)</span><span>
+</span><span id="line-31"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-32"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-33"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-34"></span><span>
+</span><span id="line-35"></span><span class="annot"><span class="hs-comment">{- | Best oblique candidate, or 'Nothing' when the linear path is disabled or
+there are too few care points to fit on.
+-}</span></span><span>
+</span><span id="line-38"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#bestLinearCandidate"><span class="hs-identifier hs-type">bestLinearCandidate</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-39"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#TreeConfig"><span class="hs-identifier hs-type">TreeConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-type">CarePoint</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span class="hs-special">)</span><span>
+</span><span id="line-40"></span><span id="bestLinearCandidate"><span class="annot"><span class="annottext">bestLinearCandidate :: TreeConfig -&gt; DataFrame -&gt; [CarePoint] -&gt; Maybe (Expr Bool)
+</span><a href="DataFrame.DecisionTree.Linear.html#bestLinearCandidate"><span class="hs-identifier hs-var hs-var">bestLinearCandidate</span></a></span></span><span> </span><span id="local-6989586621679123575"><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679123575"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679123576"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123576"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679123577"><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123577"><span class="hs-identifier hs-var">carePoints</span></a></span></span><span>
+</span><span id="line-41"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TreeConfig -&gt; Bool
+</span><a href="DataFrame.DecisionTree.Types.html#useLinearSolver"><span class="hs-identifier hs-var">useLinearSolver</span></a></span><span> </span><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679123575"><span class="hs-identifier hs-var">cfg</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Expr Bool)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-42"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">[CarePoint] -&gt; Int
+forall a. [a] -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123577"><span class="hs-identifier hs-var">carePoints</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">TreeConfig -&gt; Int
+</span><a href="DataFrame.DecisionTree.Types.html#minCarePointsForLinear"><span class="hs-identifier hs-var">minCarePointsForLinear</span></a></span><span> </span><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679123575"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Expr Bool)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-43"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">TreeConfig -&gt; DataFrame -&gt; [CarePoint] -&gt; Maybe (Expr Bool)
+</span><a href="DataFrame.DecisionTree.Linear.html#fitLinearCandidate"><span class="hs-identifier hs-var">fitLinearCandidate</span></a></span><span> </span><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679123575"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123576"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123577"><span class="hs-identifier hs-var">carePoints</span></a></span><span>
+</span><span id="line-44"></span><span>
+</span><span id="line-45"></span><span class="annot"><span class="hs-comment">{- | Fit an L1 logistic regression to the care points and convert the resulting
+hyperplane to a condition, or 'Nothing' when no numeric features exist or the
+fitted model is all-zero or degenerate.
+-}</span></span><span>
+</span><span id="line-49"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#fitLinearCandidate"><span class="hs-identifier hs-type">fitLinearCandidate</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-50"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#TreeConfig"><span class="hs-identifier hs-type">TreeConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-type">CarePoint</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span class="hs-special">)</span><span>
+</span><span id="line-51"></span><span id="fitLinearCandidate"><span class="annot"><span class="annottext">fitLinearCandidate :: TreeConfig -&gt; DataFrame -&gt; [CarePoint] -&gt; Maybe (Expr Bool)
+</span><a href="DataFrame.DecisionTree.Linear.html#fitLinearCandidate"><span class="hs-identifier hs-var hs-var">fitLinearCandidate</span></a></span></span><span> </span><span id="local-6989586621679123583"><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679123583"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679123584"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123584"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679123585"><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123585"><span class="hs-identifier hs-var">carePoints</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">DataFrame -&gt; [CarePoint] -&gt; [(Text, Vector Double)]
+</span><a href="DataFrame.DecisionTree.Linear.html#materializedFeatures"><span class="hs-identifier hs-var">materializedFeatures</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123584"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123585"><span class="hs-identifier hs-var">carePoints</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-52"></span><span>    </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (Expr Bool)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-53"></span><span>    </span><span id="local-6989586621679123587"><span class="annot"><span class="annottext">[(Text, Vector Double)]
+</span><a href="#local-6989586621679123587"><span class="hs-identifier hs-var">mats</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">TreeConfig
+-&gt; [CarePoint] -&gt; [(Text, Vector Double)] -&gt; Maybe (Expr Bool)
+</span><a href="DataFrame.DecisionTree.Linear.html#linearFromFeatures"><span class="hs-identifier hs-var">linearFromFeatures</span></a></span><span> </span><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679123583"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123585"><span class="hs-identifier hs-var">carePoints</span></a></span><span> </span><span class="annot"><span class="annottext">[(Text, Vector Double)]
+</span><a href="#local-6989586621679123587"><span class="hs-identifier hs-var">mats</span></a></span><span>
+</span><span id="line-54"></span><span>
+</span><span id="line-55"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#materializedFeatures"><span class="hs-identifier hs-type">materializedFeatures</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-type">CarePoint</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">]</span><span>
+</span><span id="line-56"></span><span id="materializedFeatures"><span class="annot"><span class="annottext">materializedFeatures :: DataFrame -&gt; [CarePoint] -&gt; [(Text, Vector Double)]
+</span><a href="DataFrame.DecisionTree.Linear.html#materializedFeatures"><span class="hs-identifier hs-var hs-var">materializedFeatures</span></a></span></span><span> </span><span id="local-6989586621679123589"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123589"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679123590"><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123590"><span class="hs-identifier hs-var">carePoints</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(NumExpr -&gt; Maybe (Text, Vector Double))
+-&gt; [NumExpr] -&gt; [(Text, Vector Double)]
+forall a b. (a -&gt; Maybe b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">mapMaybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DataFrame -&gt; [CarePoint] -&gt; NumExpr -&gt; Maybe (Text, Vector Double)
+</span><a href="DataFrame.DecisionTree.Linear.html#materializeFeatureForCare"><span class="hs-identifier hs-var">materializeFeatureForCare</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123589"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123590"><span class="hs-identifier hs-var">carePoints</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DataFrame -&gt; [NumExpr]
+</span><a href="DataFrame.DecisionTree.Numeric.html#numericCols"><span class="hs-identifier hs-var">numericCols</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123589"><span class="hs-identifier hs-var">df</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-57"></span><span>
+</span><span id="line-58"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#linearFromFeatures"><span class="hs-identifier hs-type">linearFromFeatures</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-59"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#TreeConfig"><span class="hs-identifier hs-type">TreeConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-type">CarePoint</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span class="hs-special">)</span><span>
+</span><span id="line-60"></span><span id="linearFromFeatures"><span class="annot"><span class="annottext">linearFromFeatures :: TreeConfig
+-&gt; [CarePoint] -&gt; [(Text, Vector Double)] -&gt; Maybe (Expr Bool)
+</span><a href="DataFrame.DecisionTree.Linear.html#linearFromFeatures"><span class="hs-identifier hs-var hs-var">linearFromFeatures</span></a></span></span><span> </span><span id="local-6989586621679123591"><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679123591"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679123592"><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123592"><span class="hs-identifier hs-var">carePoints</span></a></span></span><span> </span><span id="local-6989586621679123593"><span class="annot"><span class="annottext">[(Text, Vector Double)]
+</span><a href="#local-6989586621679123593"><span class="hs-identifier hs-var">mats</span></a></span></span><span>
+</span><span id="line-61"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Bool) -&gt; Vector Double -&gt; Bool
+forall a. Unbox a =&gt; (a -&gt; Bool) -&gt; Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">VU.all</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123595"><span class="hs-identifier hs-var">weights</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Expr Bool)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-62"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Vector Double -&gt; Double -&gt; Bool
+</span><a href="DataFrame.DecisionTree.Linear.html#degenerateHyperplane"><span class="hs-identifier hs-var">degenerateHyperplane</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679123597"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123595"><span class="hs-identifier hs-var">weights</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Double
+</span><a href="DataFrame.LinearSolver.html#lmIntercept"><span class="hs-identifier hs-var">LS.lmIntercept</span></a></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679123599"><span class="hs-identifier hs-var">model</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Expr Bool)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-63"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr Bool -&gt; Maybe (Expr Bool)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Expr Bool
+</span><a href="DataFrame.LinearSolver.html#modelToExpr"><span class="hs-identifier hs-var">LS.modelToExpr</span></a></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679123599"><span class="hs-identifier hs-var">model</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-64"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-65"></span><span>    </span><span id="local-6989586621679123597"><span class="annot"><span class="annottext">rows :: Vector (Vector Double)
+</span><a href="#local-6989586621679123597"><span class="hs-identifier hs-var hs-var">rows</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; [(Text, Vector Double)] -&gt; Vector (Vector Double)
+</span><a href="DataFrame.DecisionTree.Linear.html#careRowsFromFeatures"><span class="hs-identifier hs-var">careRowsFromFeatures</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[CarePoint] -&gt; Int
+forall a. [a] -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123592"><span class="hs-identifier hs-var">carePoints</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(Text, Vector Double)]
+</span><a href="#local-6989586621679123593"><span class="hs-identifier hs-var">mats</span></a></span><span>
+</span><span id="line-66"></span><span>    </span><span id="local-6989586621679123602"><span class="annot"><span class="annottext">labels :: Vector Double
+</span><a href="#local-6989586621679123602"><span class="hs-identifier hs-var hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[CarePoint] -&gt; Vector Double
+</span><a href="DataFrame.DecisionTree.Linear.html#careLabels"><span class="hs-identifier hs-var">careLabels</span></a></span><span> </span><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123592"><span class="hs-identifier hs-var">carePoints</span></a></span><span>
+</span><span id="line-67"></span><span>    </span><span id="local-6989586621679123599"><span class="annot"><span class="annottext">model :: LinearModel
+</span><a href="#local-6989586621679123599"><span class="hs-identifier hs-var hs-var">model</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-68"></span><span>        </span><span class="annot"><span class="annottext">SolverConfig
+-&gt; Vector (Vector Double)
+-&gt; Vector Double
+-&gt; Vector Text
+-&gt; LinearModel
+</span><a href="DataFrame.LinearSolver.html#fitL1Logistic"><span class="hs-identifier hs-var">LS.fitL1Logistic</span></a></span><span>
+</span><span id="line-69"></span><span>            </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TreeConfig -&gt; Vector Double -&gt; SolverConfig
+</span><a href="DataFrame.DecisionTree.Linear.html#solverConfigFor"><span class="hs-identifier hs-var">solverConfigFor</span></a></span><span> </span><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679123591"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123602"><span class="hs-identifier hs-var">labels</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-70"></span><span>            </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679123597"><span class="hs-identifier hs-var">rows</span></a></span><span>
+</span><span id="line-71"></span><span>            </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123602"><span class="hs-identifier hs-var">labels</span></a></span><span>
+</span><span id="line-72"></span><span>            </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Vector Text
+forall a. [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Text, Vector Double) -&gt; Text)
+-&gt; [(Text, Vector Double)] -&gt; [Text]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">(Text, Vector Double) -&gt; Text
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span> </span><span class="annot"><span class="annottext">[(Text, Vector Double)]
+</span><a href="#local-6989586621679123593"><span class="hs-identifier hs-var">mats</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-73"></span><span>    </span><span id="local-6989586621679123595"><span class="annot"><span class="annottext">weights :: Vector Double
+</span><a href="#local-6989586621679123595"><span class="hs-identifier hs-var hs-var">weights</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">LinearModel -&gt; Vector Double
+</span><a href="DataFrame.LinearSolver.html#lmWeights"><span class="hs-identifier hs-var">LS.lmWeights</span></a></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679123599"><span class="hs-identifier hs-var">model</span></a></span><span>
+</span><span id="line-74"></span><span>
+</span><span id="line-75"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#solverConfigFor"><span class="hs-identifier hs-type">solverConfigFor</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#TreeConfig"><span class="hs-identifier hs-type">TreeConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.LinearSolver.html#SolverConfig"><span class="hs-identifier hs-type">LS.SolverConfig</span></a></span><span>
+</span><span id="line-76"></span><span id="solverConfigFor"><span class="annot"><span class="annottext">solverConfigFor :: TreeConfig -&gt; Vector Double -&gt; SolverConfig
+</span><a href="DataFrame.DecisionTree.Linear.html#solverConfigFor"><span class="hs-identifier hs-var hs-var">solverConfigFor</span></a></span></span><span> </span><span id="local-6989586621679123608"><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679123608"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679123609"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123609"><span class="hs-identifier hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TreeConfig -&gt; SolverConfig
+</span><a href="DataFrame.DecisionTree.Types.html#linearSolverConfig"><span class="hs-identifier hs-var">linearSolverConfig</span></a></span><span> </span><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679123608"><span class="hs-identifier hs-var">cfg</span></a></span><span class="hs-special">)</span><span class="hs-special">{</span><span class="annot"><a href="DataFrame.LinearSolver.html#scSampleWeights"><span class="hs-identifier hs-var">LS.scSampleWeights</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#classBalancedWeights"><span class="hs-identifier hs-type">classBalancedWeights</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679123609"><span class="hs-identifier hs-type">labels</span></a></span><span class="hs-special">}</span><span>
+</span><span id="line-77"></span><span>
+</span><span id="line-78"></span><span class="annot"><span class="hs-comment">{- | Class-balanced sklearn-form weights @w_i = N / (2 &#183; N_class)@ (mean 1), or
+'Nothing' in the degenerate one-class case (uniform weighting).
+-}</span></span><span>
+</span><span id="line-81"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#classBalancedWeights"><span class="hs-identifier hs-type">classBalancedWeights</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-82"></span><span id="classBalancedWeights"><span class="annot"><span class="annottext">classBalancedWeights :: Vector Double -&gt; Maybe (Vector Double)
+</span><a href="DataFrame.DecisionTree.Linear.html#classBalancedWeights"><span class="hs-identifier hs-var hs-var">classBalancedWeights</span></a></span></span><span> </span><span id="local-6989586621679123613"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123613"><span class="hs-identifier hs-var">labels</span></a></span></span><span>
+</span><span id="line-83"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123614"><span class="hs-identifier hs-var">nPos</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123617"><span class="hs-identifier hs-var">nNeg</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Maybe (Vector Double)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Double) -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123619"><span class="hs-identifier hs-var">nCare</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall {a}. Fractional a =&gt; Int -&gt; a
+</span><a href="#local-6989586621679123620"><span class="hs-identifier hs-var">weightAt</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-84"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Double)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-85"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-86"></span><span>    </span><span id="local-6989586621679123619"><span class="annot"><span class="annottext">nCare :: Int
+</span><a href="#local-6989586621679123619"><span class="hs-identifier hs-var hs-var">nCare</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123613"><span class="hs-identifier hs-var">labels</span></a></span><span>
+</span><span id="line-87"></span><span>    </span><span id="local-6989586621679123614"><span class="annot"><span class="annottext">nPos :: Int
+</span><a href="#local-6989586621679123614"><span class="hs-identifier hs-var hs-var">nPos</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Bool) -&gt; Vector Double -&gt; Vector Double
+forall a. Unbox a =&gt; (a -&gt; Bool) -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.filter</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123613"><span class="hs-identifier hs-var">labels</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-88"></span><span>    </span><span id="local-6989586621679123617"><span class="annot"><span class="annottext">nNeg :: Int
+</span><a href="#local-6989586621679123617"><span class="hs-identifier hs-var hs-var">nNeg</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123619"><span class="hs-identifier hs-var">nCare</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123614"><span class="hs-identifier hs-var">nPos</span></a></span><span>
+</span><span id="line-89"></span><span>    </span><span id="local-6989586621679123620"><span class="annot"><span class="annottext">weightAt :: Int -&gt; a
+</span><a href="#local-6989586621679123620"><span class="hs-identifier hs-var hs-var">weightAt</span></a></span></span><span> </span><span id="local-6989586621679123651"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123651"><span class="hs-identifier hs-var">i</span></a></span></span><span>
+</span><span id="line-90"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123613"><span class="hs-identifier hs-var">labels</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123651"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; a
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123619"><span class="hs-identifier hs-var">nCare</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; a
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123614"><span class="hs-identifier hs-var">nPos</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-91"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; a
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123619"><span class="hs-identifier hs-var">nCare</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; a
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123617"><span class="hs-identifier hs-var">nNeg</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-92"></span><span>
+</span><span id="line-93"></span><span class="annot"><span class="hs-comment">{- | A hyperplane is degenerate when every care row scores on the same side of
+zero (equivalent to an invalid split, caught upstream).
+-}</span></span><span>
+</span><span id="line-96"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#degenerateHyperplane"><span class="hs-identifier hs-type">degenerateHyperplane</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-97"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-98"></span><span id="degenerateHyperplane"><span class="annot"><span class="annottext">degenerateHyperplane :: Vector (Vector Double) -&gt; Vector Double -&gt; Double -&gt; Bool
+</span><a href="DataFrame.DecisionTree.Linear.html#degenerateHyperplane"><span class="hs-identifier hs-var hs-var">degenerateHyperplane</span></a></span></span><span> </span><span id="local-6989586621679123655"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679123655"><span class="hs-identifier hs-var">rows</span></a></span></span><span> </span><span id="local-6989586621679123656"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123656"><span class="hs-identifier hs-var">weights</span></a></span></span><span> </span><span id="local-6989586621679123657"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679123657"><span class="hs-identifier hs-var">bias</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-99"></span><span>    </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123658"><span class="hs-identifier hs-var">nCare</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Ord a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.minimum</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123660"><span class="hs-identifier hs-var">scores</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Ord a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.maximum</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123660"><span class="hs-identifier hs-var">scores</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span>
+</span><span id="line-100"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-101"></span><span>    </span><span id="local-6989586621679123658"><span class="annot"><span class="annottext">nCare :: Int
+</span><a href="#local-6989586621679123658"><span class="hs-identifier hs-var hs-var">nCare</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679123655"><span class="hs-identifier hs-var">rows</span></a></span><span>
+</span><span id="line-102"></span><span>    </span><span id="local-6989586621679123660"><span class="annot"><span class="annottext">scores :: Vector Double
+</span><a href="#local-6989586621679123660"><span class="hs-identifier hs-var hs-var">scores</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-103"></span><span>        </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Double) -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span>
+</span><span id="line-104"></span><span>            </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123658"><span class="hs-identifier hs-var">nCare</span></a></span><span>
+</span><span id="line-105"></span><span>            </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679123672"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123672"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Num a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Double -&gt; Double)
+-&gt; Vector Double -&gt; Vector Double -&gt; Vector Double
+forall a b c.
+(Unbox a, Unbox b, Unbox c) =&gt;
+(a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.zipWith</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">(*)</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679123656"><span class="hs-identifier hs-var">weights</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">V.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679123655"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123672"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679123657"><span class="hs-identifier hs-var">bias</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-106"></span><span>
+</span><span id="line-107"></span><span class="annot"><span class="hs-comment">{- | Per-care-point feature rows from materialized columns (each of length
+@nCare@, so indexing is in range).
+-}</span></span><span>
+</span><span id="line-110"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#careRowsFromFeatures"><span class="hs-identifier hs-type">careRowsFromFeatures</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-111"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-112"></span><span id="careRowsFromFeatures"><span class="annot"><span class="annottext">careRowsFromFeatures :: Int -&gt; [(Text, Vector Double)] -&gt; Vector (Vector Double)
+</span><a href="DataFrame.DecisionTree.Linear.html#careRowsFromFeatures"><span class="hs-identifier hs-var hs-var">careRowsFromFeatures</span></a></span></span><span> </span><span id="local-6989586621679123677"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123677"><span class="hs-identifier hs-var">nCare</span></a></span></span><span> </span><span id="local-6989586621679123678"><span class="annot"><span class="annottext">[(Text, Vector Double)]
+</span><a href="#local-6989586621679123678"><span class="hs-identifier hs-var">mats</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-113"></span><span>    </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Vector Double) -&gt; Vector (Vector Double)
+forall a. Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123677"><span class="hs-identifier hs-var">nCare</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679123680"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123680"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Double) -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123681"><span class="hs-identifier hs-var">nFeat</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679123682"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123682"><span class="hs-identifier hs-var">j</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Text, Vector Double) -&gt; Vector Double
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Text, Vector Double)
+</span><a href="#local-6989586621679123684"><span class="hs-identifier hs-var">matsVec</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Text, Vector Double) -&gt; Int -&gt; (Text, Vector Double)
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123682"><span class="hs-identifier hs-var">j</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679123680"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-114"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-115"></span><span>    </span><span id="local-6989586621679123684"><span class="annot"><span class="annottext">matsVec :: Vector (Text, Vector Double)
+</span><a href="#local-6989586621679123684"><span class="hs-identifier hs-var hs-var">matsVec</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(Text, Vector Double)] -&gt; Vector (Text, Vector Double)
+forall a. [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.fromList</span></span><span> </span><span class="annot"><span class="annottext">[(Text, Vector Double)]
+</span><a href="#local-6989586621679123678"><span class="hs-identifier hs-var">mats</span></a></span><span>
+</span><span id="line-116"></span><span>    </span><span id="local-6989586621679123681"><span class="annot"><span class="annottext">nFeat :: Int
+</span><a href="#local-6989586621679123681"><span class="hs-identifier hs-var hs-var">nFeat</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector (Text, Vector Double) -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector (Text, Vector Double)
+</span><a href="#local-6989586621679123684"><span class="hs-identifier hs-var">matsVec</span></a></span><span>
+</span><span id="line-117"></span><span>
+</span><span id="line-118"></span><span class="annot"><span class="hs-comment">-- | Solver labels: @+1@ when 'GoLeft' is correct, @-1@ otherwise.</span></span><span>
+</span><span id="line-119"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#careLabels"><span class="hs-identifier hs-type">careLabels</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-type">CarePoint</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-120"></span><span id="careLabels"><span class="annot"><span class="annottext">careLabels :: [CarePoint] -&gt; Vector Double
+</span><a href="DataFrame.DecisionTree.Linear.html#careLabels"><span class="hs-identifier hs-var hs-var">careLabels</span></a></span></span><span> </span><span id="local-6989586621679123688"><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123688"><span class="hs-identifier hs-var">carePoints</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-121"></span><span>    </span><span class="annot"><span class="annottext">[Double] -&gt; Vector Double
+forall a. Unbox a =&gt; [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.fromList</span></span><span> </span><span class="hs-special">[</span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">CarePoint -&gt; Direction
+</span><a href="DataFrame.DecisionTree.Types.html#cpCorrectDir"><span class="hs-identifier hs-var">cpCorrectDir</span></a></span><span> </span><span class="annot"><span class="annottext">CarePoint
+</span><a href="#local-6989586621679123691"><span class="hs-identifier hs-var">cp</span></a></span><span> </span><span class="annot"><span class="annottext">Direction -&gt; Direction -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Direction
+</span><a href="DataFrame.DecisionTree.Types.html#GoLeft"><span class="hs-identifier hs-var">GoLeft</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="hs-glyph">-</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.0</span></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679123691"><span class="annot"><span class="annottext">CarePoint
+</span><a href="#local-6989586621679123691"><span class="hs-identifier hs-var">cp</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123688"><span class="hs-identifier hs-var">carePoints</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-122"></span><span>
+</span><span id="line-123"></span><span class="annot"><span class="hs-comment">-- | First column referenced by an expression, or a placeholder when none.</span></span><span>
+</span><span id="line-124"></span><span id="local-6989586621679123452"><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#featName"><span class="hs-identifier hs-type">featName</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679123452"><span class="hs-identifier hs-type">b</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span></span><span>
+</span><span id="line-125"></span><span id="featName"><span class="annot"><span class="annottext">featName :: forall b. Expr b -&gt; Text
+</span><a href="DataFrame.DecisionTree.Linear.html#featName"><span class="hs-identifier hs-var hs-var">featName</span></a></span></span><span> </span><span id="local-6989586621679123694"><span class="annot"><span class="annottext">Expr b
+</span><a href="#local-6989586621679123694"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Expr b -&gt; [Text]
+forall a. Expr a -&gt; [Text]
+</span><span class="hs-identifier hs-var">getColumns</span></span><span> </span><span class="annot"><span class="annottext">Expr b
+</span><a href="#local-6989586621679123694"><span class="hs-identifier hs-var">expr</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-126"></span><span>    </span><span class="hs-special">(</span><span id="local-6989586621679123695"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679123695"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="annot"><span class="hs-glyph hs-type">:</span></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679123695"><span class="hs-identifier hs-var">c</span></a></span><span>
+</span><span id="line-127"></span><span>    </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&lt;feat&gt;&quot;</span></span><span>
+</span><span id="line-128"></span><span>
+</span><span id="line-129"></span><span class="annot"><span class="hs-comment">{- | Replace missing values with the mean of present ones; 'Nothing' when
+nothing is present so the caller can drop the feature.
+-}</span></span><span>
+</span><span id="line-132"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#imputeMean"><span class="hs-identifier hs-type">imputeMean</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-133"></span><span id="imputeMean"><span class="annot"><span class="annottext">imputeMean :: [Maybe Double] -&gt; Maybe (Vector Double)
+</span><a href="DataFrame.DecisionTree.Linear.html#imputeMean"><span class="hs-identifier hs-var hs-var">imputeMean</span></a></span></span><span> </span><span id="local-6989586621679123696"><span class="annot"><span class="annottext">[Maybe Double]
+</span><a href="#local-6989586621679123696"><span class="hs-identifier hs-var">careRaw</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">[Maybe Double] -&gt; [Double]
+forall a. [Maybe a] -&gt; [a]
+</span><span class="hs-identifier hs-var">catMaybes</span></span><span> </span><span class="annot"><span class="annottext">[Maybe Double]
+</span><a href="#local-6989586621679123696"><span class="hs-identifier hs-var">careRaw</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-134"></span><span>    </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Double)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-135"></span><span>    </span><span id="local-6989586621679123697"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679123697"><span class="hs-identifier hs-var">present</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Maybe (Vector Double)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; Vector Double
+forall a. Unbox a =&gt; [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.fromList</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Double -&gt; Maybe Double -&gt; Double
+forall a. a -&gt; Maybe a -&gt; a
+</span><span class="hs-identifier hs-var">fromMaybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; Double
+forall {a} {t :: * -&gt; *}. (Fractional a, Foldable t) =&gt; t a -&gt; a
+</span><a href="#local-6989586621679123698"><span class="hs-identifier hs-var">mean</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679123697"><span class="hs-identifier hs-var">present</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe Double
+</span><a href="#local-6989586621679123699"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679123699"><span class="annot"><span class="annottext">Maybe Double
+</span><a href="#local-6989586621679123699"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[Maybe Double]
+</span><a href="#local-6989586621679123696"><span class="hs-identifier hs-var">careRaw</span></a></span><span class="hs-special">]</span><span class="hs-special">)</span><span>
+</span><span id="line-136"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-137"></span><span>    </span><span id="local-6989586621679123698"><span class="annot"><span class="annottext">mean :: t a -&gt; a
+</span><a href="#local-6989586621679123698"><span class="hs-identifier hs-var hs-var">mean</span></a></span></span><span> </span><span id="local-6989586621679123710"><span class="annot"><span class="annottext">t a
+</span><a href="#local-6989586621679123710"><span class="hs-identifier hs-var">xs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">t a -&gt; a
+forall a. Num a =&gt; t a -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="annot"><span class="annottext">t a
+</span><a href="#local-6989586621679123710"><span class="hs-identifier hs-var">xs</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; a
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">t a -&gt; Int
+forall a. t a -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">t a
+</span><a href="#local-6989586621679123710"><span class="hs-identifier hs-var">xs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-138"></span><span>
+</span><span id="line-139"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#interpretDoubleVals"><span class="hs-identifier hs-type">interpretDoubleVals</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-140"></span><span id="interpretDoubleVals"><span class="annot"><span class="annottext">interpretDoubleVals :: DataFrame -&gt; Expr Double -&gt; Maybe (Vector Double)
+</span><a href="DataFrame.DecisionTree.Linear.html#interpretDoubleVals"><span class="hs-identifier hs-var hs-var">interpretDoubleVals</span></a></span></span><span> </span><span id="local-6989586621679123713"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123713"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679123714"><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679123714"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">forall a.
+Columnable a =&gt;
+DataFrame -&gt; Expr a -&gt; Either DataFrameException (TypedColumn a)
+</span><span class="hs-identifier hs-var">interpret</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123713"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679123714"><span class="hs-identifier hs-var">expr</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-141"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Right</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">TColumn</span></span><span> </span><span id="local-6989586621679123720"><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679123720"><span class="hs-identifier hs-var">column</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(DataFrameException -&gt; Maybe (Vector Double))
+-&gt; (Vector Double -&gt; Maybe (Vector Double))
+-&gt; Either DataFrameException (Vector Double)
+-&gt; Maybe (Vector Double)
+forall a c b. (a -&gt; c) -&gt; (b -&gt; c) -&gt; Either a b -&gt; c
+</span><span class="hs-identifier hs-var">either</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Vector Double)
+-&gt; DataFrameException -&gt; Maybe (Vector Double)
+forall a b. a -&gt; b -&gt; a
+</span><span class="hs-identifier hs-var">const</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Double)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Maybe (Vector Double)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a (v :: * -&gt; *).
+(Vector v a, Columnable a) =&gt;
+Column -&gt; Either DataFrameException (v a)
+</span><span class="hs-identifier hs-var">toVector</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679123720"><span class="hs-identifier hs-var">column</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-142"></span><span>    </span><span class="annot"><span class="annottext">Either DataFrameException (TypedColumn Double)
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Double)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-143"></span><span>
+</span><span id="line-144"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#interpretMaybeDoubleVals"><span class="hs-identifier hs-type">interpretMaybeDoubleVals</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-145"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-146"></span><span id="interpretMaybeDoubleVals"><span class="annot"><span class="annottext">interpretMaybeDoubleVals :: DataFrame -&gt; Expr (Maybe Double) -&gt; Maybe (Vector (Maybe Double))
+</span><a href="DataFrame.DecisionTree.Linear.html#interpretMaybeDoubleVals"><span class="hs-identifier hs-var hs-var">interpretMaybeDoubleVals</span></a></span></span><span> </span><span id="local-6989586621679123724"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123724"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679123725"><span class="annot"><span class="annottext">Expr (Maybe Double)
+</span><a href="#local-6989586621679123725"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">forall a.
+Columnable a =&gt;
+DataFrame -&gt; Expr a -&gt; Either DataFrameException (TypedColumn a)
+</span><span class="hs-identifier hs-var">interpret</span></span><span> </span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123724"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr (Maybe Double)
+</span><a href="#local-6989586621679123725"><span class="hs-identifier hs-var">expr</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-147"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Right</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">TColumn</span></span><span> </span><span id="local-6989586621679123729"><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679123729"><span class="hs-identifier hs-var">column</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(DataFrameException -&gt; Maybe (Vector (Maybe Double)))
+-&gt; (Vector (Maybe Double) -&gt; Maybe (Vector (Maybe Double)))
+-&gt; Either DataFrameException (Vector (Maybe Double))
+-&gt; Maybe (Vector (Maybe Double))
+forall a c b. (a -&gt; c) -&gt; (b -&gt; c) -&gt; Either a b -&gt; c
+</span><span class="hs-identifier hs-var">either</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Vector (Maybe Double))
+-&gt; DataFrameException -&gt; Maybe (Vector (Maybe Double))
+forall a b. a -&gt; b -&gt; a
+</span><span class="hs-identifier hs-var">const</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Vector (Maybe Double))
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector (Maybe Double) -&gt; Maybe (Vector (Maybe Double))
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a (v :: * -&gt; *).
+(Vector v a, Columnable a) =&gt;
+Column -&gt; Either DataFrameException (v a)
+</span><span class="hs-identifier hs-var">toVector</span></span><span> </span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679123729"><span class="hs-identifier hs-var">column</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-148"></span><span>    </span><span class="annot"><span class="annottext">Either DataFrameException (TypedColumn (Maybe Double))
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (Vector (Maybe Double))
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-149"></span><span>
+</span><span id="line-150"></span><span class="annot"><span class="hs-comment">{- | Materialize a 'NumExpr' over the care rows; 'Nothing' on interpret failure
+or (nullable) when no care point has a present value, else mean-imputed.
+-}</span></span><span>
+</span><span id="line-153"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#materializeFeatureForCare"><span class="hs-identifier hs-type">materializeFeatureForCare</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-154"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-type">CarePoint</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Numeric.html#NumExpr"><span class="hs-identifier hs-type">NumExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-155"></span><span id="materializeFeatureForCare"><span class="annot"><span class="annottext">materializeFeatureForCare :: DataFrame -&gt; [CarePoint] -&gt; NumExpr -&gt; Maybe (Text, Vector Double)
+</span><a href="DataFrame.DecisionTree.Linear.html#materializeFeatureForCare"><span class="hs-identifier hs-var hs-var">materializeFeatureForCare</span></a></span></span><span> </span><span id="local-6989586621679123730"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123730"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679123731"><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123731"><span class="hs-identifier hs-var">carePoints</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.DecisionTree.Numeric.html#NDouble"><span class="hs-identifier hs-type">NDouble</span></a></span><span> </span><span id="local-6989586621679123733"><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679123733"><span class="hs-identifier hs-var">expr</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-156"></span><span>    </span><span id="local-6989586621679123734"><span class="annot"><a href="#local-6989586621679123734"><span class="hs-identifier hs-var">vals</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">DataFrame -&gt; Expr Double -&gt; Maybe (Vector Double)
+</span><a href="DataFrame.DecisionTree.Linear.html#interpretDoubleVals"><span class="hs-identifier hs-var">interpretDoubleVals</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123730"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679123733"><span class="hs-identifier hs-var">expr</span></a></span><span>
+</span><span id="line-157"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#featName"><span class="hs-identifier hs-type">featName</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679123733"><span class="hs-identifier hs-type">expr</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.fromList</span></span><span> </span><span class="hs-special">[</span><span class="annot"><a href="#local-6989586621679123734"><span class="hs-identifier hs-type">vals</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">V.!</span></span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#cpIndex"><span class="hs-identifier hs-var">cpIndex</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679123736"><span class="hs-identifier hs-type">cp</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679123736"><span class="annot"><a href="#local-6989586621679123736"><span class="hs-identifier hs-var">cp</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679123731"><span class="hs-identifier hs-type">carePoints</span></a></span><span class="hs-special">]</span><span class="hs-special">)</span><span>
+</span><span id="line-158"></span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#materializeFeatureForCare"><span class="hs-identifier hs-var">materializeFeatureForCare</span></a></span><span> </span><span id="local-6989586621679123737"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123737"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679123738"><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679123738"><span class="hs-identifier hs-var">carePoints</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.DecisionTree.Numeric.html#NMaybeDouble"><span class="hs-identifier hs-type">NMaybeDouble</span></a></span><span> </span><span id="local-6989586621679123740"><span class="annot"><span class="annottext">Expr (Maybe Double)
+</span><a href="#local-6989586621679123740"><span class="hs-identifier hs-var">expr</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-159"></span><span>    </span><span id="local-6989586621679123741"><span class="annot"><a href="#local-6989586621679123741"><span class="hs-identifier hs-var">vals</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">DataFrame -&gt; Expr (Maybe Double) -&gt; Maybe (Vector (Maybe Double))
+</span><a href="DataFrame.DecisionTree.Linear.html#interpretMaybeDoubleVals"><span class="hs-identifier hs-var">interpretMaybeDoubleVals</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679123737"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr (Maybe Double)
+</span><a href="#local-6989586621679123740"><span class="hs-identifier hs-var">expr</span></a></span><span>
+</span><span id="line-160"></span><span>    </span><span id="local-6989586621679123742"><span class="annot"><a href="#local-6989586621679123742"><span class="hs-identifier hs-var">imputed</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#imputeMean"><span class="hs-identifier hs-type">imputeMean</span></a></span><span> </span><span class="hs-special">[</span><span class="annot"><a href="#local-6989586621679123741"><span class="hs-identifier hs-type">vals</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">V.!</span></span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#cpIndex"><span class="hs-identifier hs-var">cpIndex</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679123743"><span class="hs-identifier hs-type">cp</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679123743"><span class="annot"><a href="#local-6989586621679123743"><span class="hs-identifier hs-var">cp</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679123738"><span class="hs-identifier hs-type">carePoints</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-161"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.DecisionTree.Linear.html#featName"><span class="hs-identifier hs-type">featName</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679123740"><span class="hs-identifier hs-type">expr</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679123742"><span class="hs-identifier hs-type">imputed</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-162"></span></pre></body></html>

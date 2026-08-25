@@ -1,0 +1,172 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-2"></span><span>
+</span><span id="line-3"></span><span class="annot"><span class="hs-comment">{- |
+Module      : DataFrame.TH.Parquet
+License     : MIT
+
+Parquet-file-based 'DataFrame.TH' splices. Splits out the Parquet ingest
+path so @dataframe-th@ stays IO-agnostic.
+-}</span></span><span>
+</span><span id="line-10"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.TH.Parquet.html"><span class="hs-identifier">DataFrame.TH.Parquet</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.TH.Parquet.html#declareColumnsFromParquetFile"><span class="hs-identifier">declareColumnsFromParquetFile</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-13"></span><span>
+</span><span id="line-14"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">filterM</span></span><span class="hs-special">)</span><span>
+</span><span id="line-15"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.IO.Class</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">liftIO</span></span><span class="hs-special">)</span><span>
+</span><span id="line-16"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Int</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Int64</span></span><span class="hs-special">)</span><span>
+</span><span id="line-17"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Maybe</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">Maybe</span></span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Set</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">S</span></span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-20"></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Language.Haskell.TH</span></span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">System.Directory</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">doesDirectoryExist</span></span><span class="hs-special">)</span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">System.FilePath</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-operator">(&lt;/&gt;)</span></span><span class="hs-special">)</span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">System.FilePath.Glob</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">glob</span></span><span class="hs-special">)</span><span>
+</span><span id="line-25"></span><span>
+</span><span id="line-26"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.IO.Parquet</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">Parquet</span></span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.IO.Parquet.Schema</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">schemaToEmptyDataFrame</span></span><span class="hs-special">)</span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.IO.Parquet.Thrift</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-29"></span><span>    </span><span class="annot"><span class="hs-identifier">cc_meta_data</span></span><span class="hs-special">,</span><span>
+</span><span id="line-30"></span><span>    </span><span class="annot"><span class="hs-identifier">cmd_path_in_schema</span></span><span class="hs-special">,</span><span>
+</span><span id="line-31"></span><span>    </span><span class="annot"><span class="hs-identifier">cmd_statistics</span></span><span class="hs-special">,</span><span>
+</span><span id="line-32"></span><span>    </span><span class="annot"><span class="hs-identifier">rg_columns</span></span><span class="hs-special">,</span><span>
+</span><span id="line-33"></span><span>    </span><span class="annot"><span class="hs-identifier">row_groups</span></span><span class="hs-special">,</span><span>
+</span><span id="line-34"></span><span>    </span><span class="annot"><span class="hs-identifier">schema</span></span><span class="hs-special">,</span><span>
+</span><span id="line-35"></span><span>    </span><span class="annot"><span class="hs-identifier">stats_null_count</span></span><span class="hs-special">,</span><span>
+</span><span id="line-36"></span><span>    </span><span class="annot"><span class="hs-identifier">unField</span></span><span class="hs-special">,</span><span>
+</span><span id="line-37"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-38"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">DI</span></span><span>
+</span><span id="line-39"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.TH.Records</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">declareColumns</span></span><span class="hs-special">)</span><span>
+</span><span id="line-40"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Prelude</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">P</span></span><span>
+</span><span id="line-41"></span><span>
+</span><span id="line-42"></span><span class="annot"><span class="hs-comment">{- | Splice a binding for every column of a parquet file (or directory of
+parquet files). The schema is read from each file's metadata and merged.
+-}</span></span><span>
+</span><span id="line-45"></span><span class="annot"><a href="DataFrame.TH.Parquet.html#declareColumnsFromParquetFile"><span class="hs-identifier hs-type">declareColumnsFromParquetFile</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DecsQ</span></span><span>
+</span><span id="line-46"></span><span id="declareColumnsFromParquetFile"><span class="annot"><span class="annottext">declareColumnsFromParquetFile :: String -&gt; DecsQ
+</span><a href="DataFrame.TH.Parquet.html#declareColumnsFromParquetFile"><span class="hs-identifier hs-var hs-var">declareColumnsFromParquetFile</span></a></span></span><span> </span><span id="local-6989586621679058426"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679058426"><span class="hs-identifier hs-var">path</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-47"></span><span>    </span><span id="local-6989586621679058427"><span class="annot"><a href="#local-6989586621679058427"><span class="hs-identifier hs-var">isDir</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">IO Bool -&gt; Q Bool
+forall a. IO a -&gt; Q a
+forall (m :: * -&gt; *) a. MonadIO m =&gt; IO a -&gt; m a
+</span><span class="hs-identifier hs-var">liftIO</span></span><span> </span><span class="annot"><span class="annottext">(IO Bool -&gt; Q Bool) -&gt; IO Bool -&gt; Q Bool
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">String -&gt; IO Bool
+</span><span class="hs-identifier hs-var">doesDirectoryExist</span></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679058426"><span class="hs-identifier hs-var">path</span></a></span><span>
+</span><span id="line-48"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679058428"><span class="annot"><a href="#local-6989586621679058428"><span class="hs-identifier hs-var hs-var">pat</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679058427"><span class="hs-identifier hs-var">isDir</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679058426"><span class="hs-identifier hs-var">path</span></a></span><span> </span><span class="annot"><span class="annottext">String -&gt; String -&gt; String
+</span><span class="hs-operator hs-var">&lt;/&gt;</span></span><span> </span><span class="annot"><span class="annottext">String
+</span><span class="hs-string">&quot;*.parquet&quot;</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679058426"><span class="hs-identifier hs-var">path</span></a></span><span>
+</span><span id="line-49"></span><span>    </span><span id="local-6989586621679058429"><span class="annot"><a href="#local-6989586621679058429"><span class="hs-identifier hs-var">matches</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">liftIO</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">glob</span></span><span> </span><span class="annot"><a href="#local-6989586621679058428"><span class="hs-identifier hs-type">pat</span></a></span><span>
+</span><span id="line-50"></span><span>    </span><span id="local-6989586621679058430"><span class="annot"><a href="#local-6989586621679058430"><span class="hs-identifier hs-var">files</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">liftIO</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">filterM</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">fmap</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">P.not</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">.</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">doesDirectoryExist</span></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679058429"><span class="hs-identifier hs-type">matches</span></a></span><span>
+</span><span id="line-51"></span><span>    </span><span id="local-6989586621679058433"><span class="annot"><a href="#local-6989586621679058433"><span class="hs-identifier hs-var">metas</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">liftIO</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">mapM</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Parquet.readMetadataFromPath</span></span><span> </span><span class="annot"><a href="#local-6989586621679058430"><span class="hs-identifier hs-type">files</span></a></span><span>
+</span><span id="line-52"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span class="annot"><a href="#local-6989586621679058436"><span class="hs-identifier hs-type">nullableCols</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">S.Set</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-53"></span><span>        </span><span id="local-6989586621679058436"><span class="annot"><a href="#local-6989586621679058436"><span class="hs-identifier hs-var hs-var">nullableCols</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-54"></span><span>            </span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span>
+</span><span id="line-55"></span><span>                </span><span class="hs-special">[</span><span> </span><span class="annot"><span class="annottext">String -&gt; Text
+</span><span class="hs-identifier hs-var">T.pack</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[String] -&gt; String
+forall a. HasCallStack =&gt; [a] -&gt; a
+</span><span class="hs-identifier hs-var">last</span></span><span> </span><span class="annot"><span class="annottext">[String]
+</span><a href="#local-6989586621679058440"><span class="hs-identifier hs-var">colPath</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-56"></span><span>                </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679058441"><span class="annot"><span class="annottext">FileMetadata
+</span><a href="#local-6989586621679058441"><span class="hs-identifier hs-var">meta</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[FileMetadata]
+</span><a href="#local-6989586621679058433"><span class="hs-identifier hs-var">metas</span></a></span><span>
+</span><span id="line-57"></span><span>                </span><span class="hs-special">,</span><span> </span><span id="local-6989586621679058442"><span class="annot"><span class="annottext">RowGroup
+</span><a href="#local-6989586621679058442"><span class="hs-identifier hs-var">rg</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Field 4 [RowGroup] -&gt; [RowGroup]
+forall (n :: Nat) a. KnownNat n =&gt; Field n a -&gt; a
+</span><span class="hs-identifier hs-var">unField</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FileMetadata -&gt; Field 4 [RowGroup]
+</span><span class="hs-identifier hs-var">row_groups</span></span><span> </span><span class="annot"><span class="annottext">FileMetadata
+</span><a href="#local-6989586621679058441"><span class="hs-identifier hs-var">meta</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-58"></span><span>                </span><span class="hs-special">,</span><span> </span><span id="local-6989586621679058443"><span class="annot"><span class="annottext">ColumnChunk
+</span><a href="#local-6989586621679058443"><span class="hs-identifier hs-var">cc</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Field 1 [ColumnChunk] -&gt; [ColumnChunk]
+forall (n :: Nat) a. KnownNat n =&gt; Field n a -&gt; a
+</span><span class="hs-identifier hs-var">unField</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RowGroup -&gt; Field 1 [ColumnChunk]
+</span><span class="hs-identifier hs-var">rg_columns</span></span><span> </span><span class="annot"><span class="annottext">RowGroup
+</span><a href="#local-6989586621679058442"><span class="hs-identifier hs-var">rg</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-59"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679058444"><span class="annot"><span class="annottext">ColumnMetaData
+</span><a href="#local-6989586621679058444"><span class="hs-identifier hs-var">cm</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Field 3 (Maybe ColumnMetaData) -&gt; Maybe ColumnMetaData
+forall (n :: Nat) a. KnownNat n =&gt; Field n a -&gt; a
+</span><span class="hs-identifier hs-var">unField</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ColumnChunk -&gt; Field 3 (Maybe ColumnMetaData)
+</span><span class="hs-identifier hs-var">cc_meta_data</span></span><span> </span><span class="annot"><span class="annottext">ColumnChunk
+</span><a href="#local-6989586621679058443"><span class="hs-identifier hs-var">cc</span></a></span><span class="hs-special">)</span><span class="hs-special">]</span><span>
+</span><span id="line-60"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679058440"><span class="annot"><span class="annottext">colPath :: [String]
+</span><a href="#local-6989586621679058440"><span class="hs-identifier hs-var hs-var">colPath</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Text -&gt; String) -&gt; [Text] -&gt; [String]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; String
+</span><span class="hs-identifier hs-var">T.unpack</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Field 3 [Text] -&gt; [Text]
+forall (n :: Nat) a. KnownNat n =&gt; Field n a -&gt; a
+</span><span class="hs-identifier hs-var">unField</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ColumnMetaData -&gt; Field 3 [Text]
+</span><span class="hs-identifier hs-var">cmd_path_in_schema</span></span><span> </span><span class="annot"><span class="annottext">ColumnMetaData
+</span><a href="#local-6989586621679058444"><span class="hs-identifier hs-var">cm</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-61"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">P.not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[String] -&gt; Bool
+forall a. [a] -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">null</span></span><span> </span><span class="annot"><span class="annottext">[String]
+</span><a href="#local-6989586621679058440"><span class="hs-identifier hs-var">colPath</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-62"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="hs-keyword">let</span><span> </span><span class="annot"><a href="#local-6989586621679058448"><span class="hs-identifier hs-type">nc</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int64</span></span><span>
+</span><span id="line-63"></span><span>                      </span><span id="local-6989586621679058448"><span class="annot"><span class="annottext">nc :: Int64
+</span><a href="#local-6989586621679058448"><span class="hs-identifier hs-var hs-var">nc</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Field 12 (Maybe Statistics) -&gt; Maybe Statistics
+forall (n :: Nat) a. KnownNat n =&gt; Field n a -&gt; a
+</span><span class="hs-identifier hs-var">unField</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ColumnMetaData -&gt; Field 12 (Maybe Statistics)
+</span><span class="hs-identifier hs-var">cmd_statistics</span></span><span> </span><span class="annot"><span class="annottext">ColumnMetaData
+</span><a href="#local-6989586621679058444"><span class="hs-identifier hs-var">cm</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-64"></span><span>                        </span><span class="annot"><span class="annottext">Maybe Statistics
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int64
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-65"></span><span>                        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679058449"><span class="annot"><span class="annottext">Statistics
+</span><a href="#local-6989586621679058449"><span class="hs-identifier hs-var">stats</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-66"></span><span>                            </span><span class="annot"><span class="annottext">Int64 -&gt; Maybe Int64 -&gt; Int64
+forall a. a -&gt; Maybe a -&gt; a
+</span><span class="hs-identifier hs-var">Maybe.fromMaybe</span></span><span> </span><span class="annot"><span class="annottext">Int64
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Field 3 (Maybe Int64) -&gt; Maybe Int64
+forall (n :: Nat) a. KnownNat n =&gt; Field n a -&gt; a
+</span><span class="hs-identifier hs-var">unField</span></span><span> </span><span class="annot"><span class="annottext">(Field 3 (Maybe Int64) -&gt; Maybe Int64)
+-&gt; Field 3 (Maybe Int64) -&gt; Maybe Int64
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">Statistics -&gt; Field 3 (Maybe Int64)
+</span><span class="hs-identifier hs-var">stats_null_count</span></span><span> </span><span class="annot"><span class="annottext">Statistics
+</span><a href="#local-6989586621679058449"><span class="hs-identifier hs-var">stats</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-67"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int64
+</span><a href="#local-6989586621679058448"><span class="hs-identifier hs-var">nc</span></a></span><span> </span><span class="annot"><span class="annottext">Int64 -&gt; Int64 -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int64
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-68"></span><span>                </span><span class="hs-special">]</span><span>
+</span><span id="line-69"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679058456"><span class="annot"><a href="#local-6989586621679058456"><span class="hs-identifier hs-var hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-70"></span><span>            </span><span class="annot"><span class="annottext">(DataFrame -&gt; FileMetadata -&gt; DataFrame)
+-&gt; DataFrame -&gt; [FileMetadata] -&gt; DataFrame
+forall b a. (b -&gt; a -&gt; b) -&gt; b -&gt; [a] -&gt; b
+forall (t :: * -&gt; *) b a.
+Foldable t =&gt;
+(b -&gt; a -&gt; b) -&gt; b -&gt; t a -&gt; b
+</span><span class="hs-identifier hs-var">foldl</span></span><span>
+</span><span id="line-71"></span><span>                </span><span class="hs-special">(</span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679058458"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679058458"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span id="local-6989586621679058459"><span class="annot"><span class="annottext">FileMetadata
+</span><a href="#local-6989586621679058459"><span class="hs-identifier hs-var">meta</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-72"></span><span>                    </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679058458"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-73"></span><span>                        </span><span class="annot"><span class="annottext">DataFrame -&gt; DataFrame -&gt; DataFrame
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Set Text -&gt; [SchemaElement] -&gt; DataFrame
+</span><span class="hs-identifier hs-var">schemaToEmptyDataFrame</span></span><span>
+</span><span id="line-74"></span><span>                            </span><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679058436"><span class="hs-identifier hs-var">nullableCols</span></a></span><span>
+</span><span id="line-75"></span><span>                            </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Field 2 [SchemaElement] -&gt; [SchemaElement]
+forall (n :: Nat) a. KnownNat n =&gt; Field n a -&gt; a
+</span><span class="hs-identifier hs-var">unField</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FileMetadata -&gt; Field 2 [SchemaElement]
+</span><span class="hs-identifier hs-var">schema</span></span><span> </span><span class="annot"><span class="annottext">FileMetadata
+</span><a href="#local-6989586621679058459"><span class="hs-identifier hs-var">meta</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-76"></span><span>                </span><span class="hs-special">)</span><span>
+</span><span id="line-77"></span><span>                </span><span class="annot"><span class="annottext">DataFrame
+</span><span class="hs-identifier hs-var">DI.empty</span></span><span>
+</span><span id="line-78"></span><span>                </span><span class="annot"><span class="annottext">[FileMetadata]
+</span><a href="#local-6989586621679058433"><span class="hs-identifier hs-var">metas</span></a></span><span>
+</span><span id="line-79"></span><span>
+</span><span id="line-80"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">declareColumns</span></span><span> </span><span class="annot"><a href="#local-6989586621679058456"><span class="hs-identifier hs-type">df</span></a></span><span>
+</span><span id="line-81"></span></pre></body></html>

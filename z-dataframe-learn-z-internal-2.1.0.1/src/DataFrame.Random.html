@@ -1,0 +1,384 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE CPP #-}</span><span>
+</span><span id="line-2"></span><span>
+</span><span id="line-3"></span><span class="annot"><span class="hs-comment">{- | Deterministic, platform-independent random sampling for the stochastic
+fitters. Built on @random@'s SplitMix 'StdGen'; the distributions here are our
+own so a seeded fit is bit-reproducible across platforms.
+-}</span></span><span>
+</span><span id="line-7"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Random.html"><span class="hs-identifier">DataFrame.Random</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-8"></span><span>    </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier">Gen</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><a href="DataFrame.Random.html#mkGen"><span class="hs-identifier">mkGen</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.Random.html#splitGen"><span class="hs-identifier">splitGen</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.Random.html#nextWord64"><span class="hs-identifier">nextWord64</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.Random.html#nextDouble"><span class="hs-identifier">nextDouble</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="DataFrame.Random.html#nextIntR"><span class="hs-identifier">nextIntR</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.Random.html#gaussianPair"><span class="hs-identifier">gaussianPair</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.Random.html#gaussianVector"><span class="hs-identifier">gaussianVector</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.Random.html#shuffleInts"><span class="hs-identifier">shuffleInts</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.Random.html#sampleIndices"><span class="hs-identifier">sampleIndices</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-19"></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">forM_</span></span><span class="hs-special">)</span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.ST</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">runST</span></span><span class="hs-special">)</span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Bits</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">shiftR</span></span><span class="hs-special">)</span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VUM</span></span><span>
+</span><span id="line-25"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Word</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Word64</span></span><span class="hs-special">)</span><span>
+</span><span id="line-26"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">System.Random</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">StdGen</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">genWord64</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">mkStdGen</span></span><span class="hs-special">)</span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">System.Random</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">R</span></span><span>
+</span><span id="line-28"></span><span>
+</span><span id="line-29"></span><span class="annot"><span class="hs-comment">-- | The pure splittable generator. A fit is a function of @(seed, data)@.</span></span><span>
+</span><span id="line-30"></span><span class="hs-keyword">type</span><span> </span><span id="Gen"><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-var">Gen</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">StdGen</span></span><span>
+</span><span id="line-31"></span><span>
+</span><span id="line-32"></span><span class="annot"><span class="hs-comment">-- | Seed a generator from an 'Int'.</span></span><span>
+</span><span id="line-33"></span><span class="annot"><a href="DataFrame.Random.html#mkGen"><span class="hs-identifier hs-type">mkGen</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span>
+</span><span id="line-34"></span><span id="mkGen"><span class="annot"><span class="annottext">mkGen :: Int -&gt; Gen
+</span><a href="DataFrame.Random.html#mkGen"><span class="hs-identifier hs-var hs-var">mkGen</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Gen
+</span><span class="hs-identifier hs-var">mkStdGen</span></span><span>
+</span><span id="line-35"></span><span>
+</span><span id="line-36"></span><span class="annot"><span class="hs-comment">-- | Split into two independent generators.</span></span><span>
+</span><span id="line-37"></span><span class="annot"><a href="DataFrame.Random.html#splitGen"><span class="hs-identifier hs-type">splitGen</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span class="hs-special">)</span><span class="hs-cpp">
+#if MIN_VERSION_random(1,3,0)
+</span><span class="hs-identifier">splitGen</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-identifier">R.splitGen</span><span class="hs-cpp">
+#else
+</span><span id="splitGen"><span class="annot"><span class="annottext">splitGen :: Gen -&gt; (Gen, Gen)
+</span><a href="DataFrame.Random.html#splitGen"><span class="hs-identifier hs-var hs-var">splitGen</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Gen -&gt; (Gen, Gen)
+forall g. RandomGen g =&gt; g -&gt; (g, g)
+</span><span class="hs-identifier hs-var">R.split</span></span><span class="hs-cpp">
+#endif
+</span><span>
+</span><span id="line-44"></span><span class="annot"><span class="hs-comment">-- | Raw 64-bit draw.</span></span><span>
+</span><span id="line-45"></span><span class="annot"><a href="DataFrame.Random.html#nextWord64"><span class="hs-identifier hs-type">nextWord64</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Word64</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-46"></span><span id="nextWord64"><span class="annot"><span class="annottext">nextWord64 :: Gen -&gt; (Word64, Gen)
+</span><a href="DataFrame.Random.html#nextWord64"><span class="hs-identifier hs-var hs-var">nextWord64</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Gen -&gt; (Word64, Gen)
+forall g. RandomGen g =&gt; g -&gt; (Word64, g)
+</span><span class="hs-identifier hs-var">genWord64</span></span><span>
+</span><span id="line-47"></span><span>
+</span><span id="line-48"></span><span class="annot"><span class="hs-comment">-- | Uniform 'Double' in @[0, 1)@ from the top 53 bits (exact mantissa).</span></span><span>
+</span><span id="line-49"></span><span class="annot"><a href="DataFrame.Random.html#nextDouble"><span class="hs-identifier hs-type">nextDouble</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-50"></span><span id="nextDouble"><span class="annot"><span class="annottext">nextDouble :: Gen -&gt; (Double, Gen)
+</span><a href="DataFrame.Random.html#nextDouble"><span class="hs-identifier hs-var hs-var">nextDouble</span></a></span></span><span> </span><span id="local-6989586621679125096"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125096"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-51"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125098"><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679125098"><span class="hs-identifier hs-var">w</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125099"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125099"><span class="hs-identifier hs-var">g'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Gen -&gt; (Word64, Gen)
+forall g. RandomGen g =&gt; g -&gt; (Word64, g)
+</span><span class="hs-identifier hs-var">genWord64</span></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125096"><span class="hs-identifier hs-var">g</span></a></span><span>
+</span><span id="line-52"></span><span>        </span><span id="local-6989586621679125111"><span class="annot"><span class="annottext">d :: Double
+</span><a href="#local-6989586621679125111"><span class="hs-identifier hs-var hs-var">d</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679125098"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Int -&gt; Word64
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">11</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">9007199254740992</span></span><span class="hs-special">)</span><span>
+</span><span id="line-53"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125111"><span class="hs-identifier hs-var">d</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125099"><span class="hs-identifier hs-var">g'</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-54"></span><span>
+</span><span id="line-55"></span><span class="annot"><span class="hs-comment">{- | Uniform 'Int' in the inclusive range @[lo, hi]@ by rejection sampling
+(unbiased). Returns @lo@ when @hi &lt;= lo@.
+-}</span></span><span>
+</span><span id="line-58"></span><span class="annot"><a href="DataFrame.Random.html#nextIntR"><span class="hs-identifier hs-type">nextIntR</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-59"></span><span id="nextIntR"><span class="annot"><span class="annottext">nextIntR :: (Int, Int) -&gt; Gen -&gt; (Int, Gen)
+</span><a href="DataFrame.Random.html#nextIntR"><span class="hs-identifier hs-var hs-var">nextIntR</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125114"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125114"><span class="hs-identifier hs-var">lo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125115"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125115"><span class="hs-identifier hs-var">hi</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679125116"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125116"><span class="hs-identifier hs-var">g</span></a></span></span><span>
+</span><span id="line-60"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125115"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125114"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125114"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125116"><span class="hs-identifier hs-var">g</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-61"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Gen -&gt; (Int, Gen)
+forall {t}. RandomGen t =&gt; t -&gt; (Int, t)
+</span><a href="#local-6989586621679125118"><span class="hs-identifier hs-var">loop</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125116"><span class="hs-identifier hs-var">g</span></a></span><span>
+</span><span id="line-62"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-63"></span><span>    </span><span id="local-6989586621679125126"><span class="annot"><span class="annottext">range :: Word64
+</span><a href="#local-6989586621679125126"><span class="hs-identifier hs-var hs-var">range</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Word64
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125115"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125114"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word64</span></span><span>
+</span><span id="line-64"></span><span>    </span><span id="local-6989586621679125130"><span class="annot"><span class="annottext">threshold :: Word64
+</span><a href="#local-6989586621679125130"><span class="hs-identifier hs-var hs-var">threshold</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Word64
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">negate</span></span><span> </span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679125126"><span class="hs-identifier hs-var">range</span></a></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Word64 -&gt; Word64
+forall a. Integral a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">`mod`</span></span><span> </span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679125126"><span class="hs-identifier hs-var">range</span></a></span><span>
+</span><span id="line-65"></span><span>    </span><span id="local-6989586621679125118"><span class="annot"><span class="annottext">loop :: t -&gt; (Int, t)
+</span><a href="#local-6989586621679125118"><span class="hs-identifier hs-var hs-var">loop</span></a></span></span><span> </span><span id="local-6989586621679125139"><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679125139"><span class="hs-identifier hs-var">gg</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-66"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125141"><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679125141"><span class="hs-identifier hs-var">w</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125142"><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679125142"><span class="hs-identifier hs-var">gg'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">t -&gt; (Word64, t)
+forall g. RandomGen g =&gt; g -&gt; (Word64, g)
+</span><span class="hs-identifier hs-var">genWord64</span></span><span> </span><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679125139"><span class="hs-identifier hs-var">gg</span></a></span><span>
+</span><span id="line-67"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679125141"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Word64 -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679125130"><span class="hs-identifier hs-var">threshold</span></a></span><span>
+</span><span id="line-68"></span><span>                </span><span class="hs-keyword">then</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125114"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Int
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679125141"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Word64 -&gt; Word64
+forall a. Integral a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">`mod`</span></span><span> </span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679125126"><span class="hs-identifier hs-var">range</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679125142"><span class="hs-identifier hs-var">gg'</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-69"></span><span>                </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">t -&gt; (Int, t)
+</span><a href="#local-6989586621679125118"><span class="hs-identifier hs-var">loop</span></a></span><span> </span><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679125142"><span class="hs-identifier hs-var">gg'</span></a></span><span>
+</span><span id="line-70"></span><span>
+</span><span id="line-71"></span><span class="annot"><span class="hs-comment">{- | A pair of independent standard normals via Box-Muller, consuming exactly two
+uniforms so stream offsets stay data-independent.
+-}</span></span><span>
+</span><span id="line-74"></span><span class="annot"><a href="DataFrame.Random.html#gaussianPair"><span class="hs-identifier hs-type">gaussianPair</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-75"></span><span id="gaussianPair"><span class="annot"><span class="annottext">gaussianPair :: Gen -&gt; ((Double, Double), Gen)
+</span><a href="DataFrame.Random.html#gaussianPair"><span class="hs-identifier hs-var hs-var">gaussianPair</span></a></span></span><span> </span><span id="local-6989586621679125143"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125143"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-76"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125144"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125144"><span class="hs-identifier hs-var">u1</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125145"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125145"><span class="hs-identifier hs-var">g1</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Gen -&gt; (Double, Gen)
+</span><a href="DataFrame.Random.html#nextDouble"><span class="hs-identifier hs-var">nextDouble</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125143"><span class="hs-identifier hs-var">g</span></a></span><span>
+</span><span id="line-77"></span><span>        </span><span class="hs-special">(</span><span id="local-6989586621679125146"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125146"><span class="hs-identifier hs-var">u2</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125147"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125147"><span class="hs-identifier hs-var">g2</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Gen -&gt; (Double, Gen)
+</span><a href="DataFrame.Random.html#nextDouble"><span class="hs-identifier hs-var">nextDouble</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125145"><span class="hs-identifier hs-var">g1</span></a></span><span>
+</span><span id="line-78"></span><span>        </span><span id="local-6989586621679125152"><span class="annot"><span class="annottext">u1' :: Double
+</span><a href="#local-6989586621679125152"><span class="hs-identifier hs-var hs-var">u1'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125144"><span class="hs-identifier hs-var">u1</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2.220446049250313e-16</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125144"><span class="hs-identifier hs-var">u1</span></a></span><span>
+</span><span id="line-79"></span><span>        </span><span id="local-6989586621679125158"><span class="annot"><span class="annottext">r :: Double
+</span><a href="#local-6989586621679125158"><span class="hs-identifier hs-var hs-var">r</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">-</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">log</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125152"><span class="hs-identifier hs-var">u1'</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-80"></span><span>        </span><span id="local-6989586621679125165"><span class="annot"><span class="annottext">a :: Double
+</span><a href="#local-6989586621679125165"><span class="hs-identifier hs-var hs-var">a</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+forall a. Floating a =&gt; a
+</span><span class="hs-identifier hs-var">pi</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125146"><span class="hs-identifier hs-var">u2</span></a></span><span>
+</span><span id="line-81"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125158"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">cos</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125165"><span class="hs-identifier hs-var">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125158"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sin</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125165"><span class="hs-identifier hs-var">a</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125147"><span class="hs-identifier hs-var">g2</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-82"></span><span>
+</span><span id="line-83"></span><span class="annot"><span class="hs-comment">-- | A length-@n@ vector of standard normals.</span></span><span>
+</span><span id="line-84"></span><span class="annot"><a href="DataFrame.Random.html#gaussianVector"><span class="hs-identifier hs-type">gaussianVector</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-85"></span><span id="gaussianVector"><span class="annot"><span class="annottext">gaussianVector :: Int -&gt; Gen -&gt; (Vector Double, Gen)
+</span><a href="DataFrame.Random.html#gaussianVector"><span class="hs-identifier hs-var hs-var">gaussianVector</span></a></span></span><span> </span><span id="local-6989586621679125169"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125169"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679125170"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125170"><span class="hs-identifier hs-var">g0</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Gen -&gt; [Double] -&gt; (Vector Double, Gen)
+forall {t}.
+(Ord t, Num t) =&gt;
+t -&gt; Gen -&gt; [Double] -&gt; (Vector Double, Gen)
+</span><a href="#local-6989586621679125171"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125169"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125170"><span class="hs-identifier hs-var">g0</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-86"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-87"></span><span>    </span><span id="local-6989586621679125171"><span class="annot"><span class="annottext">go :: t -&gt; Gen -&gt; [Double] -&gt; (Vector Double, Gen)
+</span><a href="#local-6989586621679125171"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span id="local-6989586621679125183"><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679125183"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679125184"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125184"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span id="local-6989586621679125185"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125185"><span class="hs-identifier hs-var">acc</span></a></span></span><span>
+</span><span id="line-88"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679125183"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">t -&gt; t -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">t
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; Vector Double
+forall a. Unbox a =&gt; [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; [Double] -&gt; [Double]
+forall a. Int -&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">take</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125169"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; [Double]
+forall a. [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">reverse</span></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125185"><span class="hs-identifier hs-var">acc</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125184"><span class="hs-identifier hs-var">g</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-89"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-90"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span id="local-6989586621679125189"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125189"><span class="hs-identifier hs-var">z0</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125190"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125190"><span class="hs-identifier hs-var">z1</span></a></span></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125191"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125191"><span class="hs-identifier hs-var">g'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Gen -&gt; ((Double, Double), Gen)
+</span><a href="DataFrame.Random.html#gaussianPair"><span class="hs-identifier hs-var">gaussianPair</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125184"><span class="hs-identifier hs-var">g</span></a></span><span>
+</span><span id="line-91"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">t -&gt; Gen -&gt; [Double] -&gt; (Vector Double, Gen)
+</span><a href="#local-6989586621679125171"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679125183"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">t -&gt; t -&gt; t
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">t
+</span><span class="hs-number">2</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125191"><span class="hs-identifier hs-var">g'</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125190"><span class="hs-identifier hs-var">z1</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; [Double] -&gt; [Double]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125189"><span class="hs-identifier hs-var">z0</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; [Double] -&gt; [Double]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125185"><span class="hs-identifier hs-var">acc</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-92"></span><span>
+</span><span id="line-93"></span><span class="annot"><span class="hs-comment">{- | A uniformly random permutation of @[0 .. n-1]@ (Fisher-Yates), threading the
+generator purely.
+-}</span></span><span>
+</span><span id="line-96"></span><span class="annot"><a href="DataFrame.Random.html#shuffleInts"><span class="hs-identifier hs-type">shuffleInts</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-97"></span><span id="shuffleInts"><span class="annot"><span class="annottext">shuffleInts :: Int -&gt; Gen -&gt; (Vector Int, Gen)
+</span><a href="DataFrame.Random.html#shuffleInts"><span class="hs-identifier hs-var hs-var">shuffleInts</span></a></span></span><span> </span><span id="local-6989586621679125192"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125192"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679125193"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125193"><span class="hs-identifier hs-var">g0</span></a></span></span><span>
+</span><span id="line-98"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125192"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Vector Int
+forall a. (Unbox a, Num a) =&gt; a -&gt; Int -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.enumFromN</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125192"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125193"><span class="hs-identifier hs-var">g0</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-99"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-100"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125198"><span class="annot"><span class="annottext">[(Int, Int)]
+</span><a href="#local-6989586621679125198"><span class="hs-identifier hs-var">swaps</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125199"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125199"><span class="hs-identifier hs-var">g1</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Gen -&gt; [(Int, Int)] -&gt; ([(Int, Int)], Gen)
+</span><a href="#local-6989586621679125200"><span class="hs-identifier hs-var">genSwaps</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125192"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125193"><span class="hs-identifier hs-var">g0</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-101"></span><span>            </span><span id="local-6989586621679125201"><span class="annot"><span class="annottext">v :: Vector Int
+</span><a href="#local-6989586621679125201"><span class="hs-identifier hs-var hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s (Vector Int)) -&gt; Vector Int
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s (Vector Int)) -&gt; Vector Int)
+-&gt; (forall s. ST s (Vector Int)) -&gt; Vector Int
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-102"></span><span>                </span><span id="local-6989586621679125224"><span class="annot"><a href="#local-6989586621679125224"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; ST s (MVector (PrimState (ST s)) Int)
+forall a (m :: * -&gt; *).
+(Unbox a, PrimMonad m) =&gt;
+Vector a -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VU.thaw</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Vector Int
+forall a. (Unbox a, Num a) =&gt; a -&gt; Int -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.enumFromN</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125192"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-103"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">forM_</span></span><span> </span><span class="annot"><a href="#local-6989586621679125198"><span class="hs-identifier hs-type">swaps</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">uncurry</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VUM.swap</span></span><span> </span><span class="annot"><a href="#local-6989586621679125224"><span class="hs-identifier hs-type">m</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-104"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">VU.freeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679125224"><span class="hs-identifier hs-type">m</span></a></span><span>
+</span><span id="line-105"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679125201"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125199"><span class="hs-identifier hs-var">g1</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-106"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-107"></span><span>    </span><span id="local-6989586621679125200"><span class="annot"><span class="annottext">genSwaps :: Int -&gt; Gen -&gt; [(Int, Int)] -&gt; ([(Int, Int)], Gen)
+</span><a href="#local-6989586621679125200"><span class="hs-identifier hs-var hs-var">genSwaps</span></a></span></span><span> </span><span id="local-6989586621679125233"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125233"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679125234"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125234"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span id="local-6989586621679125235"><span class="annot"><span class="annottext">[(Int, Int)]
+</span><a href="#local-6989586621679125235"><span class="hs-identifier hs-var">acc</span></a></span></span><span>
+</span><span id="line-108"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125233"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[(Int, Int)] -&gt; [(Int, Int)]
+forall a. [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">reverse</span></span><span> </span><span class="annot"><span class="annottext">[(Int, Int)]
+</span><a href="#local-6989586621679125235"><span class="hs-identifier hs-var">acc</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125234"><span class="hs-identifier hs-var">g</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-109"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-110"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125237"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125237"><span class="hs-identifier hs-var">j</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125238"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125238"><span class="hs-identifier hs-var">g'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Int, Int) -&gt; Gen -&gt; (Int, Gen)
+</span><a href="DataFrame.Random.html#nextIntR"><span class="hs-identifier hs-var">nextIntR</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125233"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125234"><span class="hs-identifier hs-var">g</span></a></span><span>
+</span><span id="line-111"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Gen -&gt; [(Int, Int)] -&gt; ([(Int, Int)], Gen)
+</span><a href="#local-6989586621679125200"><span class="hs-identifier hs-var">genSwaps</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125233"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125238"><span class="hs-identifier hs-var">g'</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125233"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125237"><span class="hs-identifier hs-var">j</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(Int, Int) -&gt; [(Int, Int)] -&gt; [(Int, Int)]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">[(Int, Int)]
+</span><a href="#local-6989586621679125235"><span class="hs-identifier hs-var">acc</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-112"></span><span>
+</span><span id="line-113"></span><span class="annot"><span class="hs-comment">{- | @sampleIndices k n@ draws @k@ distinct indices from @[0 .. n-1]@ (the first
+@k@ of a full shuffle); returns all @n@ when @k &gt;= n@.
+-}</span></span><span>
+</span><span id="line-116"></span><span class="annot"><a href="DataFrame.Random.html#sampleIndices"><span class="hs-identifier hs-type">sampleIndices</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Random.html#Gen"><span class="hs-identifier hs-type">Gen</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-117"></span><span id="sampleIndices"><span class="annot"><span class="annottext">sampleIndices :: Int -&gt; Int -&gt; Gen -&gt; (Vector Int, Gen)
+</span><a href="DataFrame.Random.html#sampleIndices"><span class="hs-identifier hs-var hs-var">sampleIndices</span></a></span></span><span> </span><span id="local-6989586621679125239"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125239"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679125240"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125240"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679125241"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125241"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-118"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125242"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679125242"><span class="hs-identifier hs-var">perm</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125243"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125243"><span class="hs-identifier hs-var">g'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Gen -&gt; (Vector Int, Gen)
+</span><a href="DataFrame.Random.html#shuffleInts"><span class="hs-identifier hs-var">shuffleInts</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125240"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125241"><span class="hs-identifier hs-var">g</span></a></span><span>
+</span><span id="line-119"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Vector Int -&gt; Vector Int
+forall a. Unbox a =&gt; Int -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.take</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125239"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125240"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679125242"><span class="hs-identifier hs-var">perm</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679125243"><span class="hs-identifier hs-var">g'</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-120"></span></pre></body></html>

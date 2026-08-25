@@ -1,0 +1,790 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-3"></span><span>
+</span><span id="line-4"></span><span class="annot"><span class="hs-comment">{- | Variance-reduction (weighted-SSE) regression trees over the CART feature
+machinery; leaves predict the weighted mean of their rows. 'fitRegTreeOn' lets
+gradient boosting refit on residuals without re-extracting features.
+-}</span></span><span>
+</span><span id="line-8"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html"><span class="hs-identifier">DataFrame.DecisionTree.Regression</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#RegTreeConfig"><span class="hs-identifier">RegTreeConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#defaultRegTreeConfig"><span class="hs-identifier">defaultRegTreeConfig</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><span class="hs-comment">-- | Implementation verb used by the fit\/predict instances and boosting.</span></span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#fitRegTreeOn"><span class="hs-identifier">fitRegTreeOn</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-14"></span><span>
+</span><span id="line-15"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Parallel</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">par</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">pseq</span></span><span class="hs-special">)</span><span>
+</span><span id="line-16"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">maybeToList</span></span><span class="hs-special">)</span><span>
+</span><span id="line-17"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-19"></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.DecisionTree.Cart</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">CartFeature</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">sortIndicesByValue</span></span><span class="hs-special">)</span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.DecisionTree.Types</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Tree</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-22"></span><span>
+</span><span id="line-23"></span><span class="annot"><span class="hs-comment">-- | Stopping criteria for the regression tree.</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">data</span><span> </span><span id="RegTreeConfig"><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#RegTreeConfig"><span class="hs-identifier hs-var">RegTreeConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="RegTreeConfig"><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#RegTreeConfig"><span class="hs-identifier hs-var">RegTreeConfig</span></a></span></span><span>
+</span><span id="line-25"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="rtMaxDepth"><span class="annot"><span class="annottext">RegTreeConfig -&gt; Int
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMaxDepth"><span class="hs-identifier hs-var hs-var">rtMaxDepth</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-26"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rtMinSamplesSplit"><span class="annot"><span class="annottext">RegTreeConfig -&gt; Int
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMinSamplesSplit"><span class="hs-identifier hs-var hs-var">rtMinSamplesSplit</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-27"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rtMinLeafSize"><span class="annot"><span class="annottext">RegTreeConfig -&gt; Int
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMinLeafSize"><span class="hs-identifier hs-var hs-var">rtMinLeafSize</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-28"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="rtMinImpurityDecrease"><span class="annot"><span class="annottext">RegTreeConfig -&gt; Double
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMinImpurityDecrease"><span class="hs-identifier hs-var hs-var">rtMinImpurityDecrease</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-29"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-30"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679128189"><span id="local-6989586621679128196"><span class="annot"><span class="annottext">RegTreeConfig -&gt; RegTreeConfig -&gt; Bool
+(RegTreeConfig -&gt; RegTreeConfig -&gt; Bool)
+-&gt; (RegTreeConfig -&gt; RegTreeConfig -&gt; Bool) -&gt; Eq RegTreeConfig
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: RegTreeConfig -&gt; RegTreeConfig -&gt; Bool
+== :: RegTreeConfig -&gt; RegTreeConfig -&gt; Bool
+$c/= :: RegTreeConfig -&gt; RegTreeConfig -&gt; Bool
+/= :: RegTreeConfig -&gt; RegTreeConfig -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128201"><span id="local-6989586621679128211"><span id="local-6989586621679128215"><span class="annot"><span class="annottext">Int -&gt; RegTreeConfig -&gt; ShowS
+[RegTreeConfig] -&gt; ShowS
+RegTreeConfig -&gt; String
+(Int -&gt; RegTreeConfig -&gt; ShowS)
+-&gt; (RegTreeConfig -&gt; String)
+-&gt; ([RegTreeConfig] -&gt; ShowS)
+-&gt; Show RegTreeConfig
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; RegTreeConfig -&gt; ShowS
+showsPrec :: Int -&gt; RegTreeConfig -&gt; ShowS
+$cshow :: RegTreeConfig -&gt; String
+show :: RegTreeConfig -&gt; String
+$cshowList :: [RegTreeConfig] -&gt; ShowS
+showList :: [RegTreeConfig] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-31"></span><span>
+</span><span id="line-32"></span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#defaultRegTreeConfig"><span class="hs-identifier hs-type">defaultRegTreeConfig</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#RegTreeConfig"><span class="hs-identifier hs-type">RegTreeConfig</span></a></span><span>
+</span><span id="line-33"></span><span id="defaultRegTreeConfig"><span class="annot"><span class="annottext">defaultRegTreeConfig :: RegTreeConfig
+</span><a href="DataFrame.DecisionTree.Regression.html#defaultRegTreeConfig"><span class="hs-identifier hs-var hs-var">defaultRegTreeConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-34"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#RegTreeConfig"><span class="hs-identifier hs-type">RegTreeConfig</span></a></span><span>
+</span><span id="line-35"></span><span>        </span><span class="hs-special">{</span><span> </span><span class="annot"><span class="annottext">rtMaxDepth :: Int
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMaxDepth"><span class="hs-identifier hs-var">rtMaxDepth</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-36"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">rtMinSamplesSplit :: Int
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMinSamplesSplit"><span class="hs-identifier hs-var">rtMinSamplesSplit</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span>
+</span><span id="line-37"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">rtMinLeafSize :: Int
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMinLeafSize"><span class="hs-identifier hs-var">rtMinLeafSize</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-38"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">rtMinImpurityDecrease :: Double
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMinImpurityDecrease"><span class="hs-identifier hs-var">rtMinImpurityDecrease</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0.0</span></span><span>
+</span><span id="line-39"></span><span>        </span><span class="hs-special">}</span><span>
+</span><span id="line-40"></span><span>
+</span><span id="line-41"></span><span class="annot"><span class="hs-comment">{- | Fit on pre-extracted features, a target vector, and optional per-row
+weights (length @n@). Used by gradient boosting on residual targets.
+-}</span></span><span>
+</span><span id="line-44"></span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#fitRegTreeOn"><span class="hs-identifier hs-type">fitRegTreeOn</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-45"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#RegTreeConfig"><span class="hs-identifier hs-type">RegTreeConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-46"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">CartFeature</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-47"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-48"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-49"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Tree</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-50"></span><span id="fitRegTreeOn"><span class="annot"><span class="annottext">fitRegTreeOn :: RegTreeConfig
+-&gt; Vector CartFeature
+-&gt; Vector Double
+-&gt; Maybe (Vector Double)
+-&gt; Tree Double
+</span><a href="DataFrame.DecisionTree.Regression.html#fitRegTreeOn"><span class="hs-identifier hs-var hs-var">fitRegTreeOn</span></a></span></span><span> </span><span id="local-6989586621679128219"><span class="annot"><span class="annottext">RegTreeConfig
+</span><a href="#local-6989586621679128219"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679128220"><span class="annot"><span class="annottext">Vector CartFeature
+</span><a href="#local-6989586621679128220"><span class="hs-identifier hs-var">feats</span></a></span></span><span> </span><span id="local-6989586621679128221"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128221"><span class="hs-identifier hs-var">y</span></a></span></span><span> </span><span id="local-6989586621679128222"><span class="annot"><span class="annottext">Maybe (Vector Double)
+</span><a href="#local-6989586621679128222"><span class="hs-identifier hs-var">mw</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Vector Int -&gt; Vector (Vector Int) -&gt; Tree Double
+</span><a href="#local-6989586621679128223"><span class="hs-identifier hs-var">buildNode</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Vector Int
+forall a. (Unbox a, Num a) =&gt; a -&gt; Int -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.enumFromN</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128225"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679128226"><span class="hs-identifier hs-var">featSorted</span></a></span><span>
+</span><span id="line-51"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-52"></span><span>    </span><span id="local-6989586621679128225"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679128225"><span class="hs-identifier hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128221"><span class="hs-identifier hs-var">y</span></a></span><span>
+</span><span id="line-53"></span><span>    </span><span id="local-6989586621679128232"><span class="annot"><span class="annottext">weightAt :: Int -&gt; Double
+</span><a href="#local-6989586621679128232"><span class="hs-identifier hs-var hs-var">weightAt</span></a></span></span><span> </span><span id="local-6989586621679128233"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128233"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+-&gt; (Vector Double -&gt; Double) -&gt; Maybe (Vector Double) -&gt; Double
+forall b a. b -&gt; (a -&gt; b) -&gt; Maybe a -&gt; b
+</span><span class="hs-identifier hs-var">maybe</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128233"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Double)
+</span><a href="#local-6989586621679128222"><span class="hs-identifier hs-var">mw</span></a></span><span>
+</span><span id="line-54"></span><span>    </span><span id="local-6989586621679128226"><span class="annot"><span class="annottext">featSorted :: Vector (Vector Int)
+</span><a href="#local-6989586621679128226"><span class="hs-identifier hs-var hs-var">featSorted</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(CartFeature -&gt; Vector Int)
+-&gt; Vector CartFeature -&gt; Vector (Vector Int)
+forall a b. (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">V.map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; Vector Int
+</span><span class="hs-identifier hs-var">sortIndicesByValue</span></span><span> </span><span class="annot"><span class="annottext">(Vector Double -&gt; Vector Int)
+-&gt; (CartFeature -&gt; Vector Double) -&gt; CartFeature -&gt; Vector Int
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">CartFeature -&gt; Vector Double
+</span><span class="hs-identifier hs-var">cfValues</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector CartFeature
+</span><a href="#local-6989586621679128220"><span class="hs-identifier hs-var">feats</span></a></span><span>
+</span><span id="line-55"></span><span>
+</span><span id="line-56"></span><span>    </span><span id="local-6989586621679128223"><span class="annot"><span class="annottext">buildNode :: Int -&gt; Vector Int -&gt; Vector (Vector Int) -&gt; Tree Double
+</span><a href="#local-6989586621679128223"><span class="hs-identifier hs-var hs-var">buildNode</span></a></span></span><span> </span><span id="local-6989586621679128244"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128244"><span class="hs-identifier hs-var">depth</span></a></span></span><span> </span><span id="local-6989586621679128245"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128245"><span class="hs-identifier hs-var">idxs</span></a></span></span><span> </span><span id="local-6989586621679128246"><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679128246"><span class="hs-identifier hs-var">sortedByFeat</span></a></span></span><span>
+</span><span id="line-57"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128244"><span class="hs-identifier hs-var">depth</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">RegTreeConfig -&gt; Int
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMaxDepth"><span class="hs-identifier hs-var">rtMaxDepth</span></a></span><span> </span><span class="annot"><span class="annottext">RegTreeConfig
+</span><a href="#local-6989586621679128219"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128245"><span class="hs-identifier hs-var">idxs</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">RegTreeConfig -&gt; Int
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMinSamplesSplit"><span class="hs-identifier hs-var">rtMinSamplesSplit</span></a></span><span> </span><span class="annot"><span class="annottext">RegTreeConfig
+</span><a href="#local-6989586621679128219"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Tree Double
+</span><a href="#local-6989586621679128249"><span class="hs-identifier hs-var">leaf</span></a></span><span>
+</span><span id="line-58"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-59"></span><span>            </span><span class="annot"><span class="annottext">Tree Double
+-&gt; ((Int, Double) -&gt; Tree Double)
+-&gt; Maybe (Int, Double)
+-&gt; Tree Double
+forall b a. b -&gt; (a -&gt; b) -&gt; Maybe a -&gt; b
+</span><span class="hs-identifier hs-var">maybe</span></span><span> </span><span class="annot"><span class="annottext">Tree Double
+</span><a href="#local-6989586621679128249"><span class="hs-identifier hs-var">leaf</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+-&gt; Vector Int
+-&gt; Vector (Vector Int)
+-&gt; (Int, Double)
+-&gt; Tree Double
+</span><a href="#local-6989586621679128250"><span class="hs-identifier hs-var">splitNode</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128244"><span class="hs-identifier hs-var">depth</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128245"><span class="hs-identifier hs-var">idxs</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679128246"><span class="hs-identifier hs-var">sortedByFeat</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int -&gt; Vector (Vector Int) -&gt; Maybe (Int, Double)
+</span><a href="#local-6989586621679128251"><span class="hs-identifier hs-var">bestSplit</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128245"><span class="hs-identifier hs-var">idxs</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679128246"><span class="hs-identifier hs-var">sortedByFeat</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-60"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-61"></span><span>        </span><span id="local-6989586621679128249"><span class="annot"><span class="annottext">leaf :: Tree Double
+</span><a href="#local-6989586621679128249"><span class="hs-identifier hs-var hs-var">leaf</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Tree Double
+forall a. a -&gt; Tree a
+</span><span class="hs-identifier hs-var">Leaf</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int -&gt; Double
+</span><a href="#local-6989586621679128253"><span class="hs-identifier hs-var">weightedMean</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128245"><span class="hs-identifier hs-var">idxs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-62"></span><span>
+</span><span id="line-63"></span><span>    </span><span id="local-6989586621679128250"><span class="annot"><span class="annottext">splitNode :: Int
+-&gt; Vector Int
+-&gt; Vector (Vector Int)
+-&gt; (Int, Double)
+-&gt; Tree Double
+</span><a href="#local-6989586621679128250"><span class="hs-identifier hs-var hs-var">splitNode</span></a></span></span><span> </span><span id="local-6989586621679128254"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128254"><span class="hs-identifier hs-var">depth</span></a></span></span><span> </span><span id="local-6989586621679128255"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128255"><span class="hs-identifier hs-var">idxs</span></a></span></span><span> </span><span id="local-6989586621679128256"><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679128256"><span class="hs-identifier hs-var">sortedByFeat</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679128257"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128257"><span class="hs-identifier hs-var">fj</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128258"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128258"><span class="hs-identifier hs-var">thr</span></a></span></span><span class="hs-special">)</span><span>
+</span><span id="line-64"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Bool
+forall a. Unbox a =&gt; Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">VU.null</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128260"><span class="hs-identifier hs-var">lefts</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Bool
+forall a. Unbox a =&gt; Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">VU.null</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128261"><span class="hs-identifier hs-var">rights</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Tree Double
+forall a. a -&gt; Tree a
+</span><span class="hs-identifier hs-var">Leaf</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int -&gt; Double
+</span><a href="#local-6989586621679128253"><span class="hs-identifier hs-var">weightedMean</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128255"><span class="hs-identifier hs-var">idxs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-65"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-66"></span><span>            </span><span class="annot"><span class="annottext">Tree Double -&gt; ()
+</span><a href="DataFrame.DecisionTree.Regression.html#forceTree"><span class="hs-identifier hs-var">forceTree</span></a></span><span> </span><span class="annot"><span class="annottext">Tree Double
+</span><a href="#local-6989586621679128263"><span class="hs-identifier hs-var">l</span></a></span><span> </span><span class="annot"><span class="annottext">() -&gt; Tree Double -&gt; Tree Double
+forall a b. a -&gt; b -&gt; b
+</span><span class="hs-operator hs-var">`par`</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Tree Double -&gt; ()
+</span><a href="DataFrame.DecisionTree.Regression.html#forceTree"><span class="hs-identifier hs-var">forceTree</span></a></span><span> </span><span class="annot"><span class="annottext">Tree Double
+</span><a href="#local-6989586621679128264"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="annot"><span class="annottext">() -&gt; Tree Double -&gt; Tree Double
+forall a b. a -&gt; b -&gt; b
+</span><span class="hs-operator hs-var">`pseq`</span></span><span> </span><span class="annot"><span class="annottext">Expr Bool -&gt; Tree Double -&gt; Tree Double -&gt; Tree Double
+forall a. Expr Bool -&gt; Tree a -&gt; Tree a -&gt; Tree a
+</span><span class="hs-identifier hs-var">Branch</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">CartFeature -&gt; Double -&gt; Expr Bool
+</span><span class="hs-identifier hs-var">cfPred</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector CartFeature
+</span><a href="#local-6989586621679128220"><span class="hs-identifier hs-var">feats</span></a></span><span> </span><span class="annot"><span class="annottext">Vector CartFeature -&gt; Int -&gt; CartFeature
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128257"><span class="hs-identifier hs-var">fj</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128258"><span class="hs-identifier hs-var">thr</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Tree Double
+</span><a href="#local-6989586621679128263"><span class="hs-identifier hs-var">l</span></a></span><span> </span><span class="annot"><span class="annottext">Tree Double
+</span><a href="#local-6989586621679128264"><span class="hs-identifier hs-var">r</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-67"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-68"></span><span>        </span><span id="local-6989586621679128268"><span class="annot"><span class="annottext">vals :: Vector Double
+</span><a href="#local-6989586621679128268"><span class="hs-identifier hs-var hs-var">vals</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">CartFeature -&gt; Vector Double
+</span><span class="hs-identifier hs-var">cfValues</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector CartFeature
+</span><a href="#local-6989586621679128220"><span class="hs-identifier hs-var">feats</span></a></span><span> </span><span class="annot"><span class="annottext">Vector CartFeature -&gt; Int -&gt; CartFeature
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128257"><span class="hs-identifier hs-var">fj</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-69"></span><span>        </span><span id="local-6989586621679128272"><span class="annot"><span class="annottext">goesLeft :: Int -&gt; Bool
+</span><a href="#local-6989586621679128272"><span class="hs-identifier hs-var hs-var">goesLeft</span></a></span></span><span> </span><span id="local-6989586621679128273"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128273"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128268"><span class="hs-identifier hs-var">vals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128273"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128258"><span class="hs-identifier hs-var">thr</span></a></span><span>
+</span><span id="line-70"></span><span>        </span><span id="local-6989586621679128260"><span class="annot"><span class="annottext">lefts :: Vector Int
+</span><a href="#local-6989586621679128260"><span class="hs-identifier hs-var hs-var">lefts</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Bool) -&gt; Vector Int -&gt; Vector Int
+forall a. Unbox a =&gt; (a -&gt; Bool) -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.filter</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Bool
+</span><a href="#local-6989586621679128272"><span class="hs-identifier hs-var">goesLeft</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128255"><span class="hs-identifier hs-var">idxs</span></a></span><span>
+</span><span id="line-71"></span><span>        </span><span id="local-6989586621679128261"><span class="annot"><span class="annottext">rights :: Vector Int
+</span><a href="#local-6989586621679128261"><span class="hs-identifier hs-var hs-var">rights</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Bool) -&gt; Vector Int -&gt; Vector Int
+forall a. Unbox a =&gt; (a -&gt; Bool) -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.filter</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="annot"><span class="annottext">(Bool -&gt; Bool) -&gt; (Int -&gt; Bool) -&gt; Int -&gt; Bool
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Bool
+</span><a href="#local-6989586621679128272"><span class="hs-identifier hs-var">goesLeft</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128255"><span class="hs-identifier hs-var">idxs</span></a></span><span>
+</span><span id="line-72"></span><span>        </span><span id="local-6989586621679128263"><span class="annot"><span class="annottext">l :: Tree Double
+</span><a href="#local-6989586621679128263"><span class="hs-identifier hs-var hs-var">l</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Vector Int -&gt; Vector (Vector Int) -&gt; Tree Double
+</span><a href="#local-6989586621679128223"><span class="hs-identifier hs-var">buildNode</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128254"><span class="hs-identifier hs-var">depth</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128260"><span class="hs-identifier hs-var">lefts</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Vector Int -&gt; Vector Int)
+-&gt; Vector (Vector Int) -&gt; Vector (Vector Int)
+forall a b. (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">V.map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Int -&gt; Bool) -&gt; Vector Int -&gt; Vector Int
+forall a. Unbox a =&gt; (a -&gt; Bool) -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.filter</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Bool
+</span><a href="#local-6989586621679128272"><span class="hs-identifier hs-var">goesLeft</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679128256"><span class="hs-identifier hs-var">sortedByFeat</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-73"></span><span>        </span><span id="local-6989586621679128264"><span class="annot"><span class="annottext">r :: Tree Double
+</span><a href="#local-6989586621679128264"><span class="hs-identifier hs-var hs-var">r</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-74"></span><span>            </span><span class="annot"><span class="annottext">Int -&gt; Vector Int -&gt; Vector (Vector Int) -&gt; Tree Double
+</span><a href="#local-6989586621679128223"><span class="hs-identifier hs-var">buildNode</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128254"><span class="hs-identifier hs-var">depth</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128261"><span class="hs-identifier hs-var">rights</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Vector Int -&gt; Vector Int)
+-&gt; Vector (Vector Int) -&gt; Vector (Vector Int)
+forall a b. (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">V.map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Int -&gt; Bool) -&gt; Vector Int -&gt; Vector Int
+forall a. Unbox a =&gt; (a -&gt; Bool) -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.filter</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="annot"><span class="annottext">(Bool -&gt; Bool) -&gt; (Int -&gt; Bool) -&gt; Int -&gt; Bool
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Bool
+</span><a href="#local-6989586621679128272"><span class="hs-identifier hs-var">goesLeft</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679128256"><span class="hs-identifier hs-var">sortedByFeat</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-75"></span><span>
+</span><span id="line-76"></span><span>    </span><span id="local-6989586621679128253"><span class="annot"><span class="annottext">weightedMean :: Vector Int -&gt; Double
+</span><a href="#local-6989586621679128253"><span class="hs-identifier hs-var hs-var">weightedMean</span></a></span></span><span> </span><span id="local-6989586621679128290"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128290"><span class="hs-identifier hs-var">idxs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-77"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679128292"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128292"><span class="hs-identifier hs-var">w</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128293"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128293"><span class="hs-identifier hs-var">sy</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">((Double, Double) -&gt; Int -&gt; (Double, Double))
+-&gt; (Double, Double) -&gt; Vector Int -&gt; (Double, Double)
+forall b a. Unbox b =&gt; (a -&gt; b -&gt; a) -&gt; a -&gt; Vector b -&gt; a
+</span><span class="hs-identifier hs-var">VU.foldl'</span></span><span> </span><span class="annot"><span class="annottext">(Double, Double) -&gt; Int -&gt; (Double, Double)
+</span><a href="#local-6989586621679128295"><span class="hs-identifier hs-var">step</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128290"><span class="hs-identifier hs-var">idxs</span></a></span><span>
+</span><span id="line-78"></span><span>            </span><span id="local-6989586621679128295"><span class="annot"><span class="annottext">step :: (Double, Double) -&gt; Int -&gt; (Double, Double)
+</span><a href="#local-6989586621679128295"><span class="hs-identifier hs-var hs-var">step</span></a></span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">!</span><span id="local-6989586621679128300"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128300"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">,</span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679128301"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128301"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679128302"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128302"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128300"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+</span><a href="#local-6989586621679128232"><span class="hs-identifier hs-var">weightAt</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128302"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128301"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+</span><a href="#local-6989586621679128232"><span class="hs-identifier hs-var">weightAt</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128302"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128221"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128302"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-79"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128292"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128293"><span class="hs-identifier hs-var">sy</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128292"><span class="hs-identifier hs-var">w</span></a></span><span>
+</span><span id="line-80"></span><span>
+</span><span id="line-81"></span><span>    </span><span id="local-6989586621679128251"><span class="annot"><span class="annottext">bestSplit :: Vector Int -&gt; Vector (Vector Int) -&gt; Maybe (Int, Double)
+</span><a href="#local-6989586621679128251"><span class="hs-identifier hs-var hs-var">bestSplit</span></a></span></span><span> </span><span id="local-6989586621679128310"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128310"><span class="hs-identifier hs-var">idxs</span></a></span></span><span> </span><span id="local-6989586621679128311"><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679128311"><span class="hs-identifier hs-var">sortedByFeat</span></a></span></span><span>
+</span><span id="line-82"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">[(Double, Int, Double)] -&gt; Bool
+forall a. [a] -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">null</span></span><span> </span><span class="annot"><span class="annottext">[(Double, Int, Double)]
+</span><a href="#local-6989586621679128313"><span class="hs-identifier hs-var">candidates</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Int, Double)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-83"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128314"><span class="hs-identifier hs-var">red</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128314"><span class="hs-identifier hs-var">red</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">RegTreeConfig -&gt; Double
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMinImpurityDecrease"><span class="hs-identifier hs-var">rtMinImpurityDecrease</span></a></span><span> </span><span class="annot"><span class="annottext">RegTreeConfig
+</span><a href="#local-6989586621679128219"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Int, Double) -&gt; Maybe (Int, Double)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128317"><span class="hs-identifier hs-var">fj</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128318"><span class="hs-identifier hs-var">thr</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-84"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Int, Double)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-85"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-86"></span><span>        </span><span class="hs-special">(</span><span id="local-6989586621679128319"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128319"><span class="hs-identifier hs-var">totW</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128320"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128320"><span class="hs-identifier hs-var">totSY</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128321"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128321"><span class="hs-identifier hs-var">totSY2</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; (Double, Double, Double)
+</span><a href="#local-6989586621679128322"><span class="hs-identifier hs-var">moments</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128310"><span class="hs-identifier hs-var">idxs</span></a></span><span>
+</span><span id="line-87"></span><span>        </span><span id="local-6989586621679128323"><span class="annot"><span class="annottext">nodeSSE :: Double
+</span><a href="#local-6989586621679128323"><span class="hs-identifier hs-var hs-var">nodeSSE</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double -&gt; Double
+</span><a href="DataFrame.DecisionTree.Regression.html#sse"><span class="hs-identifier hs-var">sse</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128320"><span class="hs-identifier hs-var">totSY</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128321"><span class="hs-identifier hs-var">totSY2</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128319"><span class="hs-identifier hs-var">totW</span></a></span><span>
+</span><span id="line-88"></span><span>        </span><span id="local-6989586621679128313"><span class="annot"><span class="annottext">candidates :: [(Double, Int, Double)]
+</span><a href="#local-6989586621679128313"><span class="hs-identifier hs-var hs-var">candidates</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-89"></span><span>            </span><span class="hs-special">[</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128330"><span class="hs-identifier hs-var">red'</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128331"><span class="hs-identifier hs-var">fj'</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128332"><span class="hs-identifier hs-var">thr'</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-90"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679128331"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128331"><span class="hs-identifier hs-var">fj'</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Vector CartFeature -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector CartFeature
+</span><a href="#local-6989586621679128220"><span class="hs-identifier hs-var">feats</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span>
+</span><span id="line-91"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679128332"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128332"><span class="hs-identifier hs-var">thr'</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128330"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128330"><span class="hs-identifier hs-var">red'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span>
+</span><span id="line-92"></span><span>                </span><span class="annot"><span class="annottext">Int
+-&gt; Vector Int
+-&gt; Double
+-&gt; Double
+-&gt; Double
+-&gt; Double
+-&gt; [(Double, Double)]
+</span><a href="#local-6989586621679128334"><span class="hs-identifier hs-var">bestThreshold</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128331"><span class="hs-identifier hs-var">fj'</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679128311"><span class="hs-identifier hs-var">sortedByFeat</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Int) -&gt; Int -&gt; Vector Int
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128331"><span class="hs-identifier hs-var">fj'</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128319"><span class="hs-identifier hs-var">totW</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128320"><span class="hs-identifier hs-var">totSY</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128321"><span class="hs-identifier hs-var">totSY2</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128323"><span class="hs-identifier hs-var">nodeSSE</span></a></span><span>
+</span><span id="line-93"></span><span>            </span><span class="hs-special">]</span><span>
+</span><span id="line-94"></span><span>        </span><span class="hs-special">(</span><span id="local-6989586621679128314"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128314"><span class="hs-identifier hs-var">red</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128317"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128317"><span class="hs-identifier hs-var">fj</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128318"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128318"><span class="hs-identifier hs-var">thr</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(Double, Int, Double)] -&gt; (Double, Int, Double)
+forall a b c. Ord a =&gt; [(a, b, c)] -&gt; (a, b, c)
+</span><a href="DataFrame.DecisionTree.Regression.html#maximumByFst"><span class="hs-identifier hs-var">maximumByFst</span></a></span><span> </span><span class="annot"><span class="annottext">[(Double, Int, Double)]
+</span><a href="#local-6989586621679128313"><span class="hs-identifier hs-var">candidates</span></a></span><span>
+</span><span id="line-95"></span><span>
+</span><span id="line-96"></span><span>    </span><span id="local-6989586621679128334"><span class="annot"><span class="annottext">bestThreshold :: Int
+-&gt; Vector Int
+-&gt; Double
+-&gt; Double
+-&gt; Double
+-&gt; Double
+-&gt; [(Double, Double)]
+</span><a href="#local-6989586621679128334"><span class="hs-identifier hs-var hs-var">bestThreshold</span></a></span></span><span> </span><span id="local-6989586621679128337"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128337"><span class="hs-identifier hs-var">fj</span></a></span></span><span> </span><span id="local-6989586621679128338"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128338"><span class="hs-identifier hs-var">sorted</span></a></span></span><span> </span><span id="local-6989586621679128339"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128339"><span class="hs-identifier hs-var">totW</span></a></span></span><span> </span><span id="local-6989586621679128340"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128340"><span class="hs-identifier hs-var">totSY</span></a></span></span><span> </span><span id="local-6989586621679128341"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128341"><span class="hs-identifier hs-var">totSY2</span></a></span></span><span> </span><span id="local-6989586621679128342"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128342"><span class="hs-identifier hs-var">nodeSSE</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Double, Double) -&gt; [(Double, Double)]
+forall a. Maybe a -&gt; [a]
+</span><span class="hs-identifier hs-var">maybeToList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+-&gt; Double
+-&gt; Double
+-&gt; Double
+-&gt; Maybe (Double, Double)
+-&gt; Maybe (Double, Double)
+</span><a href="#local-6989586621679128343"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Double, Double)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span>
+</span><span id="line-97"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-98"></span><span>        </span><span id="local-6989586621679128344"><span class="annot"><span class="annottext">vals :: Vector Double
+</span><a href="#local-6989586621679128344"><span class="hs-identifier hs-var hs-var">vals</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">CartFeature -&gt; Vector Double
+</span><span class="hs-identifier hs-var">cfValues</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector CartFeature
+</span><a href="#local-6989586621679128220"><span class="hs-identifier hs-var">feats</span></a></span><span> </span><span class="annot"><span class="annottext">Vector CartFeature -&gt; Int -&gt; CartFeature
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128337"><span class="hs-identifier hs-var">fj</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-99"></span><span>        </span><span id="local-6989586621679128352"><span class="annot"><span class="annottext">m :: Int
+</span><a href="#local-6989586621679128352"><span class="hs-identifier hs-var hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128338"><span class="hs-identifier hs-var">sorted</span></a></span><span>
+</span><span id="line-100"></span><span>        </span><span id="local-6989586621679128343"><span class="annot"><span class="annottext">go :: Int
+-&gt; Double
+-&gt; Double
+-&gt; Double
+-&gt; Maybe (Double, Double)
+-&gt; Maybe (Double, Double)
+</span><a href="#local-6989586621679128343"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679128358"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128358"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679128359"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128359"><span class="hs-identifier hs-var">wl</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679128360"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128360"><span class="hs-identifier hs-var">syl</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679128361"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128361"><span class="hs-identifier hs-var">syl2</span></a></span></span><span> </span><span id="local-6989586621679128362"><span class="annot"><span class="annottext">Maybe (Double, Double)
+</span><a href="#local-6989586621679128362"><span class="hs-identifier hs-var">best</span></a></span></span><span>
+</span><span id="line-101"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128358"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128352"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Double, Double)
+</span><a href="#local-6989586621679128362"><span class="hs-identifier hs-var">best</span></a></span><span>
+</span><span id="line-102"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+-&gt; Double
+-&gt; Double
+-&gt; Double
+-&gt; Maybe (Double, Double)
+-&gt; Maybe (Double, Double)
+</span><a href="#local-6989586621679128343"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128358"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128363"><span class="hs-identifier hs-var">wl'</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128364"><span class="hs-identifier hs-var">syl'</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128365"><span class="hs-identifier hs-var">syl2'</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Double, Double)
+</span><a href="#local-6989586621679128366"><span class="hs-identifier hs-var">best'</span></a></span><span>
+</span><span id="line-103"></span><span>          </span><span class="hs-keyword">where</span><span>
+</span><span id="line-104"></span><span>            </span><span id="local-6989586621679128372"><span class="annot"><span class="annottext">i :: Int
+</span><a href="#local-6989586621679128372"><span class="hs-identifier hs-var hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128338"><span class="hs-identifier hs-var">sorted</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128358"><span class="hs-identifier hs-var">k</span></a></span><span>
+</span><span id="line-105"></span><span>            </span><span id="local-6989586621679128380"><span class="annot"><span class="annottext">next :: Int
+</span><a href="#local-6989586621679128380"><span class="hs-identifier hs-var hs-var">next</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679128338"><span class="hs-identifier hs-var">sorted</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128358"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-106"></span><span>            </span><span id="local-6989586621679128381"><span class="annot"><span class="annottext">wi :: Double
+</span><a href="#local-6989586621679128381"><span class="hs-identifier hs-var hs-var">wi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+</span><a href="#local-6989586621679128232"><span class="hs-identifier hs-var">weightAt</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128372"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-107"></span><span>            </span><span id="local-6989586621679128383"><span class="annot"><span class="annottext">yi :: Double
+</span><a href="#local-6989586621679128383"><span class="hs-identifier hs-var hs-var">yi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128221"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128372"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-108"></span><span>            </span><span id="local-6989586621679128363"><span class="annot"><span class="annottext">wl' :: Double
+</span><a href="#local-6989586621679128363"><span class="hs-identifier hs-var hs-var">wl'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128359"><span class="hs-identifier hs-var">wl</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128381"><span class="hs-identifier hs-var">wi</span></a></span><span>
+</span><span id="line-109"></span><span>            </span><span id="local-6989586621679128364"><span class="annot"><span class="annottext">syl' :: Double
+</span><a href="#local-6989586621679128364"><span class="hs-identifier hs-var hs-var">syl'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128360"><span class="hs-identifier hs-var">syl</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128381"><span class="hs-identifier hs-var">wi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128383"><span class="hs-identifier hs-var">yi</span></a></span><span>
+</span><span id="line-110"></span><span>            </span><span id="local-6989586621679128365"><span class="annot"><span class="annottext">syl2' :: Double
+</span><a href="#local-6989586621679128365"><span class="hs-identifier hs-var hs-var">syl2'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128361"><span class="hs-identifier hs-var">syl2</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128381"><span class="hs-identifier hs-var">wi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128383"><span class="hs-identifier hs-var">yi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128383"><span class="hs-identifier hs-var">yi</span></a></span><span>
+</span><span id="line-111"></span><span>            </span><span id="local-6989586621679128391"><span class="annot"><span class="annottext">wr :: Double
+</span><a href="#local-6989586621679128391"><span class="hs-identifier hs-var hs-var">wr</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128339"><span class="hs-identifier hs-var">totW</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128363"><span class="hs-identifier hs-var">wl'</span></a></span><span>
+</span><span id="line-112"></span><span>            </span><span id="local-6989586621679128399"><span class="annot"><span class="annottext">leafSizesOk :: Bool
+</span><a href="#local-6989586621679128399"><span class="hs-identifier hs-var hs-var">leafSizesOk</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128358"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">RegTreeConfig -&gt; Int
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMinLeafSize"><span class="hs-identifier hs-var">rtMinLeafSize</span></a></span><span> </span><span class="annot"><span class="annottext">RegTreeConfig
+</span><a href="#local-6989586621679128219"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128352"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128358"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">RegTreeConfig -&gt; Int
+</span><a href="DataFrame.DecisionTree.Regression.html#rtMinLeafSize"><span class="hs-identifier hs-var">rtMinLeafSize</span></a></span><span> </span><span class="annot"><span class="annottext">RegTreeConfig
+</span><a href="#local-6989586621679128219"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-113"></span><span>            </span><span id="local-6989586621679128407"><span class="annot"><span class="annottext">splittable :: Bool
+</span><a href="#local-6989586621679128407"><span class="hs-identifier hs-var hs-var">splittable</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128344"><span class="hs-identifier hs-var">vals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128372"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128344"><span class="hs-identifier hs-var">vals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128380"><span class="hs-identifier hs-var">next</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679128399"><span class="hs-identifier hs-var">leafSizesOk</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128363"><span class="hs-identifier hs-var">wl'</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128391"><span class="hs-identifier hs-var">wr</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-114"></span><span>            </span><span id="local-6989586621679128413"><span class="annot"><span class="annottext">reduction :: Double
+</span><a href="#local-6989586621679128413"><span class="hs-identifier hs-var hs-var">reduction</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128342"><span class="hs-identifier hs-var">nodeSSE</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double -&gt; Double
+</span><a href="DataFrame.DecisionTree.Regression.html#sse"><span class="hs-identifier hs-var">sse</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128364"><span class="hs-identifier hs-var">syl'</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128365"><span class="hs-identifier hs-var">syl2'</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128363"><span class="hs-identifier hs-var">wl'</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double -&gt; Double
+</span><a href="DataFrame.DecisionTree.Regression.html#sse"><span class="hs-identifier hs-var">sse</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128340"><span class="hs-identifier hs-var">totSY</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128364"><span class="hs-identifier hs-var">syl'</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128341"><span class="hs-identifier hs-var">totSY2</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128365"><span class="hs-identifier hs-var">syl2'</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128391"><span class="hs-identifier hs-var">wr</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-115"></span><span>            </span><span id="local-6989586621679128366"><span class="annot"><span class="annottext">best' :: Maybe (Double, Double)
+</span><a href="#local-6989586621679128366"><span class="hs-identifier hs-var hs-var">best'</span></a></span></span><span>
+</span><span id="line-116"></span><span>                </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679128407"><span class="hs-identifier hs-var">splittable</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Bool
+-&gt; ((Double, Double) -&gt; Bool) -&gt; Maybe (Double, Double) -&gt; Bool
+forall b a. b -&gt; (a -&gt; b) -&gt; Maybe a -&gt; b
+</span><span class="hs-identifier hs-var">maybe</span></span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128413"><span class="hs-identifier hs-var">reduction</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Bool)
+-&gt; ((Double, Double) -&gt; Double) -&gt; (Double, Double) -&gt; Bool
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">(Double, Double) -&gt; Double
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe (Double, Double)
+</span><a href="#local-6989586621679128362"><span class="hs-identifier hs-var">best</span></a></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-117"></span><span>                    </span><span class="annot"><span class="annottext">(Double, Double) -&gt; Maybe (Double, Double)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128344"><span class="hs-identifier hs-var">vals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128372"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128344"><span class="hs-identifier hs-var">vals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128380"><span class="hs-identifier hs-var">next</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128413"><span class="hs-identifier hs-var">reduction</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-118"></span><span>                </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Double, Double)
+</span><a href="#local-6989586621679128362"><span class="hs-identifier hs-var">best</span></a></span><span>
+</span><span id="line-119"></span><span>
+</span><span id="line-120"></span><span>    </span><span id="local-6989586621679128322"><span class="annot"><span class="annottext">moments :: Vector Int -&gt; (Double, Double, Double)
+</span><a href="#local-6989586621679128322"><span class="hs-identifier hs-var hs-var">moments</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">((Double, Double, Double) -&gt; Int -&gt; (Double, Double, Double))
+-&gt; (Double, Double, Double)
+-&gt; Vector Int
+-&gt; (Double, Double, Double)
+forall b a. Unbox b =&gt; (a -&gt; b -&gt; a) -&gt; a -&gt; Vector b -&gt; a
+</span><span class="hs-identifier hs-var">VU.foldl'</span></span><span> </span><span class="annot"><span class="annottext">(Double, Double, Double) -&gt; Int -&gt; (Double, Double, Double)
+</span><a href="#local-6989586621679128422"><span class="hs-identifier hs-var">step</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span>
+</span><span id="line-121"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-122"></span><span>        </span><span id="local-6989586621679128422"><span class="annot"><span class="annottext">step :: (Double, Double, Double) -&gt; Int -&gt; (Double, Double, Double)
+</span><a href="#local-6989586621679128422"><span class="hs-identifier hs-var hs-var">step</span></a></span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">!</span><span id="local-6989586621679128429"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128429"><span class="hs-identifier hs-var">w</span></a></span></span><span class="hs-special">,</span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679128430"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128430"><span class="hs-identifier hs-var">sy</span></a></span></span><span class="hs-special">,</span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679128431"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128431"><span class="hs-identifier hs-var">sy2</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679128432"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128432"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-123"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679128433"><span class="annot"><span class="annottext">wi :: Double
+</span><a href="#local-6989586621679128433"><span class="hs-identifier hs-var hs-var">wi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+</span><a href="#local-6989586621679128232"><span class="hs-identifier hs-var">weightAt</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128432"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">;</span><span> </span><span id="local-6989586621679128435"><span class="annot"><span class="annottext">yi :: Double
+</span><a href="#local-6989586621679128435"><span class="hs-identifier hs-var hs-var">yi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128221"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128432"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-124"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128429"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128433"><span class="hs-identifier hs-var">wi</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128430"><span class="hs-identifier hs-var">sy</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128433"><span class="hs-identifier hs-var">wi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128435"><span class="hs-identifier hs-var">yi</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128431"><span class="hs-identifier hs-var">sy2</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128433"><span class="hs-identifier hs-var">wi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128435"><span class="hs-identifier hs-var">yi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128435"><span class="hs-identifier hs-var">yi</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-125"></span><span>
+</span><span id="line-126"></span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#safeDiv"><span class="hs-identifier hs-type">safeDiv</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-127"></span><span id="safeDiv"><span class="annot"><span class="annottext">safeDiv :: Double -&gt; Double -&gt; Double
+</span><a href="DataFrame.DecisionTree.Regression.html#safeDiv"><span class="hs-identifier hs-var hs-var">safeDiv</span></a></span></span><span> </span><span id="local-6989586621679128437"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128437"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679128438"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128438"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128438"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128437"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128438"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-128"></span><span>
+</span><span id="line-129"></span><span class="annot"><span class="hs-comment">-- | Weighted SSE of a node from its &#931;y, &#931;y&#178;, and total weight: @&#931;y&#178; &#8722; (&#931;y)&#178;/w@.</span></span><span>
+</span><span id="line-130"></span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#sse"><span class="hs-identifier hs-type">sse</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-131"></span><span id="sse"><span class="annot"><span class="annottext">sse :: Double -&gt; Double -&gt; Double -&gt; Double
+</span><a href="DataFrame.DecisionTree.Regression.html#sse"><span class="hs-identifier hs-var hs-var">sse</span></a></span></span><span> </span><span id="local-6989586621679128439"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128439"><span class="hs-identifier hs-var">sumY</span></a></span></span><span> </span><span id="local-6989586621679128440"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128440"><span class="hs-identifier hs-var">sumSq</span></a></span></span><span> </span><span id="local-6989586621679128441"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128441"><span class="hs-identifier hs-var">w</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128440"><span class="hs-identifier hs-var">sumSq</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+</span><a href="DataFrame.DecisionTree.Regression.html#safeDiv"><span class="hs-identifier hs-var">safeDiv</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128439"><span class="hs-identifier hs-var">sumY</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128439"><span class="hs-identifier hs-var">sumY</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128441"><span class="hs-identifier hs-var">w</span></a></span><span>
+</span><span id="line-132"></span><span>
+</span><span id="line-133"></span><span class="annot"><span class="hs-comment">{- | Force a subtree to WHNF throughout so the spark scoring the sibling has
+substantial work to evaluate; pure and value-preserving (cf. 'Tao').
+-}</span></span><span>
+</span><span id="line-136"></span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#forceTree"><span class="hs-identifier hs-type">forceTree</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Tree</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-137"></span><span id="forceTree"><span class="annot"><span class="annottext">forceTree :: Tree Double -&gt; ()
+</span><a href="DataFrame.DecisionTree.Regression.html#forceTree"><span class="hs-identifier hs-var hs-var">forceTree</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Leaf</span></span><span> </span><span id="local-6989586621679128442"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128442"><span class="hs-identifier hs-var">v</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128442"><span class="hs-identifier hs-var">v</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; () -&gt; ()
+forall a b. a -&gt; b -&gt; b
+</span><span class="hs-operator hs-var">`seq`</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-138"></span><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#forceTree"><span class="hs-identifier hs-var">forceTree</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Branch</span></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679128443"><span class="annot"><span class="annottext">Tree Double
+</span><a href="#local-6989586621679128443"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span id="local-6989586621679128444"><span class="annot"><span class="annottext">Tree Double
+</span><a href="#local-6989586621679128444"><span class="hs-identifier hs-var">r</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Tree Double -&gt; ()
+</span><a href="DataFrame.DecisionTree.Regression.html#forceTree"><span class="hs-identifier hs-var">forceTree</span></a></span><span> </span><span class="annot"><span class="annottext">Tree Double
+</span><a href="#local-6989586621679128443"><span class="hs-identifier hs-var">l</span></a></span><span> </span><span class="annot"><span class="annottext">() -&gt; () -&gt; ()
+forall a b. a -&gt; b -&gt; b
+</span><span class="hs-operator hs-var">`seq`</span></span><span> </span><span class="annot"><span class="annottext">Tree Double -&gt; ()
+</span><a href="DataFrame.DecisionTree.Regression.html#forceTree"><span class="hs-identifier hs-var">forceTree</span></a></span><span> </span><span class="annot"><span class="annottext">Tree Double
+</span><a href="#local-6989586621679128444"><span class="hs-identifier hs-var">r</span></a></span><span>
+</span><span id="line-139"></span><span>
+</span><span id="line-140"></span><span id="local-6989586621679128148"><span id="local-6989586621679128149"><span id="local-6989586621679128150"><span class="annot"><a href="DataFrame.DecisionTree.Regression.html#maximumByFst"><span class="hs-identifier hs-type">maximumByFst</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679128148"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679128148"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679128149"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679128150"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679128148"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679128149"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679128150"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span></span></span></span><span>
+</span><span id="line-141"></span><span id="maximumByFst"><span class="annot"><span class="annottext">maximumByFst :: forall a b c. Ord a =&gt; [(a, b, c)] -&gt; (a, b, c)
+</span><a href="DataFrame.DecisionTree.Regression.html#maximumByFst"><span class="hs-identifier hs-var hs-var">maximumByFst</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">((a, b, c) -&gt; (a, b, c) -&gt; (a, b, c)) -&gt; [(a, b, c)] -&gt; (a, b, c)
+forall a. (a -&gt; a -&gt; a) -&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. Foldable t =&gt; (a -&gt; a -&gt; a) -&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">foldr1</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679128449"><span class="annot"><span class="annottext">x :: (a, b, c)
+</span><a href="#local-6989586621679128449"><span class="hs-identifier hs-var">x</span></a></span></span><span class="hs-glyph">@</span><span class="hs-special">(</span><span id="local-6989586621679128450"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679128450"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">b
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">c
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679128451"><span class="annot"><span class="annottext">y :: (a, b, c)
+</span><a href="#local-6989586621679128451"><span class="hs-identifier hs-var">y</span></a></span></span><span class="hs-glyph">@</span><span class="hs-special">(</span><span id="local-6989586621679128452"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679128452"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">b
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">c
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679128450"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679128452"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">(a, b, c)
+</span><a href="#local-6989586621679128449"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">(a, b, c)
+</span><a href="#local-6989586621679128451"><span class="hs-identifier hs-var">y</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-142"></span></pre></body></html>

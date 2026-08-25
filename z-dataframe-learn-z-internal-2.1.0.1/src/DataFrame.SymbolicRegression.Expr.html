@@ -1,0 +1,697 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span id="local-6989586621679125308"><span id="local-6989586621679125309"><span id="local-6989586621679125310"><span id="local-6989586621679125311"></span></span></span></span><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-2"></span><span>
+</span><span id="line-3"></span><span class="annot"><span class="hs-comment">{- | The symbolic-regression expression tree: a small first-order ADT with
+vectorized evaluation and a total translation to a dataframe 'Expr Double'.
+Division, log, and sqrt are protected so evaluation never produces @NaN@.
+-}</span></span><span>
+</span><span id="line-7"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html"><span class="hs-identifier">DataFrame.SymbolicRegression.Expr</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-8"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier">SRExpr</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#BinOp"><span class="hs-identifier">BinOp</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#UnOp"><span class="hs-identifier">UnOp</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#evalSR"><span class="hs-identifier">evalSR</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#toDataFrameExpr"><span class="hs-identifier">toDataFrameExpr</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#srSize"><span class="hs-identifier">srSize</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#constants"><span class="hs-identifier">constants</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#setConstants"><span class="hs-identifier">setConstants</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#allBinOps"><span class="hs-identifier">allBinOps</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#allUnOps"><span class="hs-identifier">allUnOps</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-19"></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-23"></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Functions</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">F</span></span><span>
+</span><span id="line-25"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-26"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Operators</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-operator">(.*.)</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-operator">(.+.)</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-operator">(.-.)</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-operator">(./.)</span></span><span class="hs-special">)</span><span>
+</span><span id="line-27"></span><span>
+</span><span id="line-28"></span><span class="hs-keyword">data</span><span> </span><span id="BinOp"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#BinOp"><span class="hs-identifier hs-var">BinOp</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="SAdd"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SAdd"><span class="hs-identifier hs-var">SAdd</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="SSub"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SSub"><span class="hs-identifier hs-var">SSub</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="SMul"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SMul"><span class="hs-identifier hs-var">SMul</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="SDiv"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SDiv"><span class="hs-identifier hs-var">SDiv</span></a></span></span><span>
+</span><span id="line-29"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125367"><span id="local-6989586621679125372"><span class="annot"><span class="annottext">BinOp -&gt; BinOp -&gt; Bool
+(BinOp -&gt; BinOp -&gt; Bool) -&gt; (BinOp -&gt; BinOp -&gt; Bool) -&gt; Eq BinOp
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: BinOp -&gt; BinOp -&gt; Bool
+== :: BinOp -&gt; BinOp -&gt; Bool
+$c/= :: BinOp -&gt; BinOp -&gt; Bool
+/= :: BinOp -&gt; BinOp -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125379"><span id="local-6989586621679125383"><span id="local-6989586621679125387"><span id="local-6989586621679125391"><span id="local-6989586621679125394"><span id="local-6989586621679125397"><span id="local-6989586621679125400"><span class="annot"><span class="annottext">Eq BinOp
+Eq BinOp =&gt;
+(BinOp -&gt; BinOp -&gt; Ordering)
+-&gt; (BinOp -&gt; BinOp -&gt; Bool)
+-&gt; (BinOp -&gt; BinOp -&gt; Bool)
+-&gt; (BinOp -&gt; BinOp -&gt; Bool)
+-&gt; (BinOp -&gt; BinOp -&gt; Bool)
+-&gt; (BinOp -&gt; BinOp -&gt; BinOp)
+-&gt; (BinOp -&gt; BinOp -&gt; BinOp)
+-&gt; Ord BinOp
+BinOp -&gt; BinOp -&gt; Bool
+BinOp -&gt; BinOp -&gt; Ordering
+BinOp -&gt; BinOp -&gt; BinOp
+forall a.
+Eq a =&gt;
+(a -&gt; a -&gt; Ordering)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; Ord a
+$ccompare :: BinOp -&gt; BinOp -&gt; Ordering
+compare :: BinOp -&gt; BinOp -&gt; Ordering
+$c&lt; :: BinOp -&gt; BinOp -&gt; Bool
+&lt; :: BinOp -&gt; BinOp -&gt; Bool
+$c&lt;= :: BinOp -&gt; BinOp -&gt; Bool
+&lt;= :: BinOp -&gt; BinOp -&gt; Bool
+$c&gt; :: BinOp -&gt; BinOp -&gt; Bool
+&gt; :: BinOp -&gt; BinOp -&gt; Bool
+$c&gt;= :: BinOp -&gt; BinOp -&gt; Bool
+&gt;= :: BinOp -&gt; BinOp -&gt; Bool
+$cmax :: BinOp -&gt; BinOp -&gt; BinOp
+max :: BinOp -&gt; BinOp -&gt; BinOp
+$cmin :: BinOp -&gt; BinOp -&gt; BinOp
+min :: BinOp -&gt; BinOp -&gt; BinOp
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Ord</span></span></span></span></span></span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125408"><span id="local-6989586621679125410"><span id="local-6989586621679125414"><span class="annot"><span class="annottext">Int -&gt; BinOp -&gt; ShowS
+[BinOp] -&gt; ShowS
+BinOp -&gt; String
+(Int -&gt; BinOp -&gt; ShowS)
+-&gt; (BinOp -&gt; String) -&gt; ([BinOp] -&gt; ShowS) -&gt; Show BinOp
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; BinOp -&gt; ShowS
+showsPrec :: Int -&gt; BinOp -&gt; ShowS
+$cshow :: BinOp -&gt; String
+show :: BinOp -&gt; String
+$cshowList :: [BinOp] -&gt; ShowS
+showList :: [BinOp] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125419"><span id="local-6989586621679125427"><span id="local-6989586621679125434"><span id="local-6989586621679125444"><span id="local-6989586621679125447"><span id="local-6989586621679125452"><span id="local-6989586621679125458"><span id="local-6989586621679125461"><span class="annot"><span class="annottext">Int -&gt; BinOp
+BinOp -&gt; Int
+BinOp -&gt; [BinOp]
+BinOp -&gt; BinOp
+BinOp -&gt; BinOp -&gt; [BinOp]
+BinOp -&gt; BinOp -&gt; BinOp -&gt; [BinOp]
+(BinOp -&gt; BinOp)
+-&gt; (BinOp -&gt; BinOp)
+-&gt; (Int -&gt; BinOp)
+-&gt; (BinOp -&gt; Int)
+-&gt; (BinOp -&gt; [BinOp])
+-&gt; (BinOp -&gt; BinOp -&gt; [BinOp])
+-&gt; (BinOp -&gt; BinOp -&gt; [BinOp])
+-&gt; (BinOp -&gt; BinOp -&gt; BinOp -&gt; [BinOp])
+-&gt; Enum BinOp
+forall a.
+(a -&gt; a)
+-&gt; (a -&gt; a)
+-&gt; (Int -&gt; a)
+-&gt; (a -&gt; Int)
+-&gt; (a -&gt; [a])
+-&gt; (a -&gt; a -&gt; [a])
+-&gt; (a -&gt; a -&gt; [a])
+-&gt; (a -&gt; a -&gt; a -&gt; [a])
+-&gt; Enum a
+$csucc :: BinOp -&gt; BinOp
+succ :: BinOp -&gt; BinOp
+$cpred :: BinOp -&gt; BinOp
+pred :: BinOp -&gt; BinOp
+$ctoEnum :: Int -&gt; BinOp
+toEnum :: Int -&gt; BinOp
+$cfromEnum :: BinOp -&gt; Int
+fromEnum :: BinOp -&gt; Int
+$cenumFrom :: BinOp -&gt; [BinOp]
+enumFrom :: BinOp -&gt; [BinOp]
+$cenumFromThen :: BinOp -&gt; BinOp -&gt; [BinOp]
+enumFromThen :: BinOp -&gt; BinOp -&gt; [BinOp]
+$cenumFromTo :: BinOp -&gt; BinOp -&gt; [BinOp]
+enumFromTo :: BinOp -&gt; BinOp -&gt; [BinOp]
+$cenumFromThenTo :: BinOp -&gt; BinOp -&gt; BinOp -&gt; [BinOp]
+enumFromThenTo :: BinOp -&gt; BinOp -&gt; BinOp -&gt; [BinOp]
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Enum</span></span></span></span></span></span></span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125469"><span id="local-6989586621679125471"><span class="annot"><span class="annottext">BinOp
+BinOp -&gt; BinOp -&gt; Bounded BinOp
+forall a. a -&gt; a -&gt; Bounded a
+$cminBound :: BinOp
+minBound :: BinOp
+$cmaxBound :: BinOp
+maxBound :: BinOp
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Bounded</span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-30"></span><span>
+</span><span id="line-31"></span><span class="hs-keyword">data</span><span> </span><span id="UnOp"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#UnOp"><span class="hs-identifier hs-var">UnOp</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="SNeg"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SNeg"><span class="hs-identifier hs-var">SNeg</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="SSin"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SSin"><span class="hs-identifier hs-var">SSin</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="SCos"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SCos"><span class="hs-identifier hs-var">SCos</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="SExp"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SExp"><span class="hs-identifier hs-var">SExp</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="SLog"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SLog"><span class="hs-identifier hs-var">SLog</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="SSqrt"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SSqrt"><span class="hs-identifier hs-var">SSqrt</span></a></span></span><span>
+</span><span id="line-32"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125482"><span id="local-6989586621679125486"><span class="annot"><span class="annottext">UnOp -&gt; UnOp -&gt; Bool
+(UnOp -&gt; UnOp -&gt; Bool) -&gt; (UnOp -&gt; UnOp -&gt; Bool) -&gt; Eq UnOp
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: UnOp -&gt; UnOp -&gt; Bool
+== :: UnOp -&gt; UnOp -&gt; Bool
+$c/= :: UnOp -&gt; UnOp -&gt; Bool
+/= :: UnOp -&gt; UnOp -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125492"><span id="local-6989586621679125496"><span id="local-6989586621679125500"><span id="local-6989586621679125504"><span id="local-6989586621679125507"><span id="local-6989586621679125510"><span id="local-6989586621679125513"><span class="annot"><span class="annottext">Eq UnOp
+Eq UnOp =&gt;
+(UnOp -&gt; UnOp -&gt; Ordering)
+-&gt; (UnOp -&gt; UnOp -&gt; Bool)
+-&gt; (UnOp -&gt; UnOp -&gt; Bool)
+-&gt; (UnOp -&gt; UnOp -&gt; Bool)
+-&gt; (UnOp -&gt; UnOp -&gt; Bool)
+-&gt; (UnOp -&gt; UnOp -&gt; UnOp)
+-&gt; (UnOp -&gt; UnOp -&gt; UnOp)
+-&gt; Ord UnOp
+UnOp -&gt; UnOp -&gt; Bool
+UnOp -&gt; UnOp -&gt; Ordering
+UnOp -&gt; UnOp -&gt; UnOp
+forall a.
+Eq a =&gt;
+(a -&gt; a -&gt; Ordering)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; Ord a
+$ccompare :: UnOp -&gt; UnOp -&gt; Ordering
+compare :: UnOp -&gt; UnOp -&gt; Ordering
+$c&lt; :: UnOp -&gt; UnOp -&gt; Bool
+&lt; :: UnOp -&gt; UnOp -&gt; Bool
+$c&lt;= :: UnOp -&gt; UnOp -&gt; Bool
+&lt;= :: UnOp -&gt; UnOp -&gt; Bool
+$c&gt; :: UnOp -&gt; UnOp -&gt; Bool
+&gt; :: UnOp -&gt; UnOp -&gt; Bool
+$c&gt;= :: UnOp -&gt; UnOp -&gt; Bool
+&gt;= :: UnOp -&gt; UnOp -&gt; Bool
+$cmax :: UnOp -&gt; UnOp -&gt; UnOp
+max :: UnOp -&gt; UnOp -&gt; UnOp
+$cmin :: UnOp -&gt; UnOp -&gt; UnOp
+min :: UnOp -&gt; UnOp -&gt; UnOp
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Ord</span></span></span></span></span></span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125516"><span id="local-6989586621679125518"><span id="local-6989586621679125522"><span class="annot"><span class="annottext">Int -&gt; UnOp -&gt; ShowS
+[UnOp] -&gt; ShowS
+UnOp -&gt; String
+(Int -&gt; UnOp -&gt; ShowS)
+-&gt; (UnOp -&gt; String) -&gt; ([UnOp] -&gt; ShowS) -&gt; Show UnOp
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; UnOp -&gt; ShowS
+showsPrec :: Int -&gt; UnOp -&gt; ShowS
+$cshow :: UnOp -&gt; String
+show :: UnOp -&gt; String
+$cshowList :: [UnOp] -&gt; ShowS
+showList :: [UnOp] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125525"><span id="local-6989586621679125532"><span id="local-6989586621679125539"><span id="local-6989586621679125547"><span id="local-6989586621679125550"><span id="local-6989586621679125554"><span id="local-6989586621679125560"><span id="local-6989586621679125563"><span class="annot"><span class="annottext">Int -&gt; UnOp
+UnOp -&gt; Int
+UnOp -&gt; [UnOp]
+UnOp -&gt; UnOp
+UnOp -&gt; UnOp -&gt; [UnOp]
+UnOp -&gt; UnOp -&gt; UnOp -&gt; [UnOp]
+(UnOp -&gt; UnOp)
+-&gt; (UnOp -&gt; UnOp)
+-&gt; (Int -&gt; UnOp)
+-&gt; (UnOp -&gt; Int)
+-&gt; (UnOp -&gt; [UnOp])
+-&gt; (UnOp -&gt; UnOp -&gt; [UnOp])
+-&gt; (UnOp -&gt; UnOp -&gt; [UnOp])
+-&gt; (UnOp -&gt; UnOp -&gt; UnOp -&gt; [UnOp])
+-&gt; Enum UnOp
+forall a.
+(a -&gt; a)
+-&gt; (a -&gt; a)
+-&gt; (Int -&gt; a)
+-&gt; (a -&gt; Int)
+-&gt; (a -&gt; [a])
+-&gt; (a -&gt; a -&gt; [a])
+-&gt; (a -&gt; a -&gt; [a])
+-&gt; (a -&gt; a -&gt; a -&gt; [a])
+-&gt; Enum a
+$csucc :: UnOp -&gt; UnOp
+succ :: UnOp -&gt; UnOp
+$cpred :: UnOp -&gt; UnOp
+pred :: UnOp -&gt; UnOp
+$ctoEnum :: Int -&gt; UnOp
+toEnum :: Int -&gt; UnOp
+$cfromEnum :: UnOp -&gt; Int
+fromEnum :: UnOp -&gt; Int
+$cenumFrom :: UnOp -&gt; [UnOp]
+enumFrom :: UnOp -&gt; [UnOp]
+$cenumFromThen :: UnOp -&gt; UnOp -&gt; [UnOp]
+enumFromThen :: UnOp -&gt; UnOp -&gt; [UnOp]
+$cenumFromTo :: UnOp -&gt; UnOp -&gt; [UnOp]
+enumFromTo :: UnOp -&gt; UnOp -&gt; [UnOp]
+$cenumFromThenTo :: UnOp -&gt; UnOp -&gt; UnOp -&gt; [UnOp]
+enumFromThenTo :: UnOp -&gt; UnOp -&gt; UnOp -&gt; [UnOp]
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Enum</span></span></span></span></span></span></span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125566"><span id="local-6989586621679125568"><span class="annot"><span class="annottext">UnOp
+UnOp -&gt; UnOp -&gt; Bounded UnOp
+forall a. a -&gt; a -&gt; Bounded a
+$cminBound :: UnOp
+minBound :: UnOp
+$cmaxBound :: UnOp
+maxBound :: UnOp
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Bounded</span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span>
+</span><span id="line-34"></span><span class="annot"><span class="hs-comment">-- | A symbolic-regression expression over feature variables and constants.</span></span><span>
+</span><span id="line-35"></span><span class="hs-keyword">data</span><span> </span><span id="SRExpr"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-var">SRExpr</span></a></span></span><span>
+</span><span id="line-36"></span><span>    </span><span class="hs-glyph">=</span><span> </span><span id="SVar"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SVar"><span class="hs-identifier hs-var">SVar</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-37"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="SConst"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SConst"><span class="hs-identifier hs-var">SConst</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-38"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="SUn"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SUn"><span class="hs-identifier hs-var">SUn</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#UnOp"><span class="hs-identifier hs-type">UnOp</span></a></span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span>
+</span><span id="line-39"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="SBin"><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SBin"><span class="hs-identifier hs-var">SBin</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#BinOp"><span class="hs-identifier hs-type">BinOp</span></a></span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span>
+</span><span id="line-40"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125574"><span id="local-6989586621679125587"><span class="annot"><span class="annottext">SRExpr -&gt; SRExpr -&gt; Bool
+(SRExpr -&gt; SRExpr -&gt; Bool)
+-&gt; (SRExpr -&gt; SRExpr -&gt; Bool) -&gt; Eq SRExpr
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: SRExpr -&gt; SRExpr -&gt; Bool
+== :: SRExpr -&gt; SRExpr -&gt; Bool
+$c/= :: SRExpr -&gt; SRExpr -&gt; Bool
+/= :: SRExpr -&gt; SRExpr -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125592"><span id="local-6989586621679125602"><span id="local-6989586621679125605"><span id="local-6989586621679125608"><span id="local-6989586621679125611"><span id="local-6989586621679125614"><span id="local-6989586621679125617"><span class="annot"><span class="annottext">Eq SRExpr
+Eq SRExpr =&gt;
+(SRExpr -&gt; SRExpr -&gt; Ordering)
+-&gt; (SRExpr -&gt; SRExpr -&gt; Bool)
+-&gt; (SRExpr -&gt; SRExpr -&gt; Bool)
+-&gt; (SRExpr -&gt; SRExpr -&gt; Bool)
+-&gt; (SRExpr -&gt; SRExpr -&gt; Bool)
+-&gt; (SRExpr -&gt; SRExpr -&gt; SRExpr)
+-&gt; (SRExpr -&gt; SRExpr -&gt; SRExpr)
+-&gt; Ord SRExpr
+SRExpr -&gt; SRExpr -&gt; Bool
+SRExpr -&gt; SRExpr -&gt; Ordering
+SRExpr -&gt; SRExpr -&gt; SRExpr
+forall a.
+Eq a =&gt;
+(a -&gt; a -&gt; Ordering)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; Ord a
+$ccompare :: SRExpr -&gt; SRExpr -&gt; Ordering
+compare :: SRExpr -&gt; SRExpr -&gt; Ordering
+$c&lt; :: SRExpr -&gt; SRExpr -&gt; Bool
+&lt; :: SRExpr -&gt; SRExpr -&gt; Bool
+$c&lt;= :: SRExpr -&gt; SRExpr -&gt; Bool
+&lt;= :: SRExpr -&gt; SRExpr -&gt; Bool
+$c&gt; :: SRExpr -&gt; SRExpr -&gt; Bool
+&gt; :: SRExpr -&gt; SRExpr -&gt; Bool
+$c&gt;= :: SRExpr -&gt; SRExpr -&gt; Bool
+&gt;= :: SRExpr -&gt; SRExpr -&gt; Bool
+$cmax :: SRExpr -&gt; SRExpr -&gt; SRExpr
+max :: SRExpr -&gt; SRExpr -&gt; SRExpr
+$cmin :: SRExpr -&gt; SRExpr -&gt; SRExpr
+min :: SRExpr -&gt; SRExpr -&gt; SRExpr
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Ord</span></span></span></span></span></span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125620"><span id="local-6989586621679125635"><span id="local-6989586621679125638"><span class="annot"><span class="annottext">Int -&gt; SRExpr -&gt; ShowS
+[SRExpr] -&gt; ShowS
+SRExpr -&gt; String
+(Int -&gt; SRExpr -&gt; ShowS)
+-&gt; (SRExpr -&gt; String) -&gt; ([SRExpr] -&gt; ShowS) -&gt; Show SRExpr
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; SRExpr -&gt; ShowS
+showsPrec :: Int -&gt; SRExpr -&gt; ShowS
+$cshow :: SRExpr -&gt; String
+show :: SRExpr -&gt; String
+$cshowList :: [SRExpr] -&gt; ShowS
+showList :: [SRExpr] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-41"></span><span>
+</span><span id="line-42"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#allBinOps"><span class="hs-identifier hs-type">allBinOps</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#BinOp"><span class="hs-identifier hs-type">BinOp</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-43"></span><span id="allBinOps"><span class="annot"><span class="annottext">allBinOps :: [BinOp]
+</span><a href="DataFrame.SymbolicRegression.Expr.html#allBinOps"><span class="hs-identifier hs-var hs-var">allBinOps</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">BinOp
+forall a. Bounded a =&gt; a
+</span><span class="hs-identifier hs-var">minBound</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">BinOp
+forall a. Bounded a =&gt; a
+</span><span class="hs-identifier hs-var">maxBound</span></span><span class="hs-special">]</span><span>
+</span><span id="line-44"></span><span>
+</span><span id="line-45"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#allUnOps"><span class="hs-identifier hs-type">allUnOps</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#UnOp"><span class="hs-identifier hs-type">UnOp</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-46"></span><span id="allUnOps"><span class="annot"><span class="annottext">allUnOps :: [UnOp]
+</span><a href="DataFrame.SymbolicRegression.Expr.html#allUnOps"><span class="hs-identifier hs-var hs-var">allUnOps</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">UnOp
+forall a. Bounded a =&gt; a
+</span><span class="hs-identifier hs-var">minBound</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">UnOp
+forall a. Bounded a =&gt; a
+</span><span class="hs-identifier hs-var">maxBound</span></span><span class="hs-special">]</span><span>
+</span><span id="line-47"></span><span>
+</span><span id="line-48"></span><span class="annot"><span class="hs-comment">{- | Evaluate over a feature matrix given column-major (@feats ! j@ is feature
+@j@ across all rows). Protected operators keep results finite.
+-}</span></span><span>
+</span><span id="line-51"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#evalSR"><span class="hs-identifier hs-type">evalSR</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-52"></span><span id="evalSR"><span class="annot"><span class="annottext">evalSR :: Vector (Vector Double) -&gt; Int -&gt; SRExpr -&gt; Vector Double
+</span><a href="DataFrame.SymbolicRegression.Expr.html#evalSR"><span class="hs-identifier hs-var hs-var">evalSR</span></a></span></span><span> </span><span id="local-6989586621679125640"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679125640"><span class="hs-identifier hs-var">feats</span></a></span></span><span> </span><span id="local-6989586621679125641"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125641"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SRExpr -&gt; Vector Double
+</span><a href="#local-6989586621679125642"><span class="hs-identifier hs-var">go</span></a></span><span>
+</span><span id="line-53"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-54"></span><span>    </span><span id="local-6989586621679125642"><span class="annot"><span class="annottext">go :: SRExpr -&gt; Vector Double
+</span><a href="#local-6989586621679125642"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SVar"><span class="hs-identifier hs-type">SVar</span></a></span><span> </span><span id="local-6989586621679125653"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125653"><span class="hs-identifier hs-var">j</span></a></span></span><span class="hs-special">)</span><span>
+</span><span id="line-55"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125653"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679125640"><span class="hs-identifier hs-var">feats</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679125640"><span class="hs-identifier hs-var">feats</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125653"><span class="hs-identifier hs-var">j</span></a></span><span>
+</span><span id="line-56"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.replicate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125641"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-57"></span><span>    </span><span class="annot"><a href="#local-6989586621679125642"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SConst"><span class="hs-identifier hs-type">SConst</span></a></span><span> </span><span id="local-6989586621679125657"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125657"><span class="hs-identifier hs-var">c</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.replicate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125641"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125657"><span class="hs-identifier hs-var">c</span></a></span><span>
+</span><span id="line-58"></span><span>    </span><span class="annot"><a href="#local-6989586621679125642"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SUn"><span class="hs-identifier hs-type">SUn</span></a></span><span> </span><span id="local-6989586621679125658"><span class="annot"><span class="annottext">UnOp
+</span><a href="#local-6989586621679125658"><span class="hs-identifier hs-var">op</span></a></span></span><span> </span><span id="local-6989586621679125659"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125659"><span class="hs-identifier hs-var">e</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Double) -&gt; Vector Double -&gt; Vector Double
+forall a b. (Unbox a, Unbox b) =&gt; (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">VU.map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">UnOp -&gt; Double -&gt; Double
+</span><a href="DataFrame.SymbolicRegression.Expr.html#unFn"><span class="hs-identifier hs-var">unFn</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="#local-6989586621679125658"><span class="hs-identifier hs-var">op</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">SRExpr -&gt; Vector Double
+</span><a href="#local-6989586621679125642"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125659"><span class="hs-identifier hs-var">e</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-59"></span><span>    </span><span class="annot"><a href="#local-6989586621679125642"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SBin"><span class="hs-identifier hs-type">SBin</span></a></span><span> </span><span id="local-6989586621679125662"><span class="annot"><span class="annottext">BinOp
+</span><a href="#local-6989586621679125662"><span class="hs-identifier hs-var">op</span></a></span></span><span> </span><span id="local-6989586621679125663"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125663"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679125664"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125664"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Double -&gt; Double)
+-&gt; Vector Double -&gt; Vector Double -&gt; Vector Double
+forall a b c.
+(Unbox a, Unbox b, Unbox c) =&gt;
+(a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.zipWith</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">BinOp -&gt; Double -&gt; Double -&gt; Double
+</span><a href="DataFrame.SymbolicRegression.Expr.html#binFn"><span class="hs-identifier hs-var">binFn</span></a></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><a href="#local-6989586621679125662"><span class="hs-identifier hs-var">op</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">SRExpr -&gt; Vector Double
+</span><a href="#local-6989586621679125642"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125663"><span class="hs-identifier hs-var">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">SRExpr -&gt; Vector Double
+</span><a href="#local-6989586621679125642"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125664"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-60"></span><span>
+</span><span id="line-61"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#binFn"><span class="hs-identifier hs-type">binFn</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#BinOp"><span class="hs-identifier hs-type">BinOp</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-62"></span><span id="binFn"><span class="annot"><span class="annottext">binFn :: BinOp -&gt; Double -&gt; Double -&gt; Double
+</span><a href="DataFrame.SymbolicRegression.Expr.html#binFn"><span class="hs-identifier hs-var hs-var">binFn</span></a></span></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SAdd"><span class="hs-identifier hs-var">SAdd</span></a></span><span> </span><span id="local-6989586621679125667"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125667"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679125668"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125668"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125667"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125668"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-63"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#binFn"><span class="hs-identifier hs-var">binFn</span></a></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SSub"><span class="hs-identifier hs-var">SSub</span></a></span><span> </span><span id="local-6989586621679125670"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125670"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679125671"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125671"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125670"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125671"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-64"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#binFn"><span class="hs-identifier hs-var">binFn</span></a></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SMul"><span class="hs-identifier hs-var">SMul</span></a></span><span> </span><span id="local-6989586621679125672"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125672"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679125673"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125673"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125672"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125673"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-65"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#binFn"><span class="hs-identifier hs-var">binFn</span></a></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SDiv"><span class="hs-identifier hs-var">SDiv</span></a></span><span> </span><span id="local-6989586621679125675"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125675"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679125676"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125676"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">abs</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125676"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1e-9</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125675"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125676"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-66"></span><span>
+</span><span id="line-67"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#unFn"><span class="hs-identifier hs-type">unFn</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#UnOp"><span class="hs-identifier hs-type">UnOp</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-68"></span><span id="unFn"><span class="annot"><span class="annottext">unFn :: UnOp -&gt; Double -&gt; Double
+</span><a href="DataFrame.SymbolicRegression.Expr.html#unFn"><span class="hs-identifier hs-var hs-var">unFn</span></a></span></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SNeg"><span class="hs-identifier hs-var">SNeg</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">negate</span></span><span>
+</span><span id="line-69"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#unFn"><span class="hs-identifier hs-var">unFn</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SSin"><span class="hs-identifier hs-var">SSin</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sin</span></span><span>
+</span><span id="line-70"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#unFn"><span class="hs-identifier hs-var">unFn</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SCos"><span class="hs-identifier hs-var">SCos</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">cos</span></span><span>
+</span><span id="line-71"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#unFn"><span class="hs-identifier hs-var">unFn</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SExp"><span class="hs-identifier hs-var">SExp</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">exp</span></span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Double) -&gt; (Double -&gt; Double) -&gt; Double -&gt; Double
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">50</span></span><span>
+</span><span id="line-72"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#unFn"><span class="hs-identifier hs-var">unFn</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SLog"><span class="hs-identifier hs-var">SLog</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679125684"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125684"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">log</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">abs</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125684"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1e-9</span></span><span class="hs-special">)</span><span>
+</span><span id="line-73"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#unFn"><span class="hs-identifier hs-var">unFn</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SSqrt"><span class="hs-identifier hs-var">SSqrt</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Double) -&gt; (Double -&gt; Double) -&gt; Double -&gt; Double
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">abs</span></span><span>
+</span><span id="line-74"></span><span>
+</span><span id="line-75"></span><span class="annot"><span class="hs-comment">-- | Translate to a dataframe expression over the named feature columns.</span></span><span>
+</span><span id="line-76"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#toDataFrameExpr"><span class="hs-identifier hs-type">toDataFrameExpr</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-77"></span><span id="toDataFrameExpr"><span class="annot"><span class="annottext">toDataFrameExpr :: Vector Text -&gt; SRExpr -&gt; Expr Double
+</span><a href="DataFrame.SymbolicRegression.Expr.html#toDataFrameExpr"><span class="hs-identifier hs-var hs-var">toDataFrameExpr</span></a></span></span><span> </span><span id="local-6989586621679125687"><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679125687"><span class="hs-identifier hs-var">names</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SRExpr -&gt; Expr Double
+</span><a href="#local-6989586621679125688"><span class="hs-identifier hs-var">go</span></a></span><span>
+</span><span id="line-78"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-79"></span><span>    </span><span id="local-6989586621679125688"><span class="annot"><span class="annottext">go :: SRExpr -&gt; Expr Double
+</span><a href="#local-6989586621679125688"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SVar"><span class="hs-identifier hs-type">SVar</span></a></span><span> </span><span id="local-6989586621679125731"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125731"><span class="hs-identifier hs-var">j</span></a></span></span><span class="hs-special">)</span><span>
+</span><span id="line-80"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125731"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Vector Text -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679125687"><span class="hs-identifier hs-var">names</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Expr Double
+forall a. Columnable a =&gt; Text -&gt; Expr a
+</span><span class="hs-identifier hs-var">Col</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679125687"><span class="hs-identifier hs-var">names</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Text -&gt; Int -&gt; Text
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125731"><span class="hs-identifier hs-var">j</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-81"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Expr Double
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.lit</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-82"></span><span>    </span><span class="annot"><a href="#local-6989586621679125688"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SConst"><span class="hs-identifier hs-type">SConst</span></a></span><span> </span><span id="local-6989586621679125734"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125734"><span class="hs-identifier hs-var">c</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Expr Double
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.lit</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125734"><span class="hs-identifier hs-var">c</span></a></span><span>
+</span><span id="line-83"></span><span>    </span><span class="annot"><a href="#local-6989586621679125688"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SUn"><span class="hs-identifier hs-type">SUn</span></a></span><span> </span><span id="local-6989586621679125735"><span class="annot"><span class="annottext">UnOp
+</span><a href="#local-6989586621679125735"><span class="hs-identifier hs-var">op</span></a></span></span><span> </span><span id="local-6989586621679125736"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125736"><span class="hs-identifier hs-var">e</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">UnOp -&gt; Expr Double -&gt; Expr Double
+forall {a}. Floating a =&gt; UnOp -&gt; a -&gt; a
+</span><a href="#local-6989586621679125737"><span class="hs-identifier hs-var">unExpr</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="#local-6989586621679125735"><span class="hs-identifier hs-var">op</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">SRExpr -&gt; Expr Double
+</span><a href="#local-6989586621679125688"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125736"><span class="hs-identifier hs-var">e</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-84"></span><span>    </span><span class="annot"><a href="#local-6989586621679125688"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SBin"><span class="hs-identifier hs-type">SBin</span></a></span><span> </span><span id="local-6989586621679125738"><span class="annot"><span class="annottext">BinOp
+</span><a href="#local-6989586621679125738"><span class="hs-identifier hs-var">op</span></a></span></span><span> </span><span id="local-6989586621679125739"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125739"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679125740"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125740"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">BinOp -&gt; Expr Double -&gt; Expr Double -&gt; Expr Double
+forall {a}.
+(When (Unboxable a) (Unbox a), When (IntegralTypes a) (Integral a),
+ When (FloatingTypes a) (Real a, Fractional a), Typeable a, Show a,
+ Eq a, ColumnifyRep (KindOf a) a, SBoolI (Unboxable a),
+ SBoolI (Numeric a), SBoolI (IntegralTypes a),
+ SBoolI (FloatingTypes a), Fractional a) =&gt;
+BinOp -&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><a href="#local-6989586621679125741"><span class="hs-identifier hs-var">binExpr</span></a></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><a href="#local-6989586621679125738"><span class="hs-identifier hs-var">op</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">SRExpr -&gt; Expr Double
+</span><a href="#local-6989586621679125688"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125739"><span class="hs-identifier hs-var">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">SRExpr -&gt; Expr Double
+</span><a href="#local-6989586621679125688"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125740"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-85"></span><span>    </span><span id="local-6989586621679125737"><span class="annot"><span class="annottext">unExpr :: UnOp -&gt; a -&gt; a
+</span><a href="#local-6989586621679125737"><span class="hs-identifier hs-var hs-var">unExpr</span></a></span></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SNeg"><span class="hs-identifier hs-var">SNeg</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a -&gt; a
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">negate</span></span><span>
+</span><span id="line-86"></span><span>    </span><span class="annot"><a href="#local-6989586621679125737"><span class="hs-identifier hs-var">unExpr</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SSin"><span class="hs-identifier hs-var">SSin</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a -&gt; a
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sin</span></span><span>
+</span><span id="line-87"></span><span>    </span><span class="annot"><a href="#local-6989586621679125737"><span class="hs-identifier hs-var">unExpr</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SCos"><span class="hs-identifier hs-var">SCos</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a -&gt; a
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">cos</span></span><span>
+</span><span id="line-88"></span><span>    </span><span class="annot"><a href="#local-6989586621679125737"><span class="hs-identifier hs-var">unExpr</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SExp"><span class="hs-identifier hs-var">SExp</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a -&gt; a
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">exp</span></span><span>
+</span><span id="line-89"></span><span>    </span><span class="annot"><a href="#local-6989586621679125737"><span class="hs-identifier hs-var">unExpr</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SLog"><span class="hs-identifier hs-var">SLog</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a -&gt; a
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">log</span></span><span>
+</span><span id="line-90"></span><span>    </span><span class="annot"><a href="#local-6989586621679125737"><span class="hs-identifier hs-var">unExpr</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SSqrt"><span class="hs-identifier hs-var">SSqrt</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a -&gt; a
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span>
+</span><span id="line-91"></span><span>    </span><span id="local-6989586621679125741"><span class="annot"><span class="annottext">binExpr :: BinOp -&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><a href="#local-6989586621679125741"><span class="hs-identifier hs-var hs-var">binExpr</span></a></span></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SAdd"><span class="hs-identifier hs-var">SAdd</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr a -&gt; Expr a -&gt; Expr a
+forall a. (Columnable a, Num a) =&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-operator hs-var">(.+.)</span></span><span>
+</span><span id="line-92"></span><span>    </span><span class="annot"><a href="#local-6989586621679125741"><span class="hs-identifier hs-var">binExpr</span></a></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SSub"><span class="hs-identifier hs-var">SSub</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr a -&gt; Expr a -&gt; Expr a
+forall a. (Columnable a, Num a) =&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-operator hs-var">(.-.)</span></span><span>
+</span><span id="line-93"></span><span>    </span><span class="annot"><a href="#local-6989586621679125741"><span class="hs-identifier hs-var">binExpr</span></a></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SMul"><span class="hs-identifier hs-var">SMul</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr a -&gt; Expr a -&gt; Expr a
+forall a. (Columnable a, Num a) =&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-operator hs-var">(.*.)</span></span><span>
+</span><span id="line-94"></span><span>    </span><span class="annot"><a href="#local-6989586621679125741"><span class="hs-identifier hs-var">binExpr</span></a></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SDiv"><span class="hs-identifier hs-var">SDiv</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr a -&gt; Expr a -&gt; Expr a
+forall a.
+(Columnable a, Fractional a) =&gt;
+Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-operator hs-var">(./.)</span></span><span>
+</span><span id="line-95"></span><span>
+</span><span id="line-96"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#srSize"><span class="hs-identifier hs-type">srSize</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-97"></span><span id="srSize"><span class="annot"><span class="annottext">srSize :: SRExpr -&gt; Int
+</span><a href="DataFrame.SymbolicRegression.Expr.html#srSize"><span class="hs-identifier hs-var hs-var">srSize</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SVar"><span class="hs-identifier hs-type">SVar</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-98"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#srSize"><span class="hs-identifier hs-var">srSize</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SConst"><span class="hs-identifier hs-type">SConst</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-99"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#srSize"><span class="hs-identifier hs-var">srSize</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SUn"><span class="hs-identifier hs-type">SUn</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679125789"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125789"><span class="hs-identifier hs-var">e</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">SRExpr -&gt; Int
+</span><a href="DataFrame.SymbolicRegression.Expr.html#srSize"><span class="hs-identifier hs-var">srSize</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125789"><span class="hs-identifier hs-var">e</span></a></span><span>
+</span><span id="line-100"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#srSize"><span class="hs-identifier hs-var">srSize</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SBin"><span class="hs-identifier hs-type">SBin</span></a></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679125790"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125790"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679125791"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125791"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">SRExpr -&gt; Int
+</span><a href="DataFrame.SymbolicRegression.Expr.html#srSize"><span class="hs-identifier hs-var">srSize</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125790"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">SRExpr -&gt; Int
+</span><a href="DataFrame.SymbolicRegression.Expr.html#srSize"><span class="hs-identifier hs-var">srSize</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125791"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-101"></span><span>
+</span><span id="line-102"></span><span class="annot"><span class="hs-comment">-- | The constant values in left-to-right traversal order.</span></span><span>
+</span><span id="line-103"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#constants"><span class="hs-identifier hs-type">constants</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span>
+</span><span id="line-104"></span><span id="constants"><span class="annot"><span class="annottext">constants :: SRExpr -&gt; [Double]
+</span><a href="DataFrame.SymbolicRegression.Expr.html#constants"><span class="hs-identifier hs-var hs-var">constants</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SConst"><span class="hs-identifier hs-type">SConst</span></a></span><span> </span><span id="local-6989586621679125792"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125792"><span class="hs-identifier hs-var">c</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125792"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-105"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#constants"><span class="hs-identifier hs-var">constants</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SVar"><span class="hs-identifier hs-type">SVar</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-106"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#constants"><span class="hs-identifier hs-var">constants</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SUn"><span class="hs-identifier hs-type">SUn</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679125793"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125793"><span class="hs-identifier hs-var">e</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SRExpr -&gt; [Double]
+</span><a href="DataFrame.SymbolicRegression.Expr.html#constants"><span class="hs-identifier hs-var">constants</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125793"><span class="hs-identifier hs-var">e</span></a></span><span>
+</span><span id="line-107"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#constants"><span class="hs-identifier hs-var">constants</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SBin"><span class="hs-identifier hs-type">SBin</span></a></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679125794"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125794"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679125795"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125795"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SRExpr -&gt; [Double]
+</span><a href="DataFrame.SymbolicRegression.Expr.html#constants"><span class="hs-identifier hs-var">constants</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125794"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; [Double] -&gt; [Double]
+forall a. [a] -&gt; [a] -&gt; [a]
+</span><span class="hs-operator hs-var">++</span></span><span> </span><span class="annot"><span class="annottext">SRExpr -&gt; [Double]
+</span><a href="DataFrame.SymbolicRegression.Expr.html#constants"><span class="hs-identifier hs-var">constants</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125795"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-108"></span><span>
+</span><span id="line-109"></span><span class="annot"><span class="hs-comment">-- | Replace the constants in traversal order; extra values are ignored.</span></span><span>
+</span><span id="line-110"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#setConstants"><span class="hs-identifier hs-type">setConstants</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span>
+</span><span id="line-111"></span><span id="setConstants"><span class="annot"><span class="annottext">setConstants :: [Double] -&gt; SRExpr -&gt; SRExpr
+</span><a href="DataFrame.SymbolicRegression.Expr.html#setConstants"><span class="hs-identifier hs-var hs-var">setConstants</span></a></span></span><span> </span><span id="local-6989586621679125796"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125796"><span class="hs-identifier hs-var">vals</span></a></span></span><span> </span><span id="local-6989586621679125797"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125797"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(SRExpr, [Double]) -&gt; SRExpr
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; SRExpr -&gt; (SRExpr, [Double])
+</span><a href="#local-6989586621679125799"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125796"><span class="hs-identifier hs-var">vals</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125797"><span class="hs-identifier hs-var">e</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-112"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-113"></span><span>    </span><span id="local-6989586621679125799"><span class="annot"><span class="annottext">go :: [Double] -&gt; SRExpr -&gt; (SRExpr, [Double])
+</span><a href="#local-6989586621679125799"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span id="local-6989586621679125800"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125800"><span class="hs-identifier hs-var">vs</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SConst"><span class="hs-identifier hs-type">SConst</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125800"><span class="hs-identifier hs-var">vs</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-114"></span><span>        </span><span class="hs-special">(</span><span id="local-6989586621679125801"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125801"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="annot"><span class="hs-glyph hs-type">:</span></span><span> </span><span id="local-6989586621679125802"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125802"><span class="hs-identifier hs-var">rest</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; SRExpr
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SConst"><span class="hs-identifier hs-var">SConst</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125801"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125802"><span class="hs-identifier hs-var">rest</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-115"></span><span>        </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; SRExpr
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SConst"><span class="hs-identifier hs-var">SConst</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span class="hs-special">)</span><span>
+</span><span id="line-116"></span><span>    </span><span class="annot"><a href="#local-6989586621679125799"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679125803"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125803"><span class="hs-identifier hs-var">vs</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SVar"><span class="hs-identifier hs-type">SVar</span></a></span><span> </span><span id="local-6989586621679125804"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125804"><span class="hs-identifier hs-var">j</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; SRExpr
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SVar"><span class="hs-identifier hs-var">SVar</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125804"><span class="hs-identifier hs-var">j</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125803"><span class="hs-identifier hs-var">vs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-117"></span><span>    </span><span class="annot"><a href="#local-6989586621679125799"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679125805"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125805"><span class="hs-identifier hs-var">vs</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SUn"><span class="hs-identifier hs-type">SUn</span></a></span><span> </span><span id="local-6989586621679125806"><span class="annot"><span class="annottext">UnOp
+</span><a href="#local-6989586621679125806"><span class="hs-identifier hs-var">op</span></a></span></span><span> </span><span id="local-6989586621679125807"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125807"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125808"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125808"><span class="hs-identifier hs-var">a'</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125809"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125809"><span class="hs-identifier hs-var">vs'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; SRExpr -&gt; (SRExpr, [Double])
+</span><a href="#local-6989586621679125799"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125805"><span class="hs-identifier hs-var">vs</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125807"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">UnOp -&gt; SRExpr -&gt; SRExpr
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SUn"><span class="hs-identifier hs-var">SUn</span></a></span><span> </span><span class="annot"><span class="annottext">UnOp
+</span><a href="#local-6989586621679125806"><span class="hs-identifier hs-var">op</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125808"><span class="hs-identifier hs-var">a'</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125809"><span class="hs-identifier hs-var">vs'</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-118"></span><span>    </span><span class="annot"><a href="#local-6989586621679125799"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679125810"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125810"><span class="hs-identifier hs-var">vs</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SBin"><span class="hs-identifier hs-type">SBin</span></a></span><span> </span><span id="local-6989586621679125811"><span class="annot"><span class="annottext">BinOp
+</span><a href="#local-6989586621679125811"><span class="hs-identifier hs-var">op</span></a></span></span><span> </span><span id="local-6989586621679125812"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125812"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679125813"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125813"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-119"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125814"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125814"><span class="hs-identifier hs-var">a'</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125815"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125815"><span class="hs-identifier hs-var">vs'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; SRExpr -&gt; (SRExpr, [Double])
+</span><a href="#local-6989586621679125799"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125810"><span class="hs-identifier hs-var">vs</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125812"><span class="hs-identifier hs-var">a</span></a></span><span>
+</span><span id="line-120"></span><span>            </span><span class="hs-special">(</span><span id="local-6989586621679125816"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125816"><span class="hs-identifier hs-var">b'</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125817"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125817"><span class="hs-identifier hs-var">vs''</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; SRExpr -&gt; (SRExpr, [Double])
+</span><a href="#local-6989586621679125799"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125815"><span class="hs-identifier hs-var">vs'</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125813"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-121"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">BinOp -&gt; SRExpr -&gt; SRExpr -&gt; SRExpr
+</span><a href="DataFrame.SymbolicRegression.Expr.html#SBin"><span class="hs-identifier hs-var">SBin</span></a></span><span> </span><span class="annot"><span class="annottext">BinOp
+</span><a href="#local-6989586621679125811"><span class="hs-identifier hs-var">op</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125814"><span class="hs-identifier hs-var">a'</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125816"><span class="hs-identifier hs-var">b'</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125817"><span class="hs-identifier hs-var">vs''</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-122"></span></pre></body></html>

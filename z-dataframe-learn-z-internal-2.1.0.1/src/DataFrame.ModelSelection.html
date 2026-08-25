@@ -1,0 +1,260 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="annot"><span class="hs-comment">{- | Cross-validation and grid search for hyperparameter tuning. The model
+fitters have heterogeneous types, so these helpers are parameterized by a
+user-supplied @train -&gt; test -&gt; score@ closure; the search maximizes the mean
+cross-validated score (use a negated error metric to minimize). Splitting reuses
+the deterministic 'kFolds' from @dataframe-operations@.
+-}</span></span><span>
+</span><span id="line-7"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.ModelSelection.html"><span class="hs-identifier">DataFrame.ModelSelection</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-8"></span><span>    </span><span class="annot"><a href="DataFrame.ModelSelection.html#crossValScore"><span class="hs-identifier">crossValScore</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><a href="DataFrame.ModelSelection.html#crossValidate"><span class="hs-identifier">crossValidate</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.ModelSelection.html#GridSearchResult"><span class="hs-identifier">GridSearchResult</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.ModelSelection.html#gridSearch"><span class="hs-identifier">gridSearch</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-13"></span><span>
+</span><span id="line-14"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.List</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">maximumBy</span></span><span class="hs-special">)</span><span>
+</span><span id="line-15"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Ord</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">comparing</span></span><span class="hs-special">)</span><span>
+</span><span id="line-16"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">System.Random</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">mkStdGen</span></span><span class="hs-special">)</span><span>
+</span><span id="line-17"></span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">DataFrame</span></span><span class="hs-special">)</span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span class="hs-special">)</span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html"><span class="hs-identifier">DataFrame.Metrics</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Metrics.html#Metric"><span class="hs-identifier">Metric</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#evaluate"><span class="hs-identifier">evaluate</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Operations.Merge</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Operations.Subset</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">kFolds</span></span><span class="hs-special">)</span><span>
+</span><span id="line-23"></span><span>
+</span><span id="line-24"></span><span class="annot"><span class="hs-comment">{- | Per-fold scores from k-fold cross-validation. @scoreFn train test@ fits on
+the training rows and returns a score on the held-out fold.
+-}</span></span><span>
+</span><span id="line-27"></span><span class="annot"><a href="DataFrame.ModelSelection.html#crossValScore"><span class="hs-identifier hs-type">crossValScore</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-28"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span>
+</span><span id="line-29"></span><span id="crossValScore"><span class="annot"><span class="annottext">crossValScore :: Int
+-&gt; Int
+-&gt; (DataFrame -&gt; DataFrame -&gt; Double)
+-&gt; DataFrame
+-&gt; [Double]
+</span><a href="DataFrame.ModelSelection.html#crossValScore"><span class="hs-identifier hs-var hs-var">crossValScore</span></a></span></span><span> </span><span id="local-6989586621679133314"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133314"><span class="hs-identifier hs-var">folds</span></a></span></span><span> </span><span id="local-6989586621679133315"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133315"><span class="hs-identifier hs-var">seed</span></a></span></span><span> </span><span id="local-6989586621679133316"><span class="annot"><span class="annottext">DataFrame -&gt; DataFrame -&gt; Double
+</span><a href="#local-6989586621679133316"><span class="hs-identifier hs-var">scoreFn</span></a></span></span><span> </span><span id="local-6989586621679133317"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133317"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-30"></span><span>    </span><span class="hs-special">[</span><span> </span><span class="annot"><span class="annottext">DataFrame -&gt; DataFrame -&gt; Double
+</span><a href="#local-6989586621679133316"><span class="hs-identifier hs-var">scoreFn</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[DataFrame] -&gt; DataFrame
+</span><a href="#local-6989586621679133318"><span class="hs-identifier hs-var">combine</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; [DataFrame]
+forall {a}. (Num a, Enum a, Eq a) =&gt; a -&gt; [DataFrame]
+</span><a href="#local-6989586621679133319"><span class="hs-identifier hs-var">others</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133320"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[DataFrame]
+</span><a href="#local-6989586621679133321"><span class="hs-identifier hs-var">fs</span></a></span><span> </span><span class="annot"><span class="annottext">[DataFrame] -&gt; Int -&gt; DataFrame
+forall a. HasCallStack =&gt; [a] -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">!!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133320"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-31"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679133320"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133320"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">[DataFrame] -&gt; Int
+forall a. [a] -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">[DataFrame]
+</span><a href="#local-6989586621679133321"><span class="hs-identifier hs-var">fs</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span>
+</span><span id="line-32"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[DataFrame] -&gt; Bool
+forall a. [a] -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">null</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; [DataFrame]
+forall {a}. (Num a, Enum a, Eq a) =&gt; a -&gt; [DataFrame]
+</span><a href="#local-6989586621679133319"><span class="hs-identifier hs-var">others</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133320"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span>    </span><span class="hs-special">]</span><span>
+</span><span id="line-34"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-35"></span><span>    </span><span id="local-6989586621679133321"><span class="annot"><span class="annottext">fs :: [DataFrame]
+</span><a href="#local-6989586621679133321"><span class="hs-identifier hs-var hs-var">fs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">StdGen -&gt; Int -&gt; DataFrame -&gt; [DataFrame]
+forall g. RandomGen g =&gt; g -&gt; Int -&gt; DataFrame -&gt; [DataFrame]
+</span><span class="hs-identifier hs-var">kFolds</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; StdGen
+</span><span class="hs-identifier hs-var">mkStdGen</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133315"><span class="hs-identifier hs-var">seed</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133314"><span class="hs-identifier hs-var">folds</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133317"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-36"></span><span>    </span><span id="local-6989586621679133319"><span class="annot"><span class="annottext">others :: a -&gt; [DataFrame]
+</span><a href="#local-6989586621679133319"><span class="hs-identifier hs-var hs-var">others</span></a></span></span><span> </span><span id="local-6989586621679133334"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679133334"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133335"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679133336"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679133336"><span class="hs-identifier hs-var">j</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679133335"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133335"><span class="hs-identifier hs-var">f</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[a] -&gt; [DataFrame] -&gt; [(a, DataFrame)]
+forall a b. [a] -&gt; [b] -&gt; [(a, b)]
+</span><span class="hs-identifier hs-var">zip</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">[DataFrame]
+</span><a href="#local-6989586621679133321"><span class="hs-identifier hs-var">fs</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679133336"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679133334"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-37"></span><span>    </span><span id="local-6989586621679133318"><span class="annot"><span class="annottext">combine :: [DataFrame] -&gt; DataFrame
+</span><a href="#local-6989586621679133318"><span class="hs-identifier hs-var hs-var">combine</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(DataFrame -&gt; DataFrame -&gt; DataFrame) -&gt; [DataFrame] -&gt; DataFrame
+forall a. (a -&gt; a -&gt; a) -&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. Foldable t =&gt; (a -&gt; a -&gt; a) -&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">foldr1</span></span><span> </span><span class="annot"><span class="annottext">DataFrame -&gt; DataFrame -&gt; DataFrame
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">(&lt;&gt;)</span></span><span>
+</span><span id="line-38"></span><span>
+</span><span id="line-39"></span><span class="annot"><span class="hs-comment">{- | scikit-learn @cross_val_score@: fit a model on each training fold and score
+its prediction expression against a truth column on the held-out fold.
+
+@fitPredict train@ fits on the training frame and returns the prediction
+expression; @truth@ is the target column. Returns the per-fold metric values.
+
+&gt; crossValidate 5 0 rmse (F.col @Double &quot;target&quot;)
+&gt;   (\tr -&gt; predict (fit defaultLinearConfig (F.col @Double &quot;target&quot;) tr)) df
+-}</span></span><span>
+</span><span id="line-48"></span><span class="annot"><a href="DataFrame.ModelSelection.html#crossValidate"><span class="hs-identifier hs-type">crossValidate</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-49"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-50"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-51"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#Metric"><span class="hs-identifier hs-type">Metric</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-52"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-53"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-54"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-55"></span><span>    </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span>
+</span><span id="line-56"></span><span id="crossValidate"><span class="annot"><span class="annottext">crossValidate :: Int
+-&gt; Int
+-&gt; Metric
+-&gt; Expr Double
+-&gt; (DataFrame -&gt; Expr Double)
+-&gt; DataFrame
+-&gt; [Double]
+</span><a href="DataFrame.ModelSelection.html#crossValidate"><span class="hs-identifier hs-var hs-var">crossValidate</span></a></span></span><span> </span><span id="local-6989586621679133342"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133342"><span class="hs-identifier hs-var">folds</span></a></span></span><span> </span><span id="local-6989586621679133343"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133343"><span class="hs-identifier hs-var">seed</span></a></span></span><span> </span><span id="local-6989586621679133344"><span class="annot"><span class="annottext">Metric
+</span><a href="#local-6989586621679133344"><span class="hs-identifier hs-var">metric</span></a></span></span><span> </span><span id="local-6989586621679133345"><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679133345"><span class="hs-identifier hs-var">truth</span></a></span></span><span> </span><span id="local-6989586621679133346"><span class="annot"><span class="annottext">DataFrame -&gt; Expr Double
+</span><a href="#local-6989586621679133346"><span class="hs-identifier hs-var">fitPredict</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-57"></span><span>    </span><span class="annot"><span class="annottext">Int
+-&gt; Int
+-&gt; (DataFrame -&gt; DataFrame -&gt; Double)
+-&gt; DataFrame
+-&gt; [Double]
+</span><a href="DataFrame.ModelSelection.html#crossValScore"><span class="hs-identifier hs-var">crossValScore</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133342"><span class="hs-identifier hs-var">folds</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133343"><span class="hs-identifier hs-var">seed</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame -&gt; DataFrame -&gt; Double
+</span><a href="#local-6989586621679133347"><span class="hs-identifier hs-var">score</span></a></span><span>
+</span><span id="line-58"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-59"></span><span>    </span><span id="local-6989586621679133347"><span class="annot"><span class="annottext">score :: DataFrame -&gt; DataFrame -&gt; Double
+</span><a href="#local-6989586621679133347"><span class="hs-identifier hs-var hs-var">score</span></a></span></span><span> </span><span id="local-6989586621679133348"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133348"><span class="hs-identifier hs-var">train</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Metric -&gt; Expr Double -&gt; Expr Double -&gt; DataFrame -&gt; Double
+</span><a href="DataFrame.Metrics.html#evaluate"><span class="hs-identifier hs-var">evaluate</span></a></span><span> </span><span class="annot"><span class="annottext">Metric
+</span><a href="#local-6989586621679133344"><span class="hs-identifier hs-var">metric</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DataFrame -&gt; Expr Double
+</span><a href="#local-6989586621679133346"><span class="hs-identifier hs-var">fitPredict</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133348"><span class="hs-identifier hs-var">train</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679133345"><span class="hs-identifier hs-var">truth</span></a></span><span>
+</span><span id="line-60"></span><span>
+</span><span id="line-61"></span><span class="annot"><span class="hs-comment">-- | The outcome of a grid search: the best config, its score, and all results.</span></span><span>
+</span><span id="line-62"></span><span class="hs-keyword">data</span><span> </span><span id="GridSearchResult"><span class="annot"><a href="DataFrame.ModelSelection.html#GridSearchResult"><span class="hs-identifier hs-var">GridSearchResult</span></a></span></span><span> </span><span id="local-6989586621679133262"><span class="annot"><a href="#local-6989586621679133262"><span class="hs-identifier hs-type">c</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="GridSearchResult"><span class="annot"><a href="DataFrame.ModelSelection.html#GridSearchResult"><span class="hs-identifier hs-var">GridSearchResult</span></a></span></span><span>
+</span><span id="line-63"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="gsBest"><span class="annot"><span class="annottext">forall c. GridSearchResult c -&gt; c
+</span><a href="DataFrame.ModelSelection.html#gsBest"><span class="hs-identifier hs-var hs-var">gsBest</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="#local-6989586621679133262"><span class="hs-identifier hs-type">c</span></a></span><span>
+</span><span id="line-64"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="gsBestScore"><span class="annot"><span class="annottext">forall c. GridSearchResult c -&gt; Double
+</span><a href="DataFrame.ModelSelection.html#gsBestScore"><span class="hs-identifier hs-var hs-var">gsBestScore</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-65"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="gsAll"><span class="annot"><span class="annottext">forall c. GridSearchResult c -&gt; [(c, Double)]
+</span><a href="DataFrame.ModelSelection.html#gsAll"><span class="hs-identifier hs-var hs-var">gsAll</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679133262"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">]</span><span>
+</span><span id="line-66"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-67"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679133355"><span id="local-6989586621679133365"><span id="local-6989586621679133369"><span class="annot"><span class="annottext">Int -&gt; GridSearchResult c -&gt; ShowS
+[GridSearchResult c] -&gt; ShowS
+GridSearchResult c -&gt; String
+(Int -&gt; GridSearchResult c -&gt; ShowS)
+-&gt; (GridSearchResult c -&gt; String)
+-&gt; ([GridSearchResult c] -&gt; ShowS)
+-&gt; Show (GridSearchResult c)
+forall c. Show c =&gt; Int -&gt; GridSearchResult c -&gt; ShowS
+forall c. Show c =&gt; [GridSearchResult c] -&gt; ShowS
+forall c. Show c =&gt; GridSearchResult c -&gt; String
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: forall c. Show c =&gt; Int -&gt; GridSearchResult c -&gt; ShowS
+showsPrec :: Int -&gt; GridSearchResult c -&gt; ShowS
+$cshow :: forall c. Show c =&gt; GridSearchResult c -&gt; String
+show :: GridSearchResult c -&gt; String
+$cshowList :: forall c. Show c =&gt; [GridSearchResult c] -&gt; ShowS
+showList :: [GridSearchResult c] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-68"></span><span>
+</span><span id="line-69"></span><span class="annot"><span class="hs-comment">{- | Search configurations by mean cross-validated score, returning the
+maximizer. @scoreFn cfg train test@ fits @cfg@ on @train@ and scores on @test@.
+-}</span></span><span>
+</span><span id="line-72"></span><span id="local-6989586621679133274"><span class="annot"><a href="DataFrame.ModelSelection.html#gridSearch"><span class="hs-identifier hs-type">gridSearch</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-73"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-74"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-75"></span><span>    </span><span class="hs-special">[</span><span class="annot"><a href="#local-6989586621679133274"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-76"></span><span>    </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679133274"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-77"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-78"></span><span>    </span><span class="annot"><a href="DataFrame.ModelSelection.html#GridSearchResult"><span class="hs-identifier hs-type">GridSearchResult</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679133274"><span class="hs-identifier hs-type">c</span></a></span></span><span>
+</span><span id="line-79"></span><span id="gridSearch"><span class="annot"><span class="annottext">gridSearch :: forall c.
+Int
+-&gt; Int
+-&gt; [c]
+-&gt; (c -&gt; DataFrame -&gt; DataFrame -&gt; Double)
+-&gt; DataFrame
+-&gt; GridSearchResult c
+</span><a href="DataFrame.ModelSelection.html#gridSearch"><span class="hs-identifier hs-var hs-var">gridSearch</span></a></span></span><span> </span><span id="local-6989586621679133374"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133374"><span class="hs-identifier hs-var">folds</span></a></span></span><span> </span><span id="local-6989586621679133375"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133375"><span class="hs-identifier hs-var">seed</span></a></span></span><span> </span><span id="local-6989586621679133376"><span class="annot"><span class="annottext">[c]
+</span><a href="#local-6989586621679133376"><span class="hs-identifier hs-var">configs</span></a></span></span><span> </span><span id="local-6989586621679133377"><span class="annot"><span class="annottext">c -&gt; DataFrame -&gt; DataFrame -&gt; Double
+</span><a href="#local-6989586621679133377"><span class="hs-identifier hs-var">scoreFn</span></a></span></span><span> </span><span id="local-6989586621679133378"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133378"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-80"></span><span>    </span><span class="annot"><span class="annottext">c -&gt; Double -&gt; [(c, Double)] -&gt; GridSearchResult c
+forall c. c -&gt; Double -&gt; [(c, Double)] -&gt; GridSearchResult c
+</span><a href="DataFrame.ModelSelection.html#GridSearchResult"><span class="hs-identifier hs-var">GridSearchResult</span></a></span><span> </span><span class="annot"><span class="annottext">c
+</span><a href="#local-6989586621679133379"><span class="hs-identifier hs-var">bestC</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679133380"><span class="hs-identifier hs-var">bestS</span></a></span><span> </span><span class="annot"><span class="annottext">[(c, Double)]
+</span><a href="#local-6989586621679133381"><span class="hs-identifier hs-var">scored</span></a></span><span>
+</span><span id="line-81"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-82"></span><span>    </span><span id="local-6989586621679133381"><span class="annot"><span class="annottext">scored :: [(c, Double)]
+</span><a href="#local-6989586621679133381"><span class="hs-identifier hs-var hs-var">scored</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">c
+</span><a href="#local-6989586621679133385"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; Double
+forall {t :: * -&gt; *} {a}. (Foldable t, Fractional a) =&gt; t a -&gt; a
+</span><a href="#local-6989586621679133386"><span class="hs-identifier hs-var">mean</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+-&gt; Int
+-&gt; (DataFrame -&gt; DataFrame -&gt; Double)
+-&gt; DataFrame
+-&gt; [Double]
+</span><a href="DataFrame.ModelSelection.html#crossValScore"><span class="hs-identifier hs-var">crossValScore</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133374"><span class="hs-identifier hs-var">folds</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133375"><span class="hs-identifier hs-var">seed</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">c -&gt; DataFrame -&gt; DataFrame -&gt; Double
+</span><a href="#local-6989586621679133377"><span class="hs-identifier hs-var">scoreFn</span></a></span><span> </span><span class="annot"><span class="annottext">c
+</span><a href="#local-6989586621679133385"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133378"><span class="hs-identifier hs-var">df</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679133385"><span class="annot"><span class="annottext">c
+</span><a href="#local-6989586621679133385"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[c]
+</span><a href="#local-6989586621679133376"><span class="hs-identifier hs-var">configs</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-83"></span><span>    </span><span class="hs-special">(</span><span id="local-6989586621679133379"><span class="annot"><span class="annottext">c
+</span><a href="#local-6989586621679133379"><span class="hs-identifier hs-var">bestC</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679133380"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679133380"><span class="hs-identifier hs-var">bestS</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">((c, Double) -&gt; (c, Double) -&gt; Ordering)
+-&gt; [(c, Double)] -&gt; (c, Double)
+forall (t :: * -&gt; *) a.
+Foldable t =&gt;
+(a -&gt; a -&gt; Ordering) -&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">maximumBy</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((c, Double) -&gt; Double) -&gt; (c, Double) -&gt; (c, Double) -&gt; Ordering
+forall a b. Ord a =&gt; (b -&gt; a) -&gt; b -&gt; b -&gt; Ordering
+</span><span class="hs-identifier hs-var">comparing</span></span><span> </span><span class="annot"><span class="annottext">(c, Double) -&gt; Double
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(c, Double)]
+</span><a href="#local-6989586621679133381"><span class="hs-identifier hs-var">scored</span></a></span><span>
+</span><span id="line-84"></span><span>    </span><span id="local-6989586621679133386"><span class="annot"><span class="annottext">mean :: t a -&gt; a
+</span><a href="#local-6989586621679133386"><span class="hs-identifier hs-var hs-var">mean</span></a></span></span><span> </span><span id="local-6989586621679133408"><span class="annot"><span class="annottext">t a
+</span><a href="#local-6989586621679133408"><span class="hs-identifier hs-var">xs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">t a -&gt; Bool
+forall a. t a -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">null</span></span><span> </span><span class="annot"><span class="annottext">t a
+</span><a href="#local-6989586621679133408"><span class="hs-identifier hs-var">xs</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="hs-glyph">-</span><span class="hs-special">(</span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">t a -&gt; a
+forall a. Num a =&gt; t a -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="annot"><span class="annottext">t a
+</span><a href="#local-6989586621679133408"><span class="hs-identifier hs-var">xs</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; a
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">t a -&gt; Int
+forall a. t a -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">t a
+</span><a href="#local-6989586621679133408"><span class="hs-identifier hs-var">xs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-85"></span></pre></body></html>

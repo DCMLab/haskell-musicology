@@ -1,0 +1,1021 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE Strict #-}</span><span>
+</span><span id="line-2"></span><span>
+</span><span id="line-3"></span><span class="annot"><span class="hs-comment">{- |
+Module      : Granite.Scale
+Copyright   : (c) 2025
+License     : MIT
+Maintainer  : mschavinda@gmail.com
+
+Scale training: turn a declarative 'Scale' into a 'TrainedScale' that
+projects data values onto [0,1] and generates round-number ticks.
+-}</span></span><span>
+</span><span id="line-12"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="Granite.Scale.html"><span class="hs-identifier">Granite.Scale</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier">TrainedScale</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="Granite.Scale.html#train"><span class="hs-identifier">train</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="Granite.Scale.html#niceTicks"><span class="hs-identifier">niceTicks</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="Granite.Scale.html#niceNum"><span class="hs-identifier">niceNum</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-18"></span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Text</span></span><span class="hs-special">)</span><span>
+</span><span id="line-20"></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Granite.Format.html"><span class="hs-identifier">Granite.Format</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Granite.Format.html#Formatter"><span class="hs-identifier">Formatter</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Granite.Format.html#runFormatter"><span class="hs-identifier">runFormatter</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Granite.Internal.Util.html"><span class="hs-identifier">Granite.Internal.Util</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Granite.Internal.Util.html#eps"><span class="hs-identifier">eps</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Granite.Spec.html"><span class="hs-identifier">Granite.Spec</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-24"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#BreaksSpec"><span class="hs-identifier">BreaksSpec</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-25"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#Expand"><span class="hs-identifier">Expand</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-26"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#LogBase"><span class="hs-identifier">LogBase</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-27"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#Scale"><span class="hs-identifier">Scale</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-28"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#ScaleOpts"><span class="hs-identifier">ScaleOpts</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-29"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-30"></span><span>
+</span><span id="line-31"></span><span class="hs-keyword">data</span><span> </span><span id="TrainedScale"><span class="annot"><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-var">TrainedScale</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="TrainedScale"><span class="annot"><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-var">TrainedScale</span></a></span></span><span>
+</span><span id="line-32"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="tsDomain"><span class="annot"><span class="annottext">TrainedScale -&gt; (Double, Double)
+</span><a href="Granite.Scale.html#tsDomain"><span class="hs-identifier hs-var hs-var">tsDomain</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="tsProject"><span class="annot"><span class="annottext">TrainedScale -&gt; Double -&gt; Double
+</span><a href="Granite.Scale.html#tsProject"><span class="hs-identifier hs-var hs-var">tsProject</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-34"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="tsUnproject"><span class="annot"><span class="annottext">TrainedScale -&gt; Double -&gt; Double
+</span><a href="Granite.Scale.html#tsUnproject"><span class="hs-identifier hs-var hs-var">tsUnproject</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-35"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="tsBreaks"><span class="annot"><span class="annottext">TrainedScale -&gt; [Double]
+</span><a href="Granite.Scale.html#tsBreaks"><span class="hs-identifier hs-var hs-var">tsBreaks</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span>
+</span><span id="line-36"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="tsLabels"><span class="annot"><span class="annottext">TrainedScale -&gt; [Text]
+</span><a href="Granite.Scale.html#tsLabels"><span class="hs-identifier hs-var hs-var">tsLabels</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Text</span></span><span class="hs-special">]</span><span>
+</span><span id="line-37"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-38"></span><span>
+</span><span id="line-39"></span><span class="annot"><a href="Granite.Scale.html#train"><span class="hs-identifier hs-type">train</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Spec.html#Scale"><span class="hs-identifier hs-type">Scale</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-type">TrainedScale</span></a></span><span>
+</span><span id="line-40"></span><span id="train"><span class="annot"><span class="annottext">train :: Scale -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#train"><span class="hs-identifier hs-var hs-var">train</span></a></span></span><span> </span><span id="local-6989586621679129331"><span class="annot"><span class="annottext">Scale
+</span><a href="#local-6989586621679129331"><span class="hs-identifier hs-var">scale</span></a></span></span><span> </span><span id="local-6989586621679129332"><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129332"><span class="hs-identifier hs-var">dataRange</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Scale
+</span><a href="#local-6989586621679129331"><span class="hs-identifier hs-var">scale</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-41"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#SLinear"><span class="hs-identifier hs-type">SLinear</span></a></span><span> </span><span id="local-6989586621679129334"><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129334"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ScaleOpts -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainLinear"><span class="hs-identifier hs-var">trainLinear</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129334"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129332"><span class="hs-identifier hs-var">dataRange</span></a></span><span>
+</span><span id="line-42"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#SLog"><span class="hs-identifier hs-type">SLog</span></a></span><span> </span><span id="local-6989586621679129337"><span class="annot"><span class="annottext">LogBase
+</span><a href="#local-6989586621679129337"><span class="hs-identifier hs-var">base</span></a></span></span><span> </span><span id="local-6989586621679129338"><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129338"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">LogBase -&gt; ScaleOpts -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainLog"><span class="hs-identifier hs-var">trainLog</span></a></span><span> </span><span class="annot"><span class="annottext">LogBase
+</span><a href="#local-6989586621679129337"><span class="hs-identifier hs-var">base</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129338"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129332"><span class="hs-identifier hs-var">dataRange</span></a></span><span>
+</span><span id="line-43"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#SSqrt"><span class="hs-identifier hs-type">SSqrt</span></a></span><span> </span><span id="local-6989586621679129341"><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129341"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ScaleOpts -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainSqrt"><span class="hs-identifier hs-var">trainSqrt</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129341"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129332"><span class="hs-identifier hs-var">dataRange</span></a></span><span>
+</span><span id="line-44"></span><span>    </span><span class="annot"><span class="annottext">Scale
+</span><a href="Granite.Spec.html#SIdentity"><span class="hs-identifier hs-var">SIdentity</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainIdentity"><span class="hs-identifier hs-var">trainIdentity</span></a></span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129332"><span class="hs-identifier hs-var">dataRange</span></a></span><span>
+</span><span id="line-45"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#SReverse"><span class="hs-identifier hs-type">SReverse</span></a></span><span> </span><span id="local-6989586621679129346"><span class="annot"><span class="annottext">Scale
+</span><a href="#local-6989586621679129346"><span class="hs-identifier hs-var">inner</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">TrainedScale -&gt; TrainedScale
+</span><a href="Granite.Scale.html#reverseScale"><span class="hs-identifier hs-var">reverseScale</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Scale -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#train"><span class="hs-identifier hs-var">train</span></a></span><span> </span><span class="annot"><span class="annottext">Scale
+</span><a href="#local-6989586621679129346"><span class="hs-identifier hs-var">inner</span></a></span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129332"><span class="hs-identifier hs-var">dataRange</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-46"></span><span>    </span><span class="annot"><span class="annottext">Scale
+</span><a href="Granite.Spec.html#SDiscrete"><span class="hs-identifier hs-var">SDiscrete</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ScaleOpts -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainLinear"><span class="hs-identifier hs-var">trainLinear</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">BreaksSpec -&gt; ScaleOpts
+</span><a href="Granite.Scale.html#defaultOpts"><span class="hs-identifier hs-var">defaultOpts</span></a></span><span> </span><span class="annot"><span class="annottext">BreaksSpec
+</span><a href="Granite.Spec.html#BreaksNice"><span class="hs-identifier hs-var">BreaksNice</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129332"><span class="hs-identifier hs-var">dataRange</span></a></span><span>
+</span><span id="line-47"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#SColorContinuous"><span class="hs-identifier hs-type">SColorContinuous</span></a></span><span> </span><span class="annot"><span class="annottext">[ColorSpec]
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ScaleOpts -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainLinear"><span class="hs-identifier hs-var">trainLinear</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">BreaksSpec -&gt; ScaleOpts
+</span><a href="Granite.Scale.html#defaultOpts"><span class="hs-identifier hs-var">defaultOpts</span></a></span><span> </span><span class="annot"><span class="annottext">BreaksSpec
+</span><a href="Granite.Spec.html#BreaksNice"><span class="hs-identifier hs-var">BreaksNice</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129332"><span class="hs-identifier hs-var">dataRange</span></a></span><span>
+</span><span id="line-48"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#SColorDiscrete"><span class="hs-identifier hs-type">SColorDiscrete</span></a></span><span> </span><span class="annot"><span class="annottext">[ColorSpec]
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ScaleOpts -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainLinear"><span class="hs-identifier hs-var">trainLinear</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">BreaksSpec -&gt; ScaleOpts
+</span><a href="Granite.Scale.html#defaultOpts"><span class="hs-identifier hs-var">defaultOpts</span></a></span><span> </span><span class="annot"><span class="annottext">BreaksSpec
+</span><a href="Granite.Spec.html#BreaksNice"><span class="hs-identifier hs-var">BreaksNice</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129332"><span class="hs-identifier hs-var">dataRange</span></a></span><span>
+</span><span id="line-49"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#SColorManual"><span class="hs-identifier hs-type">SColorManual</span></a></span><span> </span><span class="annot"><span class="annottext">[(Text, ColorSpec)]
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ScaleOpts -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainLinear"><span class="hs-identifier hs-var">trainLinear</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">BreaksSpec -&gt; ScaleOpts
+</span><a href="Granite.Scale.html#defaultOpts"><span class="hs-identifier hs-var">defaultOpts</span></a></span><span> </span><span class="annot"><span class="annottext">BreaksSpec
+</span><a href="Granite.Spec.html#BreaksNice"><span class="hs-identifier hs-var">BreaksNice</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129332"><span class="hs-identifier hs-var">dataRange</span></a></span><span>
+</span><span id="line-50"></span><span>
+</span><span id="line-51"></span><span class="annot"><a href="Granite.Scale.html#defaultOpts"><span class="hs-identifier hs-type">defaultOpts</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Spec.html#BreaksSpec"><span class="hs-identifier hs-type">BreaksSpec</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Spec.html#ScaleOpts"><span class="hs-identifier hs-type">ScaleOpts</span></a></span><span>
+</span><span id="line-52"></span><span id="defaultOpts"><span class="annot"><span class="annottext">defaultOpts :: BreaksSpec -&gt; ScaleOpts
+</span><a href="Granite.Scale.html#defaultOpts"><span class="hs-identifier hs-var hs-var">defaultOpts</span></a></span></span><span> </span><span id="local-6989586621679129354"><span class="annot"><span class="annottext">BreaksSpec
+</span><a href="#local-6989586621679129354"><span class="hs-identifier hs-var">brk</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-53"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#ScaleOpts"><span class="hs-identifier hs-type">ScaleOpts</span></a></span><span>
+</span><span id="line-54"></span><span>        </span><span class="hs-special">{</span><span> </span><span class="annot"><span class="annottext">scaleDomain :: Maybe (Double, Double)
+</span><a href="Granite.Spec.html#scaleDomain"><span class="hs-identifier hs-var">scaleDomain</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Double, Double)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-55"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scaleBreaks :: BreaksSpec
+</span><a href="Granite.Spec.html#scaleBreaks"><span class="hs-identifier hs-var">scaleBreaks</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">BreaksSpec
+</span><a href="#local-6989586621679129354"><span class="hs-identifier hs-var">brk</span></a></span><span>
+</span><span id="line-56"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scaleLabels :: Formatter
+</span><a href="Granite.Spec.html#scaleLabels"><span class="hs-identifier hs-var">scaleLabels</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Formatter
+</span><a href="Granite.Format.html#FormatDefault"><span class="hs-identifier hs-var">FormatDefault</span></a></span><span>
+</span><span id="line-57"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scaleExpand :: Expand
+</span><a href="Granite.Spec.html#scaleExpand"><span class="hs-identifier hs-var">scaleExpand</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Expand
+</span><a href="Granite.Spec.html#Expand"><span class="hs-identifier hs-var">Expand</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0.05</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-58"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scaleClip :: Bool
+</span><a href="Granite.Spec.html#scaleClip"><span class="hs-identifier hs-var">scaleClip</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">False</span></span><span>
+</span><span id="line-59"></span><span>        </span><span class="hs-special">}</span><span>
+</span><span id="line-60"></span><span>
+</span><span id="line-61"></span><span class="annot"><a href="Granite.Scale.html#trainLinear"><span class="hs-identifier hs-type">trainLinear</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Spec.html#ScaleOpts"><span class="hs-identifier hs-type">ScaleOpts</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-type">TrainedScale</span></a></span><span>
+</span><span id="line-62"></span><span id="trainLinear"><span class="annot"><span class="annottext">trainLinear :: ScaleOpts -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainLinear"><span class="hs-identifier hs-var hs-var">trainLinear</span></a></span></span><span> </span><span id="local-6989586621679129363"><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129363"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span id="local-6989586621679129364"><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129364"><span class="hs-identifier hs-var">dataRange</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-63"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129365"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129365"><span class="hs-identifier hs-var">lo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129366"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129366"><span class="hs-identifier hs-var">hi</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expand -&gt; (Double, Double) -&gt; (Double, Double)
+</span><a href="Granite.Scale.html#expandRange"><span class="hs-identifier hs-var">expandRange</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ScaleOpts -&gt; Expand
+</span><a href="Granite.Spec.html#scaleExpand"><span class="hs-identifier hs-var">scaleExpand</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129363"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Double, Double) -&gt; (Double, Double) -&gt; (Double, Double)
+</span><a href="Granite.Scale.html#overrideRange"><span class="hs-identifier hs-var">overrideRange</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ScaleOpts -&gt; Maybe (Double, Double)
+</span><a href="Granite.Spec.html#scaleDomain"><span class="hs-identifier hs-var">scaleDomain</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129363"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129364"><span class="hs-identifier hs-var">dataRange</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-64"></span><span>        </span><span id="local-6989586621679129371"><span class="annot"><span class="annottext">span_ :: Double
+</span><a href="#local-6989586621679129371"><span class="hs-identifier hs-var hs-var">span_</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129366"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129365"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="Granite.Internal.Util.html#eps"><span class="hs-identifier hs-var">eps</span></a></span><span>
+</span><span id="line-65"></span><span>        </span><span id="local-6989586621679129375"><span class="annot"><span class="annottext">project :: Double -&gt; Double
+</span><a href="#local-6989586621679129375"><span class="hs-identifier hs-var hs-var">project</span></a></span></span><span> </span><span id="local-6989586621679129376"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129376"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129376"><span class="hs-identifier hs-var">v</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129365"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129371"><span class="hs-identifier hs-var">span_</span></a></span><span>
+</span><span id="line-66"></span><span>        </span><span id="local-6989586621679129380"><span class="annot"><span class="annottext">unproject :: Double -&gt; Double
+</span><a href="#local-6989586621679129380"><span class="hs-identifier hs-var hs-var">unproject</span></a></span></span><span> </span><span id="local-6989586621679129381"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129381"><span class="hs-identifier hs-var">t</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129365"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129381"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129371"><span class="hs-identifier hs-var">span_</span></a></span><span>
+</span><span id="line-67"></span><span>        </span><span id="local-6989586621679129383"><span class="annot"><span class="annottext">breaks :: [Double]
+</span><a href="#local-6989586621679129383"><span class="hs-identifier hs-var hs-var">breaks</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">BreaksSpec -&gt; (Double, Double) -&gt; [Double]
+</span><a href="Granite.Scale.html#chooseBreaks"><span class="hs-identifier hs-var">chooseBreaks</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ScaleOpts -&gt; BreaksSpec
+</span><a href="Granite.Spec.html#scaleBreaks"><span class="hs-identifier hs-var">scaleBreaks</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129363"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129365"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129366"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-68"></span><span>        </span><span id="local-6989586621679129385"><span class="annot"><span class="annottext">labels :: [Text]
+</span><a href="#local-6989586621679129385"><span class="hs-identifier hs-var hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Text) -&gt; [Double] -&gt; [Text]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Formatter -&gt; Double -&gt; Text
+</span><a href="Granite.Format.html#runFormatter"><span class="hs-identifier hs-var">runFormatter</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ScaleOpts -&gt; Formatter
+</span><a href="Granite.Spec.html#scaleLabels"><span class="hs-identifier hs-var">scaleLabels</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129363"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129383"><span class="hs-identifier hs-var">breaks</span></a></span><span>
+</span><span id="line-69"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+-&gt; (Double -&gt; Double)
+-&gt; (Double -&gt; Double)
+-&gt; [Double]
+-&gt; [Text]
+-&gt; TrainedScale
+</span><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-var">TrainedScale</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129365"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129366"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+</span><a href="#local-6989586621679129375"><span class="hs-identifier hs-var">project</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+</span><a href="#local-6989586621679129380"><span class="hs-identifier hs-var">unproject</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129383"><span class="hs-identifier hs-var">breaks</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679129385"><span class="hs-identifier hs-var">labels</span></a></span><span>
+</span><span id="line-70"></span><span>
+</span><span id="line-71"></span><span class="annot"><span class="hs-comment">{- | Log scales need a strictly positive domain. When the data range
+contains zero or negatives we fall back to a window 3 decades below
+the data max (or [1, 10] if neither bound is positive).
+-}</span></span><span>
+</span><span id="line-75"></span><span class="annot"><a href="Granite.Scale.html#trainLog"><span class="hs-identifier hs-type">trainLog</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Spec.html#LogBase"><span class="hs-identifier hs-type">LogBase</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Spec.html#ScaleOpts"><span class="hs-identifier hs-type">ScaleOpts</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-type">TrainedScale</span></a></span><span>
+</span><span id="line-76"></span><span id="trainLog"><span class="annot"><span class="annottext">trainLog :: LogBase -&gt; ScaleOpts -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainLog"><span class="hs-identifier hs-var hs-var">trainLog</span></a></span></span><span> </span><span id="local-6989586621679129386"><span class="annot"><span class="annottext">LogBase
+</span><a href="#local-6989586621679129386"><span class="hs-identifier hs-var">base</span></a></span></span><span> </span><span id="local-6989586621679129387"><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129387"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129388"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129388"><span class="hs-identifier hs-var">dlo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129389"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129389"><span class="hs-identifier hs-var">dhi</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-77"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129397"><span class="annot"><span class="annottext">safeLo :: Double
+</span><a href="#local-6989586621679129397"><span class="hs-identifier hs-var hs-var">safeLo</span></a></span></span><span>
+</span><span id="line-78"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129388"><span class="hs-identifier hs-var">dlo</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129388"><span class="hs-identifier hs-var">dlo</span></a></span><span>
+</span><span id="line-79"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129389"><span class="hs-identifier hs-var">dhi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129389"><span class="hs-identifier hs-var">dhi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1000</span></span><span>
+</span><span id="line-80"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-81"></span><span>        </span><span id="local-6989586621679129402"><span class="annot"><span class="annottext">safeHi :: Double
+</span><a href="#local-6989586621679129402"><span class="hs-identifier hs-var hs-var">safeHi</span></a></span></span><span>
+</span><span id="line-82"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129389"><span class="hs-identifier hs-var">dhi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129397"><span class="hs-identifier hs-var">safeLo</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129389"><span class="hs-identifier hs-var">dhi</span></a></span><span>
+</span><span id="line-83"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129397"><span class="hs-identifier hs-var">safeLo</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">10</span></span><span>
+</span><span id="line-84"></span><span>        </span><span class="hs-special">(</span><span id="local-6989586621679129403"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129403"><span class="hs-identifier hs-var">lo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129404"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129404"><span class="hs-identifier hs-var">hi</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-85"></span><span>            </span><span class="annot"><span class="annottext">Expand -&gt; (Double, Double) -&gt; (Double, Double)
+</span><a href="Granite.Scale.html#expandLog"><span class="hs-identifier hs-var">expandLog</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ScaleOpts -&gt; Expand
+</span><a href="Granite.Spec.html#scaleExpand"><span class="hs-identifier hs-var">scaleExpand</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129387"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Double, Double) -&gt; (Double, Double) -&gt; (Double, Double)
+</span><a href="Granite.Scale.html#overrideRange"><span class="hs-identifier hs-var">overrideRange</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ScaleOpts -&gt; Maybe (Double, Double)
+</span><a href="Granite.Spec.html#scaleDomain"><span class="hs-identifier hs-var">scaleDomain</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129387"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129397"><span class="hs-identifier hs-var">safeLo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129402"><span class="hs-identifier hs-var">safeHi</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-86"></span><span>        </span><span id="local-6989586621679129406"><span class="annot"><span class="annottext">b :: Double
+</span><a href="#local-6989586621679129406"><span class="hs-identifier hs-var hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">LogBase -&gt; Double
+</span><a href="Granite.Scale.html#logBaseConst"><span class="hs-identifier hs-var">logBaseConst</span></a></span><span> </span><span class="annot"><span class="annottext">LogBase
+</span><a href="#local-6989586621679129386"><span class="hs-identifier hs-var">base</span></a></span><span>
+</span><span id="line-87"></span><span>        </span><span id="local-6989586621679129409"><span class="annot"><span class="annottext">ll :: Double
+</span><a href="#local-6989586621679129409"><span class="hs-identifier hs-var hs-var">ll</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">logBase</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129406"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129403"><span class="hs-identifier hs-var">lo</span></a></span><span>
+</span><span id="line-88"></span><span>        </span><span id="local-6989586621679129412"><span class="annot"><span class="annottext">lh :: Double
+</span><a href="#local-6989586621679129412"><span class="hs-identifier hs-var hs-var">lh</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">logBase</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129406"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129404"><span class="hs-identifier hs-var">hi</span></a></span><span>
+</span><span id="line-89"></span><span>        </span><span id="local-6989586621679129415"><span class="annot"><span class="annottext">span_ :: Double
+</span><a href="#local-6989586621679129415"><span class="hs-identifier hs-var hs-var">span_</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129412"><span class="hs-identifier hs-var">lh</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129409"><span class="hs-identifier hs-var">ll</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="Granite.Internal.Util.html#eps"><span class="hs-identifier hs-var">eps</span></a></span><span>
+</span><span id="line-90"></span><span>        </span><span id="local-6989586621679129420"><span class="annot"><span class="annottext">project :: Double -&gt; Double
+</span><a href="#local-6989586621679129420"><span class="hs-identifier hs-var hs-var">project</span></a></span></span><span> </span><span id="local-6989586621679129421"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129421"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">logBase</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129406"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129397"><span class="hs-identifier hs-var">safeLo</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129421"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129409"><span class="hs-identifier hs-var">ll</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129415"><span class="hs-identifier hs-var">span_</span></a></span><span>
+</span><span id="line-91"></span><span>        </span><span id="local-6989586621679129426"><span class="annot"><span class="annottext">unproject :: Double -&gt; Double
+</span><a href="#local-6989586621679129426"><span class="hs-identifier hs-var hs-var">unproject</span></a></span></span><span> </span><span id="local-6989586621679129427"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129427"><span class="hs-identifier hs-var">t</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129406"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">**</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129409"><span class="hs-identifier hs-var">ll</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129427"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129415"><span class="hs-identifier hs-var">span_</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-92"></span><span>        </span><span id="local-6989586621679129429"><span class="annot"><span class="annottext">breaks :: [Double]
+</span><a href="#local-6989586621679129429"><span class="hs-identifier hs-var hs-var">breaks</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ScaleOpts -&gt; BreaksSpec
+</span><a href="Granite.Spec.html#scaleBreaks"><span class="hs-identifier hs-var">scaleBreaks</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129387"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-93"></span><span>            </span><span class="annot"><a href="Granite.Spec.html#BreaksAt"><span class="hs-identifier hs-type">BreaksAt</span></a></span><span> </span><span id="local-6989586621679129431"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129431"><span class="hs-identifier hs-var">xs</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129431"><span class="hs-identifier hs-var">xs</span></a></span><span>
+</span><span id="line-94"></span><span>            </span><span class="annot"><a href="Granite.Spec.html#BreaksCount"><span class="hs-identifier hs-type">BreaksCount</span></a></span><span> </span><span id="local-6989586621679129433"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129433"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double -&gt; Int -&gt; [Double]
+</span><a href="Granite.Scale.html#sampleLogBreaks"><span class="hs-identifier hs-var">sampleLogBreaks</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129406"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129403"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129404"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129433"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-95"></span><span>            </span><span class="annot"><span class="annottext">BreaksSpec
+</span><a href="Granite.Spec.html#BreaksNice"><span class="hs-identifier hs-var">BreaksNice</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double -&gt; [Double]
+</span><a href="Granite.Scale.html#integerPowers"><span class="hs-identifier hs-var">integerPowers</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129406"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129403"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129404"><span class="hs-identifier hs-var">hi</span></a></span><span>
+</span><span id="line-96"></span><span>        </span><span id="local-6989586621679129436"><span class="annot"><span class="annottext">labels :: [Text]
+</span><a href="#local-6989586621679129436"><span class="hs-identifier hs-var hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Text) -&gt; [Double] -&gt; [Text]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Formatter -&gt; Double -&gt; Text
+</span><a href="Granite.Format.html#runFormatter"><span class="hs-identifier hs-var">runFormatter</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ScaleOpts -&gt; Formatter
+</span><a href="Granite.Spec.html#scaleLabels"><span class="hs-identifier hs-var">scaleLabels</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129387"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129429"><span class="hs-identifier hs-var">breaks</span></a></span><span>
+</span><span id="line-97"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+-&gt; (Double -&gt; Double)
+-&gt; (Double -&gt; Double)
+-&gt; [Double]
+-&gt; [Text]
+-&gt; TrainedScale
+</span><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-var">TrainedScale</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129403"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129404"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+</span><a href="#local-6989586621679129420"><span class="hs-identifier hs-var">project</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+</span><a href="#local-6989586621679129426"><span class="hs-identifier hs-var">unproject</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129429"><span class="hs-identifier hs-var">breaks</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679129436"><span class="hs-identifier hs-var">labels</span></a></span><span>
+</span><span id="line-98"></span><span>
+</span><span id="line-99"></span><span class="annot"><a href="Granite.Scale.html#logBaseConst"><span class="hs-identifier hs-type">logBaseConst</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Spec.html#LogBase"><span class="hs-identifier hs-type">LogBase</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-100"></span><span id="logBaseConst"><span class="annot"><span class="annottext">logBaseConst :: LogBase -&gt; Double
+</span><a href="Granite.Scale.html#logBaseConst"><span class="hs-identifier hs-var hs-var">logBaseConst</span></a></span></span><span> </span><span class="annot"><span class="annottext">LogBase
+</span><a href="Granite.Spec.html#Base2"><span class="hs-identifier hs-var">Base2</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span>
+</span><span id="line-101"></span><span class="annot"><a href="Granite.Scale.html#logBaseConst"><span class="hs-identifier hs-var">logBaseConst</span></a></span><span> </span><span class="annot"><span class="annottext">LogBase
+</span><a href="Granite.Spec.html#BaseE"><span class="hs-identifier hs-var">BaseE</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">exp</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-102"></span><span class="annot"><a href="Granite.Scale.html#logBaseConst"><span class="hs-identifier hs-var">logBaseConst</span></a></span><span> </span><span class="annot"><span class="annottext">LogBase
+</span><a href="Granite.Spec.html#Base10"><span class="hs-identifier hs-var">Base10</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">10</span></span><span>
+</span><span id="line-103"></span><span>
+</span><span id="line-104"></span><span class="annot"><a href="Granite.Scale.html#integerPowers"><span class="hs-identifier hs-type">integerPowers</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span>
+</span><span id="line-105"></span><span id="integerPowers"><span class="annot"><span class="annottext">integerPowers :: Double -&gt; Double -&gt; Double -&gt; [Double]
+</span><a href="Granite.Scale.html#integerPowers"><span class="hs-identifier hs-var hs-var">integerPowers</span></a></span></span><span> </span><span id="local-6989586621679129441"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129441"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span id="local-6989586621679129442"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129442"><span class="hs-identifier hs-var">lo</span></a></span></span><span> </span><span id="local-6989586621679129443"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129443"><span class="hs-identifier hs-var">hi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-106"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129448"><span class="annot"><span class="annottext">kLo :: Int
+</span><a href="#local-6989586621679129448"><span class="hs-identifier hs-var hs-var">kLo</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Int
+forall b. Integral b =&gt; Double -&gt; b
+forall a b. (RealFrac a, Integral b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">floor</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">logBase</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129441"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129442"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-107"></span><span>        </span><span id="local-6989586621679129453"><span class="annot"><span class="annottext">kHi :: Int
+</span><a href="#local-6989586621679129453"><span class="hs-identifier hs-var hs-var">kHi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Int
+forall b. Integral b =&gt; Double -&gt; b
+forall a b. (RealFrac a, Integral b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">ceiling</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">logBase</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129441"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129443"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-108"></span><span>        </span><span id="local-6989586621679129458"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679129458"><span class="hs-identifier hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129453"><span class="hs-identifier hs-var">kHi</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129448"><span class="hs-identifier hs-var">kLo</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-109"></span><span>        </span><span id="local-6989586621679129460"><span class="annot"><span class="annottext">maxTicks :: Int
+</span><a href="#local-6989586621679129460"><span class="hs-identifier hs-var hs-var">maxTicks</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">10</span></span><span>
+</span><span id="line-110"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129458"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129460"><span class="hs-identifier hs-var">maxTicks</span></a></span><span>
+</span><span id="line-111"></span><span>            </span><span class="hs-keyword">then</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129441"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">**</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129462"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679129462"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129462"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129448"><span class="hs-identifier hs-var">kLo</span></a></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129453"><span class="hs-identifier hs-var">kHi</span></a></span><span class="hs-special">]</span><span class="hs-special">]</span><span>
+</span><span id="line-112"></span><span>            </span><span class="hs-keyword">else</span><span>
+</span><span id="line-113"></span><span>                </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129467"><span class="annot"><span class="annottext">stride :: Int
+</span><a href="#local-6989586621679129467"><span class="hs-identifier hs-var hs-var">stride</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129458"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129460"><span class="hs-identifier hs-var">maxTicks</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Integral a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">`div`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129460"><span class="hs-identifier hs-var">maxTicks</span></a></span><span>
+</span><span id="line-114"></span><span>                 </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129441"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">**</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129469"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679129469"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129469"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129448"><span class="hs-identifier hs-var">kLo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129448"><span class="hs-identifier hs-var">kLo</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129467"><span class="hs-identifier hs-var">stride</span></a></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129453"><span class="hs-identifier hs-var">kHi</span></a></span><span class="hs-special">]</span><span class="hs-special">]</span><span>
+</span><span id="line-115"></span><span>
+</span><span id="line-116"></span><span class="annot"><a href="Granite.Scale.html#sampleLogBreaks"><span class="hs-identifier hs-type">sampleLogBreaks</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span>
+</span><span id="line-117"></span><span id="sampleLogBreaks"><span class="annot"><span class="annottext">sampleLogBreaks :: Double -&gt; Double -&gt; Double -&gt; Int -&gt; [Double]
+</span><a href="Granite.Scale.html#sampleLogBreaks"><span class="hs-identifier hs-var hs-var">sampleLogBreaks</span></a></span></span><span> </span><span id="local-6989586621679129470"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129470"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span id="local-6989586621679129471"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129471"><span class="hs-identifier hs-var">lo</span></a></span></span><span> </span><span id="local-6989586621679129472"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129472"><span class="hs-identifier hs-var">hi</span></a></span></span><span> </span><span id="local-6989586621679129473"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129473"><span class="hs-identifier hs-var">n</span></a></span></span><span>
+</span><span id="line-118"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129473"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129471"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129472"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-119"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-120"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129476"><span class="annot"><span class="annottext">ll :: Double
+</span><a href="#local-6989586621679129476"><span class="hs-identifier hs-var hs-var">ll</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">logBase</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129470"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129471"><span class="hs-identifier hs-var">lo</span></a></span><span>
+</span><span id="line-121"></span><span>            </span><span id="local-6989586621679129478"><span class="annot"><span class="annottext">lh :: Double
+</span><a href="#local-6989586621679129478"><span class="hs-identifier hs-var hs-var">lh</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">logBase</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129470"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129472"><span class="hs-identifier hs-var">hi</span></a></span><span>
+</span><span id="line-122"></span><span>            </span><span id="local-6989586621679129485"><span class="annot"><span class="annottext">step :: Double
+</span><a href="#local-6989586621679129485"><span class="hs-identifier hs-var hs-var">step</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129478"><span class="hs-identifier hs-var">lh</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129476"><span class="hs-identifier hs-var">ll</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129473"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-123"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129470"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">**</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129476"><span class="hs-identifier hs-var">ll</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129485"><span class="hs-identifier hs-var">step</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129486"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679129486"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129486"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129473"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span class="hs-special">]</span><span>
+</span><span id="line-124"></span><span>
+</span><span id="line-125"></span><span class="annot"><a href="Granite.Scale.html#trainSqrt"><span class="hs-identifier hs-type">trainSqrt</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Spec.html#ScaleOpts"><span class="hs-identifier hs-type">ScaleOpts</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-type">TrainedScale</span></a></span><span>
+</span><span id="line-126"></span><span id="trainSqrt"><span class="annot"><span class="annottext">trainSqrt :: ScaleOpts -&gt; (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainSqrt"><span class="hs-identifier hs-var hs-var">trainSqrt</span></a></span></span><span> </span><span id="local-6989586621679129487"><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129487"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span id="local-6989586621679129488"><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129488"><span class="hs-identifier hs-var">dataRange</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-127"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129489"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129489"><span class="hs-identifier hs-var">lo0</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129490"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129490"><span class="hs-identifier hs-var">hi0</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Double, Double) -&gt; (Double, Double) -&gt; (Double, Double)
+</span><a href="Granite.Scale.html#overrideRange"><span class="hs-identifier hs-var">overrideRange</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ScaleOpts -&gt; Maybe (Double, Double)
+</span><a href="Granite.Spec.html#scaleDomain"><span class="hs-identifier hs-var">scaleDomain</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129487"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129488"><span class="hs-identifier hs-var">dataRange</span></a></span><span>
+</span><span id="line-128"></span><span>        </span><span id="local-6989586621679129493"><span class="annot"><span class="annottext">lo :: Double
+</span><a href="#local-6989586621679129493"><span class="hs-identifier hs-var hs-var">lo</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129489"><span class="hs-identifier hs-var">lo0</span></a></span><span>
+</span><span id="line-129"></span><span>        </span><span id="local-6989586621679129495"><span class="annot"><span class="annottext">hi :: Double
+</span><a href="#local-6989586621679129495"><span class="hs-identifier hs-var hs-var">hi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129493"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129490"><span class="hs-identifier hs-var">hi0</span></a></span><span>
+</span><span id="line-130"></span><span>        </span><span class="hs-special">(</span><span id="local-6989586621679129496"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129496"><span class="hs-identifier hs-var">lo'</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129497"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129497"><span class="hs-identifier hs-var">hi'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expand -&gt; (Double, Double) -&gt; (Double, Double)
+</span><a href="Granite.Scale.html#expandRange"><span class="hs-identifier hs-var">expandRange</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ScaleOpts -&gt; Expand
+</span><a href="Granite.Spec.html#scaleExpand"><span class="hs-identifier hs-var">scaleExpand</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129487"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129493"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129495"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-131"></span><span>        </span><span id="local-6989586621679129501"><span class="annot"><span class="annottext">sLo :: Double
+</span><a href="#local-6989586621679129501"><span class="hs-identifier hs-var hs-var">sLo</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129496"><span class="hs-identifier hs-var">lo'</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-132"></span><span>        </span><span id="local-6989586621679129505"><span class="annot"><span class="annottext">sHi :: Double
+</span><a href="#local-6989586621679129505"><span class="hs-identifier hs-var hs-var">sHi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129501"><span class="hs-identifier hs-var">sLo</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129497"><span class="hs-identifier hs-var">hi'</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-133"></span><span>        </span><span id="local-6989586621679129508"><span class="annot"><span class="annottext">span_ :: Double
+</span><a href="#local-6989586621679129508"><span class="hs-identifier hs-var hs-var">span_</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129505"><span class="hs-identifier hs-var">sHi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129501"><span class="hs-identifier hs-var">sLo</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="Granite.Internal.Util.html#eps"><span class="hs-identifier hs-var">eps</span></a></span><span>
+</span><span id="line-134"></span><span>        </span><span id="local-6989586621679129514"><span class="annot"><span class="annottext">project :: Double -&gt; Double
+</span><a href="#local-6989586621679129514"><span class="hs-identifier hs-var hs-var">project</span></a></span></span><span> </span><span id="local-6989586621679129515"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129515"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129515"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129501"><span class="hs-identifier hs-var">sLo</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129508"><span class="hs-identifier hs-var">span_</span></a></span><span>
+</span><span id="line-135"></span><span>        </span><span id="local-6989586621679129517"><span class="annot"><span class="annottext">unproject :: Double -&gt; Double
+</span><a href="#local-6989586621679129517"><span class="hs-identifier hs-var hs-var">unproject</span></a></span></span><span> </span><span id="local-6989586621679129518"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129518"><span class="hs-identifier hs-var">t</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-136"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129521"><span class="annot"><span class="annottext">s :: Double
+</span><a href="#local-6989586621679129521"><span class="hs-identifier hs-var hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129501"><span class="hs-identifier hs-var">sLo</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129518"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129508"><span class="hs-identifier hs-var">span_</span></a></span><span>
+</span><span id="line-137"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129521"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129521"><span class="hs-identifier hs-var">s</span></a></span><span>
+</span><span id="line-138"></span><span>        </span><span id="local-6989586621679129522"><span class="annot"><span class="annottext">breaks :: [Double]
+</span><a href="#local-6989586621679129522"><span class="hs-identifier hs-var hs-var">breaks</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">BreaksSpec -&gt; (Double, Double) -&gt; [Double]
+</span><a href="Granite.Scale.html#chooseBreaks"><span class="hs-identifier hs-var">chooseBreaks</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ScaleOpts -&gt; BreaksSpec
+</span><a href="Granite.Spec.html#scaleBreaks"><span class="hs-identifier hs-var">scaleBreaks</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129487"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129496"><span class="hs-identifier hs-var">lo'</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129497"><span class="hs-identifier hs-var">hi'</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-139"></span><span>        </span><span id="local-6989586621679129523"><span class="annot"><span class="annottext">labels :: [Text]
+</span><a href="#local-6989586621679129523"><span class="hs-identifier hs-var hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Text) -&gt; [Double] -&gt; [Text]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Formatter -&gt; Double -&gt; Text
+</span><a href="Granite.Format.html#runFormatter"><span class="hs-identifier hs-var">runFormatter</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ScaleOpts -&gt; Formatter
+</span><a href="Granite.Spec.html#scaleLabels"><span class="hs-identifier hs-var">scaleLabels</span></a></span><span> </span><span class="annot"><span class="annottext">ScaleOpts
+</span><a href="#local-6989586621679129487"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129522"><span class="hs-identifier hs-var">breaks</span></a></span><span>
+</span><span id="line-140"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+-&gt; (Double -&gt; Double)
+-&gt; (Double -&gt; Double)
+-&gt; [Double]
+-&gt; [Text]
+-&gt; TrainedScale
+</span><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-var">TrainedScale</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129496"><span class="hs-identifier hs-var">lo'</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129497"><span class="hs-identifier hs-var">hi'</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+</span><a href="#local-6989586621679129514"><span class="hs-identifier hs-var">project</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+</span><a href="#local-6989586621679129517"><span class="hs-identifier hs-var">unproject</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129522"><span class="hs-identifier hs-var">breaks</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679129523"><span class="hs-identifier hs-var">labels</span></a></span><span>
+</span><span id="line-141"></span><span>
+</span><span id="line-142"></span><span class="annot"><a href="Granite.Scale.html#trainIdentity"><span class="hs-identifier hs-type">trainIdentity</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-type">TrainedScale</span></a></span><span>
+</span><span id="line-143"></span><span id="trainIdentity"><span class="annot"><span class="annottext">trainIdentity :: (Double, Double) -&gt; TrainedScale
+</span><a href="Granite.Scale.html#trainIdentity"><span class="hs-identifier hs-var hs-var">trainIdentity</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129524"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129524"><span class="hs-identifier hs-var">lo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129525"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129525"><span class="hs-identifier hs-var">hi</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-144"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129526"><span class="annot"><span class="annottext">breaks :: [Double]
+</span><a href="#local-6989586621679129526"><span class="hs-identifier hs-var hs-var">breaks</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">BreaksSpec -&gt; (Double, Double) -&gt; [Double]
+</span><a href="Granite.Scale.html#chooseBreaks"><span class="hs-identifier hs-var">chooseBreaks</span></a></span><span> </span><span class="annot"><span class="annottext">BreaksSpec
+</span><a href="Granite.Spec.html#BreaksNice"><span class="hs-identifier hs-var">BreaksNice</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129524"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129525"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-145"></span><span>        </span><span id="local-6989586621679129527"><span class="annot"><span class="annottext">labels :: [Text]
+</span><a href="#local-6989586621679129527"><span class="hs-identifier hs-var hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Text) -&gt; [Double] -&gt; [Text]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Formatter -&gt; Double -&gt; Text
+</span><a href="Granite.Format.html#runFormatter"><span class="hs-identifier hs-var">runFormatter</span></a></span><span> </span><span class="annot"><span class="annottext">Formatter
+</span><a href="Granite.Format.html#FormatDefault"><span class="hs-identifier hs-var">FormatDefault</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129526"><span class="hs-identifier hs-var">breaks</span></a></span><span>
+</span><span id="line-146"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-type">TrainedScale</span></a></span><span>
+</span><span id="line-147"></span><span>            </span><span class="hs-special">{</span><span> </span><span class="annot"><span class="annottext">tsDomain :: (Double, Double)
+</span><a href="Granite.Scale.html#tsDomain"><span class="hs-identifier hs-var">tsDomain</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129524"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129525"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-148"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">tsProject :: Double -&gt; Double
+</span><a href="Granite.Scale.html#tsProject"><span class="hs-identifier hs-var">tsProject</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. a -&gt; a
+</span><span class="hs-identifier hs-var">id</span></span><span>
+</span><span id="line-149"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">tsUnproject :: Double -&gt; Double
+</span><a href="Granite.Scale.html#tsUnproject"><span class="hs-identifier hs-var">tsUnproject</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. a -&gt; a
+</span><span class="hs-identifier hs-var">id</span></span><span>
+</span><span id="line-150"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">tsBreaks :: [Double]
+</span><a href="Granite.Scale.html#tsBreaks"><span class="hs-identifier hs-var">tsBreaks</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129526"><span class="hs-identifier hs-var">breaks</span></a></span><span>
+</span><span id="line-151"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">tsLabels :: [Text]
+</span><a href="Granite.Scale.html#tsLabels"><span class="hs-identifier hs-var">tsLabels</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679129527"><span class="hs-identifier hs-var">labels</span></a></span><span>
+</span><span id="line-152"></span><span>            </span><span class="hs-special">}</span><span>
+</span><span id="line-153"></span><span>
+</span><span id="line-154"></span><span class="annot"><a href="Granite.Scale.html#reverseScale"><span class="hs-identifier hs-type">reverseScale</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-type">TrainedScale</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Scale.html#TrainedScale"><span class="hs-identifier hs-type">TrainedScale</span></a></span><span>
+</span><span id="line-155"></span><span id="reverseScale"><span class="annot"><span class="annottext">reverseScale :: TrainedScale -&gt; TrainedScale
+</span><a href="Granite.Scale.html#reverseScale"><span class="hs-identifier hs-var hs-var">reverseScale</span></a></span></span><span> </span><span id="local-6989586621679129529"><span class="annot"><span class="annottext">TrainedScale
+</span><a href="#local-6989586621679129529"><span class="hs-identifier hs-var">ts</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-156"></span><span>    </span><span class="annot"><span class="annottext">TrainedScale
+</span><a href="#local-6989586621679129529"><span class="hs-identifier hs-var">ts</span></a></span><span>
+</span><span id="line-157"></span><span>        </span><span class="hs-special">{</span><span> </span><span class="annot"><a href="Granite.Scale.html#tsProject"><span class="hs-identifier hs-var">tsProject</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679129530"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129530"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">TrainedScale -&gt; Double -&gt; Double
+</span><a href="Granite.Scale.html#tsProject"><span class="hs-identifier hs-var">tsProject</span></a></span><span> </span><span class="annot"><span class="annottext">TrainedScale
+</span><a href="#local-6989586621679129529"><span class="hs-identifier hs-var">ts</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129530"><span class="hs-identifier hs-var">v</span></a></span><span>
+</span><span id="line-158"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Granite.Scale.html#tsUnproject"><span class="hs-identifier hs-var">tsUnproject</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="Granite.Scale.html#tsUnproject"><span class="hs-identifier hs-var">tsUnproject</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679129529"><span class="hs-identifier hs-type">ts</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">.</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="hs-glyph">-</span></span><span class="hs-special">)</span><span>
+</span><span id="line-159"></span><span>        </span><span class="hs-special">}</span><span>
+</span><span id="line-160"></span><span>
+</span><span id="line-161"></span><span class="annot"><a href="Granite.Scale.html#overrideRange"><span class="hs-identifier hs-type">overrideRange</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-162"></span><span id="overrideRange"><span class="annot"><span class="annottext">overrideRange :: Maybe (Double, Double) -&gt; (Double, Double) -&gt; (Double, Double)
+</span><a href="Granite.Scale.html#overrideRange"><span class="hs-identifier hs-var hs-var">overrideRange</span></a></span></span><span> </span><span class="annot"><span class="annottext">Maybe (Double, Double)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span id="local-6989586621679129532"><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129532"><span class="hs-identifier hs-var">r</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><a href="#local-6989586621679129532"><span class="hs-identifier hs-var">r</span></a></span><span>
+</span><span id="line-163"></span><span class="annot"><a href="Granite.Scale.html#overrideRange"><span class="hs-identifier hs-var">overrideRange</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129533"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129533"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129534"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129534"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(Double, Double)
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129533"><span class="hs-identifier hs-var">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129534"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-164"></span><span>
+</span><span id="line-165"></span><span class="annot"><a href="Granite.Scale.html#expandRange"><span class="hs-identifier hs-type">expandRange</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Spec.html#Expand"><span class="hs-identifier hs-type">Expand</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-166"></span><span id="expandRange"><span class="annot"><span class="annottext">expandRange :: Expand -&gt; (Double, Double) -&gt; (Double, Double)
+</span><a href="Granite.Scale.html#expandRange"><span class="hs-identifier hs-var hs-var">expandRange</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Granite.Spec.html#Expand"><span class="hs-identifier hs-type">Expand</span></a></span><span> </span><span id="local-6989586621679129535"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129535"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span id="local-6989586621679129536"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129536"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129537"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129537"><span class="hs-identifier hs-var">lo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129538"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129538"><span class="hs-identifier hs-var">hi</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-167"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129542"><span class="annot"><span class="annottext">pad :: Double
+</span><a href="#local-6989586621679129542"><span class="hs-identifier hs-var hs-var">pad</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129538"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129537"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129535"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129536"><span class="hs-identifier hs-var">a</span></a></span><span>
+</span><span id="line-168"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129537"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129542"><span class="hs-identifier hs-var">pad</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129538"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129542"><span class="hs-identifier hs-var">pad</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-169"></span><span>
+</span><span id="line-170"></span><span class="annot"><a href="Granite.Scale.html#expandLog"><span class="hs-identifier hs-type">expandLog</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Spec.html#Expand"><span class="hs-identifier hs-type">Expand</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-171"></span><span id="expandLog"><span class="annot"><span class="annottext">expandLog :: Expand -&gt; (Double, Double) -&gt; (Double, Double)
+</span><a href="Granite.Scale.html#expandLog"><span class="hs-identifier hs-var hs-var">expandLog</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Granite.Spec.html#Expand"><span class="hs-identifier hs-type">Expand</span></a></span><span> </span><span id="local-6989586621679129543"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129543"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129544"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129544"><span class="hs-identifier hs-var">lo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129545"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129545"><span class="hs-identifier hs-var">hi</span></a></span></span><span class="hs-special">)</span><span>
+</span><span id="line-172"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129543"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129544"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129545"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-173"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-174"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129548"><span class="annot"><span class="annottext">factor :: Double
+</span><a href="#local-6989586621679129548"><span class="hs-identifier hs-var hs-var">factor</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129545"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129544"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">**</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129543"><span class="hs-identifier hs-var">m</span></a></span><span>
+</span><span id="line-175"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129544"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129548"><span class="hs-identifier hs-var">factor</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129545"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129548"><span class="hs-identifier hs-var">factor</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-176"></span><span>
+</span><span id="line-177"></span><span class="annot"><a href="Granite.Scale.html#chooseBreaks"><span class="hs-identifier hs-type">chooseBreaks</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Spec.html#BreaksSpec"><span class="hs-identifier hs-type">BreaksSpec</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span>
+</span><span id="line-178"></span><span id="chooseBreaks"><span class="annot"><span class="annottext">chooseBreaks :: BreaksSpec -&gt; (Double, Double) -&gt; [Double]
+</span><a href="Granite.Scale.html#chooseBreaks"><span class="hs-identifier hs-var hs-var">chooseBreaks</span></a></span></span><span> </span><span id="local-6989586621679129549"><span class="annot"><span class="annottext">BreaksSpec
+</span><a href="#local-6989586621679129549"><span class="hs-identifier hs-var">brk</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129550"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129550"><span class="hs-identifier hs-var">lo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129551"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129551"><span class="hs-identifier hs-var">hi</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">BreaksSpec
+</span><a href="#local-6989586621679129549"><span class="hs-identifier hs-var">brk</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-179"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#BreaksAt"><span class="hs-identifier hs-type">BreaksAt</span></a></span><span> </span><span id="local-6989586621679129552"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129552"><span class="hs-identifier hs-var">xs</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679129552"><span class="hs-identifier hs-var">xs</span></a></span><span>
+</span><span id="line-180"></span><span>    </span><span class="annot"><a href="Granite.Spec.html#BreaksCount"><span class="hs-identifier hs-type">BreaksCount</span></a></span><span> </span><span id="local-6989586621679129553"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129553"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Double, Double) -&gt; Int -&gt; [Double]
+</span><a href="Granite.Scale.html#niceTicks"><span class="hs-identifier hs-var">niceTicks</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129550"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129551"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129553"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-181"></span><span>    </span><span class="annot"><span class="annottext">BreaksSpec
+</span><a href="Granite.Spec.html#BreaksNice"><span class="hs-identifier hs-var">BreaksNice</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Double, Double) -&gt; Int -&gt; [Double]
+</span><a href="Granite.Scale.html#niceTicks"><span class="hs-identifier hs-var">niceTicks</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129550"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129551"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">5</span></span><span>
+</span><span id="line-182"></span><span>
+</span><span id="line-183"></span><span class="annot"><span class="hs-comment">{- | Heckbert &quot;loose label&quot; tick selection. Round-number positions in
+@{1, 2, 2.5, 5} &#215; 10^k@ that bracket the data range.
+-}</span></span><span>
+</span><span id="line-186"></span><span class="annot"><a href="Granite.Scale.html#niceTicks"><span class="hs-identifier hs-type">niceTicks</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span>
+</span><span id="line-187"></span><span id="niceTicks"><span class="annot"><span class="annottext">niceTicks :: (Double, Double) -&gt; Int -&gt; [Double]
+</span><a href="Granite.Scale.html#niceTicks"><span class="hs-identifier hs-var hs-var">niceTicks</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129554"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129554"><span class="hs-identifier hs-var">lo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129555"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129555"><span class="hs-identifier hs-var">hi</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679129556"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129556"><span class="hs-identifier hs-var">target0</span></a></span></span><span>
+</span><span id="line-188"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Bool
+forall {a}. RealFloat a =&gt; a -&gt; Bool
+</span><a href="#local-6989586621679129558"><span class="hs-identifier hs-var">isValid</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129554"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Bool
+forall {a}. RealFloat a =&gt; a -&gt; Bool
+</span><a href="#local-6989586621679129558"><span class="hs-identifier hs-var">isValid</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129555"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129554"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129555"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129554"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-189"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129554"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129555"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Double, Double) -&gt; Int -&gt; [Double]
+</span><a href="Granite.Scale.html#niceTicks"><span class="hs-identifier hs-var">niceTicks</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129555"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129554"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129556"><span class="hs-identifier hs-var">target0</span></a></span><span>
+</span><span id="line-190"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-191"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129563"><span class="annot"><span class="annottext">target :: Int
+</span><a href="#local-6989586621679129563"><span class="hs-identifier hs-var hs-var">target</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129556"><span class="hs-identifier hs-var">target0</span></a></span><span>
+</span><span id="line-192"></span><span>            </span><span id="local-6989586621679129565"><span class="annot"><span class="annottext">range :: Double
+</span><a href="#local-6989586621679129565"><span class="hs-identifier hs-var hs-var">range</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Bool -&gt; Double
+</span><a href="Granite.Scale.html#niceNum"><span class="hs-identifier hs-var">niceNum</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129555"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129554"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">False</span></span><span>
+</span><span id="line-193"></span><span>            </span><span id="local-6989586621679129571"><span class="annot"><span class="annottext">step :: Double
+</span><a href="#local-6989586621679129571"><span class="hs-identifier hs-var hs-var">step</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Bool -&gt; Double
+</span><a href="Granite.Scale.html#niceNum"><span class="hs-identifier hs-var">niceNum</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129565"><span class="hs-identifier hs-var">range</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129563"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span>
+</span><span id="line-194"></span><span>            </span><span id="local-6989586621679129578"><span class="annot"><span class="annottext">gMin :: Double
+</span><a href="#local-6989586621679129578"><span class="hs-identifier hs-var hs-var">gMin</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Int
+forall b. Integral b =&gt; Double -&gt; b
+forall a b. (RealFrac a, Integral b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">floor</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129554"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129571"><span class="hs-identifier hs-var">step</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129571"><span class="hs-identifier hs-var">step</span></a></span><span>
+</span><span id="line-195"></span><span>            </span><span id="local-6989586621679129585"><span class="annot"><span class="annottext">gMax :: Double
+</span><a href="#local-6989586621679129585"><span class="hs-identifier hs-var hs-var">gMax</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Int
+forall b. Integral b =&gt; Double -&gt; b
+forall a b. (RealFrac a, Integral b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">ceiling</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129555"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129571"><span class="hs-identifier hs-var">step</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129571"><span class="hs-identifier hs-var">step</span></a></span><span>
+</span><span id="line-196"></span><span>            </span><span id="local-6989586621679129592"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679129592"><span class="hs-identifier hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Int
+forall b. Integral b =&gt; Double -&gt; b
+forall a b. (RealFrac a, Integral b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">round</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129585"><span class="hs-identifier hs-var">gMax</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129578"><span class="hs-identifier hs-var">gMin</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129571"><span class="hs-identifier hs-var">step</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-197"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129578"><span class="hs-identifier hs-var">gMin</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129571"><span class="hs-identifier hs-var">step</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129594"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679129594"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129594"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129592"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span class="hs-special">]</span><span>
+</span><span id="line-198"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-199"></span><span>    </span><span id="local-6989586621679129558"><span class="annot"><span class="annottext">isValid :: a -&gt; Bool
+</span><a href="#local-6989586621679129558"><span class="hs-identifier hs-var hs-var">isValid</span></a></span></span><span> </span><span id="local-6989586621679129622"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679129622"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a -&gt; Bool
+forall {a}. RealFloat a =&gt; a -&gt; Bool
+</span><span class="hs-identifier hs-var">isNaN</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679129622"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; Bool
+forall {a}. RealFloat a =&gt; a -&gt; Bool
+</span><span class="hs-identifier hs-var">isInfinite</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679129622"><span class="hs-identifier hs-var">x</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-200"></span><span>
+</span><span id="line-201"></span><span class="annot"><a href="Granite.Scale.html#niceNum"><span class="hs-identifier hs-type">niceNum</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-202"></span><span id="niceNum"><span class="annot"><span class="annottext">niceNum :: Double -&gt; Bool -&gt; Double
+</span><a href="Granite.Scale.html#niceNum"><span class="hs-identifier hs-var hs-var">niceNum</span></a></span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-203"></span><span class="annot"><a href="Granite.Scale.html#niceNum"><span class="hs-identifier hs-var">niceNum</span></a></span><span> </span><span id="local-6989586621679129625"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129625"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span id="local-6989586621679129626"><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679129626"><span class="hs-identifier hs-var">roundIt</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-204"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129628"><span class="annot"><span class="annottext">absX :: Double
+</span><a href="#local-6989586621679129628"><span class="hs-identifier hs-var hs-var">absX</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">abs</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129625"><span class="hs-identifier hs-var">x</span></a></span><span>
+</span><span id="line-205"></span><span>        </span><span id="local-6989586621679129635"><span class="annot"><span class="annottext">sign :: Double
+</span><a href="#local-6989586621679129635"><span class="hs-identifier hs-var hs-var">sign</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129625"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="hs-special">(</span><span class="hs-glyph">-</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-206"></span><span>        </span><span id="local-6989586621679129640"><span class="annot"><span class="annottext">exp10 :: Int
+</span><a href="#local-6989586621679129640"><span class="hs-identifier hs-var hs-var">exp10</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Int
+forall b. Integral b =&gt; Double -&gt; b
+forall a b. (RealFrac a, Integral b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">floor</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">logBase</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">10</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129628"><span class="hs-identifier hs-var">absX</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-207"></span><span>        </span><span id="local-6989586621679129646"><span class="annot"><span class="annottext">f :: Double
+</span><a href="#local-6989586621679129646"><span class="hs-identifier hs-var hs-var">f</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129628"><span class="hs-identifier hs-var">absX</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">10</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">**</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129640"><span class="hs-identifier hs-var">exp10</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-208"></span><span>        </span><span id="local-6989586621679129667"><span class="annot"><span class="annottext">nf :: Double
+</span><a href="#local-6989586621679129667"><span class="hs-identifier hs-var hs-var">nf</span></a></span></span><span>
+</span><span id="line-209"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679129626"><span class="hs-identifier hs-var">roundIt</span></a></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-210"></span><span>                </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129646"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.5</span></span><span>
+</span><span id="line-211"></span><span>                    </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-212"></span><span>                    </span><span class="hs-keyword">else</span><span>
+</span><span id="line-213"></span><span>                        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129646"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-214"></span><span>                            </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span>
+</span><span id="line-215"></span><span>                            </span><span class="hs-keyword">else</span><span>
+</span><span id="line-216"></span><span>                                </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129646"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">7</span></span><span>
+</span><span id="line-217"></span><span>                                    </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">5</span></span><span>
+</span><span id="line-218"></span><span>                                    </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">10</span></span><span>
+</span><span id="line-219"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129646"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-220"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129646"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span>
+</span><span id="line-221"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129646"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">5</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">5</span></span><span>
+</span><span id="line-222"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">10</span></span><span>
+</span><span id="line-223"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129635"><span class="hs-identifier hs-var">sign</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129667"><span class="hs-identifier hs-var">nf</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">10</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">**</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129640"><span class="hs-identifier hs-var">exp10</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-224"></span></pre></body></html>

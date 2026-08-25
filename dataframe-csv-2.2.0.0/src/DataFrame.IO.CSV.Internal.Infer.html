@@ -1,0 +1,1003 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE GADTs #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-5"></span><span>
+</span><span id="line-6"></span><span class="annot"><span class="hs-comment">{- | Column inference over raw field bytes for the default CSV reader:
+classify a bounded sample with the shared lattice
+(&quot;DataFrame.Operations.Inference&quot;), then build the column in one fused
+pass with in-place Int -&gt; Double promotion (audit T2). Cells arrive as
+'Cells' &#8212; unboxed offsets into the input buffer plus a builder validity
+vector &#8212; so the passes parse slices without materializing cell values.
+-}</span></span><span>
+</span><span id="line-13"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html"><span class="hs-identifier">DataFrame.IO.CSV.Internal.Infer</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#inferColumnFromBS"><span class="hs-identifier">inferColumnFromBS</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-16"></span><span>
+</span><span id="line-17"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.ByteString</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">BS</span></span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.ByteString.Unsafe</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">BSU</span></span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.IntMap.Strict</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">IM</span></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text.Encoding</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">TE</span></span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VM</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-25"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VUM</span></span><span>
+</span><span id="line-26"></span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.ST</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">runST</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">stToIO</span></span><span class="hs-special">)</span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Time</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Day</span></span><span class="hs-special">)</span><span>
+</span><span id="line-29"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Word</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Word8</span></span><span class="hs-special">)</span><span>
+</span><span id="line-30"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Options.html"><span class="hs-identifier">DataFrame.IO.CSV.Internal.Options</span></a></span><span>
+</span><span id="line-31"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html"><span class="hs-identifier">DataFrame.IO.CSV.Internal.Sink</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier">Cells</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#cellAt"><span class="hs-identifier">cellAt</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier">withCell</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-32"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Column</span></span><span>
+</span><span id="line-33"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.ColumnBuilder</span></span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Parsing</span></span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Parsing.Fast</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-36"></span><span>    </span><span class="annot"><span class="hs-identifier">parseBoolFieldSlice</span></span><span class="hs-special">,</span><span>
+</span><span id="line-37"></span><span>    </span><span class="annot"><span class="hs-identifier">parseDateFieldSlice</span></span><span class="hs-special">,</span><span>
+</span><span id="line-38"></span><span>    </span><span class="annot"><span class="hs-identifier">parseDoubleFieldSlice</span></span><span class="hs-special">,</span><span>
+</span><span id="line-39"></span><span>    </span><span class="annot"><span class="hs-identifier">parseIntFieldSlice</span></span><span class="hs-special">,</span><span>
+</span><span id="line-40"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-41"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Operations.Typing</span></span><span>
+</span><span id="line-42"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Foreign.Ptr</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Ptr</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">castPtr</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">plusPtr</span></span><span class="hs-special">)</span><span>
+</span><span id="line-43"></span><span>
+</span><span id="line-44"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#inferColumnFromBS"><span class="hs-identifier hs-type">inferColumnFromBS</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">SafeReadMode</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Options.html#ReadOptions"><span class="hs-identifier hs-type">ReadOptions</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span>
+</span><span id="line-45"></span><span id="inferColumnFromBS"><span class="annot"><span class="annottext">inferColumnFromBS :: SafeReadMode -&gt; ReadOptions -&gt; Cells -&gt; IO Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#inferColumnFromBS"><span class="hs-identifier hs-var hs-var">inferColumnFromBS</span></a></span></span><span> </span><span id="local-6989586621679088013"><span class="annot"><span class="annottext">SafeReadMode
+</span><a href="#local-6989586621679088013"><span class="hs-identifier hs-var">mode</span></a></span></span><span> </span><span id="local-6989586621679088014"><span class="annot"><span class="annottext">ReadOptions
+</span><a href="#local-6989586621679088014"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span id="local-6989586621679088015"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-46"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679088016"><span class="annot"><span class="annottext">sampleN :: Int
+</span><a href="#local-6989586621679088016"><span class="hs-identifier hs-var hs-var">sampleN</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679088017"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679088017"><span class="hs-identifier hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">TypeSpec -&gt; Int
+</span><a href="DataFrame.IO.CSV.Internal.Options.html#typeInferenceSampleSize"><span class="hs-identifier hs-var">typeInferenceSampleSize</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ReadOptions -&gt; TypeSpec
+</span><a href="DataFrame.IO.CSV.Internal.Options.html#typeSpec"><span class="hs-identifier hs-var">typeSpec</span></a></span><span> </span><span class="annot"><span class="annottext">ReadOptions
+</span><a href="#local-6989586621679088014"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088017"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">100</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088017"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-47"></span><span>        </span><span id="local-6989586621679088020"><span class="annot"><span class="annottext">dfmt :: String
+</span><a href="#local-6989586621679088020"><span class="hs-identifier hs-var hs-var">dfmt</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ReadOptions -&gt; String
+</span><a href="DataFrame.IO.CSV.Internal.Options.html#dateFormat"><span class="hs-identifier hs-var">dateFormat</span></a></span><span> </span><span class="annot"><span class="annottext">ReadOptions
+</span><a href="#local-6989586621679088014"><span class="hs-identifier hs-var">opts</span></a></span><span>
+</span><span id="line-48"></span><span>        </span><span class="hs-comment">-- The sample IS still Maybe-wrapped; it's bounded at 100 rows</span><span>
+</span><span id="line-49"></span><span>        </span><span class="hs-comment">-- by default, so the allocation is ignorable.</span><span>
+</span><span id="line-50"></span><span>        </span><span id="local-6989586621679088022"><span class="annot"><span class="annottext">samples :: Vector (Maybe ByteString)
+</span><a href="#local-6989586621679088022"><span class="hs-identifier hs-var hs-var">samples</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Maybe ByteString) -&gt; Vector (Maybe ByteString)
+forall a. Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.generate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088016"><span class="hs-identifier hs-var">sampleN</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cLen"><span class="hs-identifier hs-var">cLen</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">((Int -&gt; Maybe ByteString) -&gt; Vector (Maybe ByteString))
+-&gt; (Int -&gt; Maybe ByteString) -&gt; Vector (Maybe ByteString)
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679088026"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088026"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-51"></span><span>            </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Cells -&gt; Int -&gt; Bool
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#validAt"><span class="hs-identifier hs-var">validAt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088026"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Maybe ByteString
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cellAt"><span class="hs-identifier hs-var">cellAt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088026"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Maybe ByteString
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-52"></span><span>        </span><span id="local-6989586621679088028"><span class="annot"><span class="annottext">assumption :: ParsingAssumption
+</span><a href="#local-6989586621679088028"><span class="hs-identifier hs-var hs-var">assumption</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">String -&gt; Vector (Maybe ByteString) -&gt; ParsingAssumption
+</span><span class="hs-identifier hs-var">makeParsingAssumptionBytes</span></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088020"><span class="hs-identifier hs-var">dfmt</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Maybe ByteString)
+</span><a href="#local-6989586621679088022"><span class="hs-identifier hs-var">samples</span></a></span><span>
+</span><span id="line-53"></span><span>        </span><span id="local-6989586621679088030"><span class="annot"><span class="annottext">orText :: Maybe Column -&gt; IO Column
+</span><a href="#local-6989586621679088030"><span class="hs-identifier hs-var hs-var">orText</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IO Column -&gt; (Column -&gt; IO Column) -&gt; Maybe Column -&gt; IO Column
+forall b a. b -&gt; (a -&gt; b) -&gt; Maybe a -&gt; b
+</span><span class="hs-identifier hs-var">maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; IO Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#textColumn"><span class="hs-identifier hs-var">textColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Column -&gt; IO Column
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span>
+</span><span id="line-54"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">SafeReadMode
+</span><a href="#local-6989586621679088013"><span class="hs-identifier hs-var">mode</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-55"></span><span>            </span><span class="annot"><span class="annottext">SafeReadMode
+</span><span class="hs-identifier hs-var">EitherRead</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Column -&gt; IO Column
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">String -&gt; ParsingAssumption -&gt; Cells -&gt; Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSEither"><span class="hs-identifier hs-var">handleBSEither</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088020"><span class="hs-identifier hs-var">dfmt</span></a></span><span> </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><a href="#local-6989586621679088028"><span class="hs-identifier hs-var">assumption</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-56"></span><span>            </span><span class="annot"><span class="annottext">SafeReadMode
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><a href="#local-6989586621679088028"><span class="hs-identifier hs-var">assumption</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-57"></span><span>                </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">IntAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe Column -&gt; IO Column
+</span><a href="#local-6989586621679088030"><span class="hs-identifier hs-var">orText</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Maybe Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSInt"><span class="hs-identifier hs-var">handleBSInt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-58"></span><span>                </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">DoubleAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe Column -&gt; IO Column
+</span><a href="#local-6989586621679088030"><span class="hs-identifier hs-var">orText</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Maybe Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSDouble"><span class="hs-identifier hs-var">handleBSDouble</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-59"></span><span>                </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">BoolAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe Column -&gt; IO Column
+</span><a href="#local-6989586621679088030"><span class="hs-identifier hs-var">orText</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Maybe Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSBool"><span class="hs-identifier hs-var">handleBSBool</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-60"></span><span>                </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">DateAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe Column -&gt; IO Column
+</span><a href="#local-6989586621679088030"><span class="hs-identifier hs-var">orText</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">String -&gt; Cells -&gt; Maybe Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSDate"><span class="hs-identifier hs-var">handleBSDate</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088020"><span class="hs-identifier hs-var">dfmt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-61"></span><span>                </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">TextAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Cells -&gt; IO Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#textColumn"><span class="hs-identifier hs-var">textColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span><span>
+</span><span id="line-62"></span><span>                </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">NoAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">String -&gt; Cells -&gt; IO Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSNo"><span class="hs-identifier hs-var">handleBSNo</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088020"><span class="hs-identifier hs-var">dfmt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088015"><span class="hs-identifier hs-var">cells</span></a></span><span>
+</span><span id="line-63"></span><span>
+</span><span id="line-64"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#validAt"><span class="hs-identifier hs-type">validAt</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-65"></span><span id="validAt"><span class="annot"><span class="annottext">validAt :: Cells -&gt; Int -&gt; Bool
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#validAt"><span class="hs-identifier hs-var hs-var">validAt</span></a></span></span><span> </span><span id="local-6989586621679088046"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088046"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span id="local-6989586621679088047"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088047"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Word8 -&gt; Int -&gt; Word8
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Vector Word8
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cValid"><span class="hs-identifier hs-var">cValid</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088046"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088047"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-66"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#validAt"><span class="hs-pragma hs-type">validAt</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-67"></span><span>
+</span><span id="line-68"></span><span class="annot"><span class="hs-comment">{- | @%Y-%m-%d@ takes the WS-B slice fast path; custom formats keep the
+reference parser over a materialized cell.
+-}</span></span><span>
+</span><span id="line-71"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#dateSliceParser"><span class="hs-identifier hs-type">dateSliceParser</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Day</span></span><span>
+</span><span id="line-72"></span><span id="dateSliceParser"><span class="annot"><span class="annottext">dateSliceParser :: String -&gt; Cells -&gt; Int -&gt; Maybe Day
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#dateSliceParser"><span class="hs-identifier hs-var hs-var">dateSliceParser</span></a></span></span><span> </span><span class="annot"><span class="annottext">String
+</span><span class="hs-string">&quot;%Y-%m-%d&quot;</span></span><span> </span><span id="local-6989586621679088052"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088052"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span id="local-6989586621679088053"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088053"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Cells
+-&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; Maybe Day) -&gt; Maybe Day
+forall r. Cells -&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier hs-var">withCell</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088052"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088053"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Day
+</span><span class="hs-identifier hs-var">parseDateFieldSlice</span></span><span>
+</span><span id="line-73"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#dateSliceParser"><span class="hs-identifier hs-var">dateSliceParser</span></a></span><span> </span><span id="local-6989586621679088054"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088054"><span class="hs-identifier hs-var">fmt</span></a></span></span><span> </span><span id="local-6989586621679088055"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088055"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span id="local-6989586621679088056"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088056"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">String -&gt; ByteString -&gt; Maybe Day
+</span><span class="hs-identifier hs-var">readByteStringDate</span></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088054"><span class="hs-identifier hs-var">fmt</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cellAt"><span class="hs-identifier hs-var">cellAt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088055"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088056"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-74"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#dateSliceParser"><span class="hs-pragma hs-type">dateSliceParser</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-75"></span><span>
+</span><span id="line-76"></span><span class="annot"><span class="hs-comment">{- | 'EitherRead' wrap for the ByteString inference path: produce an
+@Either Text a@ column. Raw input bytes are preserved verbatim; rows that were
+marked invalid by the builder (e.g. empty cells before EitherRead disabled
+missing-indicator detection) become @Left \&quot;\&quot;@.
+-}</span></span><span>
+</span><span id="line-81"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSEither"><span class="hs-identifier hs-type">handleBSEither</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">ParsingAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span>
+</span><span id="line-82"></span><span id="handleBSEither"><span class="annot"><span class="annottext">handleBSEither :: String -&gt; ParsingAssumption -&gt; Cells -&gt; Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSEither"><span class="hs-identifier hs-var hs-var">handleBSEither</span></a></span></span><span> </span><span id="local-6989586621679088058"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088058"><span class="hs-identifier hs-var">dfmt</span></a></span></span><span> </span><span id="local-6989586621679088059"><span class="annot"><span class="annottext">ParsingAssumption
+</span><a href="#local-6989586621679088059"><span class="hs-identifier hs-var">assumption</span></a></span></span><span> </span><span id="local-6989586621679088060"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088060"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><a href="#local-6989586621679088059"><span class="hs-identifier hs-var">assumption</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-83"></span><span>    </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">BoolAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(ByteString -&gt; Maybe Bool) -&gt; Column
+forall a. Columnable a =&gt; (ByteString -&gt; Maybe a) -&gt; Column
+</span><a href="#local-6989586621679088061"><span class="hs-identifier hs-var">wrap</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Maybe Bool
+</span><span class="hs-identifier hs-var">readByteStringBool</span></span><span>
+</span><span id="line-84"></span><span>    </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">IntAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(ByteString -&gt; Maybe Int) -&gt; Column
+forall a. Columnable a =&gt; (ByteString -&gt; Maybe a) -&gt; Column
+</span><a href="#local-6989586621679088061"><span class="hs-identifier hs-var">wrap</span></a></span><span> </span><span class="annot"><span class="annottext">HasCallStack =&gt; ByteString -&gt; Maybe Int
+ByteString -&gt; Maybe Int
+</span><span class="hs-identifier hs-var">readByteStringInt</span></span><span>
+</span><span id="line-85"></span><span>    </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">DoubleAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(ByteString -&gt; Maybe Double) -&gt; Column
+forall a. Columnable a =&gt; (ByteString -&gt; Maybe a) -&gt; Column
+</span><a href="#local-6989586621679088061"><span class="hs-identifier hs-var">wrap</span></a></span><span> </span><span class="annot"><span class="annottext">HasCallStack =&gt; ByteString -&gt; Maybe Double
+ByteString -&gt; Maybe Double
+</span><span class="hs-identifier hs-var">readByteStringDouble</span></span><span>
+</span><span id="line-86"></span><span>    </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">DateAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(ByteString -&gt; Maybe Day) -&gt; Column
+forall a. Columnable a =&gt; (ByteString -&gt; Maybe a) -&gt; Column
+</span><a href="#local-6989586621679088061"><span class="hs-identifier hs-var">wrap</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">String -&gt; ByteString -&gt; Maybe Day
+</span><span class="hs-identifier hs-var">readByteStringDate</span></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088058"><span class="hs-identifier hs-var">dfmt</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-87"></span><span>    </span><span class="hs-comment">-- Text / No assumption: column is Either Text Text; empty cells become</span><span>
+</span><span id="line-88"></span><span>    </span><span class="hs-comment">-- Left &quot;&quot; to keep the &quot;Left means missing/failure&quot; convention.</span><span>
+</span><span id="line-89"></span><span>    </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">TextAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Vector (Either Text Text) -&gt; Column
+forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+Vector a -&gt; Column
+</span><span class="hs-identifier hs-var">fromVector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Either Text Text) -&gt; Vector (Either Text Text)
+forall a. Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.generate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cLen"><span class="hs-identifier hs-var">cLen</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088060"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Either Text Text
+</span><a href="#local-6989586621679088066"><span class="hs-identifier hs-var">textEither</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-90"></span><span>    </span><span class="annot"><span class="annottext">ParsingAssumption
+</span><span class="hs-identifier hs-var">NoAssumption</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Vector (Either Text Text) -&gt; Column
+forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+Vector a -&gt; Column
+</span><span class="hs-identifier hs-var">fromVector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Either Text Text) -&gt; Vector (Either Text Text)
+forall a. Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.generate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cLen"><span class="hs-identifier hs-var">cLen</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088060"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Either Text Text
+</span><a href="#local-6989586621679088066"><span class="hs-identifier hs-var">textEither</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-91"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-92"></span><span>    </span><span class="annot"><a href="#local-6989586621679088061"><span class="hs-identifier hs-type">wrap</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-93"></span><span>        </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679087743"><span class="annot"><a href="#local-6989586621679087743"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679087743"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="#local-6989586621679087743"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span>
+</span><span id="line-94"></span><span>    </span><span id="local-6989586621679088061"><span class="annot"><span class="annottext">wrap :: forall a. Columnable a =&gt; (ByteString -&gt; Maybe a) -&gt; Column
+</span><a href="#local-6989586621679088061"><span class="hs-identifier hs-var hs-var">wrap</span></a></span></span><span> </span><span id="local-6989586621679088081"><span class="annot"><span class="annottext">ByteString -&gt; Maybe a
+</span><a href="#local-6989586621679088081"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector (Either Text a) -&gt; Column
+forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+Vector a -&gt; Column
+</span><span class="hs-identifier hs-var">fromVector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Either Text a) -&gt; Vector (Either Text a)
+forall a. Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.generate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cLen"><span class="hs-identifier hs-var">cLen</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088060"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(ByteString -&gt; Maybe a) -&gt; Int -&gt; Either Text a
+forall a. (ByteString -&gt; Maybe a) -&gt; Int -&gt; Either Text a
+</span><a href="#local-6989586621679088082"><span class="hs-identifier hs-var">toEither</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Maybe a
+</span><a href="#local-6989586621679088081"><span class="hs-identifier hs-var">p</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-95"></span><span>
+</span><span id="line-96"></span><span>    </span><span class="annot"><a href="#local-6989586621679088082"><span class="hs-identifier hs-type">toEither</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-97"></span><span>        </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679087746"><span class="annot"><a href="#local-6989586621679087746"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="#local-6989586621679087746"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Either</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="annot"><a href="#local-6989586621679087746"><span class="hs-identifier hs-type">a</span></a></span><span>
+</span><span id="line-98"></span><span>    </span><span id="local-6989586621679088082"><span class="annot"><span class="annottext">toEither :: forall a. (ByteString -&gt; Maybe a) -&gt; Int -&gt; Either Text a
+</span><a href="#local-6989586621679088082"><span class="hs-identifier hs-var hs-var">toEither</span></a></span></span><span> </span><span id="local-6989586621679088083"><span class="annot"><span class="annottext">ByteString -&gt; Maybe a
+</span><a href="#local-6989586621679088083"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span id="local-6989586621679088084"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088084"><span class="hs-identifier hs-var">i</span></a></span></span><span>
+</span><span id="line-99"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int -&gt; Bool
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#validAt"><span class="hs-identifier hs-var">validAt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088060"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088084"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Either Text a
+forall a b. a -&gt; Either a b
+</span><span class="hs-identifier hs-var">Left</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Text
+</span><span class="hs-identifier hs-var">TE.decodeUtf8Lenient</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679088087"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-100"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Maybe a
+</span><a href="#local-6989586621679088083"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679088087"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-101"></span><span>            </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679088088"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679088088"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">a -&gt; Either Text a
+forall a b. b -&gt; Either a b
+</span><span class="hs-identifier hs-var">Right</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679088088"><span class="hs-identifier hs-var">v</span></a></span><span>
+</span><span id="line-102"></span><span>            </span><span class="annot"><span class="annottext">Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Either Text a
+forall a b. a -&gt; Either a b
+</span><span class="hs-identifier hs-var">Left</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Text
+</span><span class="hs-identifier hs-var">TE.decodeUtf8Lenient</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679088087"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-103"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-104"></span><span>        </span><span id="local-6989586621679088087"><span class="annot"><span class="annottext">bs :: ByteString
+</span><a href="#local-6989586621679088087"><span class="hs-identifier hs-var hs-var">bs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Cells -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cellAt"><span class="hs-identifier hs-var">cellAt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088060"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088084"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-105"></span><span>
+</span><span id="line-106"></span><span>    </span><span class="annot"><a href="#local-6989586621679088066"><span class="hs-identifier hs-type">textEither</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Either</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-107"></span><span>    </span><span id="local-6989586621679088066"><span class="annot"><span class="annottext">textEither :: Int -&gt; Either Text Text
+</span><a href="#local-6989586621679088066"><span class="hs-identifier hs-var hs-var">textEither</span></a></span></span><span> </span><span id="local-6989586621679088089"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088089"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-108"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679088090"><span class="annot"><span class="annottext">t :: Text
+</span><a href="#local-6989586621679088090"><span class="hs-identifier hs-var hs-var">t</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Text
+</span><span class="hs-identifier hs-var">TE.decodeUtf8Lenient</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cellAt"><span class="hs-identifier hs-var">cellAt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088060"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088089"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-109"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int -&gt; Bool
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#validAt"><span class="hs-identifier hs-var">validAt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088060"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088089"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Bool
+</span><span class="hs-identifier hs-var">T.null</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679088090"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Either Text Text
+forall a b. a -&gt; Either a b
+</span><span class="hs-identifier hs-var">Left</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679088090"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Either Text Text
+forall a b. b -&gt; Either a b
+</span><span class="hs-identifier hs-var">Right</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679088090"><span class="hs-identifier hs-var">t</span></a></span><span>
+</span><span id="line-110"></span><span>
+</span><span id="line-111"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSBool"><span class="hs-identifier hs-type">handleBSBool</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span>
+</span><span id="line-112"></span><span id="handleBSBool"><span class="annot"><span class="annottext">handleBSBool :: Cells -&gt; Maybe Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSBool"><span class="hs-identifier hs-var hs-var">handleBSBool</span></a></span></span><span> </span><span id="local-6989586621679088093"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088093"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-113"></span><span>    </span><span class="annot"><span class="annottext">(Maybe (Vector Word8) -&gt; Vector Bool -&gt; Column)
+-&gt; (Maybe (Vector Word8), Vector Bool) -&gt; Column
+forall a b c. (a -&gt; b -&gt; c) -&gt; (a, b) -&gt; c
+</span><span class="hs-identifier hs-var">uncurry</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Word8) -&gt; Vector Bool -&gt; Column
+forall a.
+(Columnable a, Unbox a) =&gt;
+Maybe (Vector Word8) -&gt; Vector a -&gt; Column
+</span><span class="hs-identifier hs-var">UnboxedColumn</span></span><span>
+</span><span id="line-114"></span><span>        </span><span class="annot"><span class="annottext">((Maybe (Vector Word8), Vector Bool) -&gt; Column)
+-&gt; Maybe (Maybe (Vector Word8), Vector Bool) -&gt; Maybe Column
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-operator hs-var">&lt;$&gt;</span></span><span> </span><span class="annot"><span class="annottext">Bool
+-&gt; (Int -&gt; Maybe Bool)
+-&gt; Cells
+-&gt; Maybe (Maybe (Vector Word8), Vector Bool)
+forall a.
+Unbox a =&gt;
+a
+-&gt; (Int -&gt; Maybe a)
+-&gt; Cells
+-&gt; Maybe (Maybe (Vector Word8), Vector a)
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#parseUnboxedCells"><span class="hs-identifier hs-var">parseUnboxedCells</span></a></span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">False</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679088098"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088098"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Cells
+-&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; Maybe Bool) -&gt; Maybe Bool
+forall r. Cells -&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier hs-var">withCell</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088093"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088098"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Bool
+</span><span class="hs-identifier hs-var">parseBoolFieldSlice</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088093"><span class="hs-identifier hs-var">cells</span></a></span><span>
+</span><span id="line-115"></span><span>
+</span><span id="line-116"></span><span class="annot"><span class="hs-comment">{- | Int columns: one fused pass with in-place Int -&gt; Double promotion
+('promoteIntColumnIndexed', audit T2) instead of the full-column Double
+re-parse; both parsers are the WS-B slice parsers (bit-exact with the
+old @readByteString*@ pair).
+-}</span></span><span>
+</span><span id="line-121"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSInt"><span class="hs-identifier hs-type">handleBSInt</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span>
+</span><span id="line-122"></span><span id="handleBSInt"><span class="annot"><span class="annottext">handleBSInt :: Cells -&gt; Maybe Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSInt"><span class="hs-identifier hs-var hs-var">handleBSInt</span></a></span></span><span> </span><span id="local-6989586621679088100"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088100"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-123"></span><span>    </span><span class="annot"><span class="annottext">Int
+-&gt; (Int -&gt; Bool)
+-&gt; (Int -&gt; Maybe Int)
+-&gt; (Int -&gt; Maybe Double)
+-&gt; Maybe Column
+</span><span class="hs-identifier hs-var">promoteIntColumnIndexed</span></span><span>
+</span><span id="line-124"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cLen"><span class="hs-identifier hs-var">cLen</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088100"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-125"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="annot"><span class="annottext">(Bool -&gt; Bool) -&gt; (Int -&gt; Bool) -&gt; Int -&gt; Bool
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">Cells -&gt; Int -&gt; Bool
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#validAt"><span class="hs-identifier hs-var">validAt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088100"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-126"></span><span>        </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679088102"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088102"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Cells
+-&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; Maybe Int) -&gt; Maybe Int
+forall r. Cells -&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier hs-var">withCell</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088100"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088102"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Int
+</span><span class="hs-identifier hs-var">parseIntFieldSlice</span></span><span class="hs-special">)</span><span>
+</span><span id="line-127"></span><span>        </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679088103"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088103"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Cells
+-&gt; Int
+-&gt; (ByteString -&gt; Int -&gt; Int -&gt; Maybe Double)
+-&gt; Maybe Double
+forall r. Cells -&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier hs-var">withCell</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088100"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088103"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Double
+</span><span class="hs-identifier hs-var">parseDoubleFieldSlice</span></span><span class="hs-special">)</span><span>
+</span><span id="line-128"></span><span>
+</span><span id="line-129"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSDouble"><span class="hs-identifier hs-type">handleBSDouble</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span>
+</span><span id="line-130"></span><span id="handleBSDouble"><span class="annot"><span class="annottext">handleBSDouble :: Cells -&gt; Maybe Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSDouble"><span class="hs-identifier hs-var hs-var">handleBSDouble</span></a></span></span><span> </span><span id="local-6989586621679088104"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088104"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-131"></span><span>    </span><span class="annot"><span class="annottext">(Maybe (Vector Word8) -&gt; Vector Double -&gt; Column)
+-&gt; (Maybe (Vector Word8), Vector Double) -&gt; Column
+forall a b c. (a -&gt; b -&gt; c) -&gt; (a, b) -&gt; c
+</span><span class="hs-identifier hs-var">uncurry</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Word8) -&gt; Vector Double -&gt; Column
+forall a.
+(Columnable a, Unbox a) =&gt;
+Maybe (Vector Word8) -&gt; Vector a -&gt; Column
+</span><span class="hs-identifier hs-var">UnboxedColumn</span></span><span>
+</span><span id="line-132"></span><span>        </span><span class="annot"><span class="annottext">((Maybe (Vector Word8), Vector Double) -&gt; Column)
+-&gt; Maybe (Maybe (Vector Word8), Vector Double) -&gt; Maybe Column
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-operator hs-var">&lt;$&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+-&gt; (Int -&gt; Maybe Double)
+-&gt; Cells
+-&gt; Maybe (Maybe (Vector Word8), Vector Double)
+forall a.
+Unbox a =&gt;
+a
+-&gt; (Int -&gt; Maybe a)
+-&gt; Cells
+-&gt; Maybe (Maybe (Vector Word8), Vector a)
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#parseUnboxedCells"><span class="hs-identifier hs-var">parseUnboxedCells</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679088105"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088105"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Cells
+-&gt; Int
+-&gt; (ByteString -&gt; Int -&gt; Int -&gt; Maybe Double)
+-&gt; Maybe Double
+forall r. Cells -&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier hs-var">withCell</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088104"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088105"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Double
+</span><span class="hs-identifier hs-var">parseDoubleFieldSlice</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088104"><span class="hs-identifier hs-var">cells</span></a></span><span>
+</span><span id="line-133"></span><span>
+</span><span id="line-134"></span><span class="hs-comment">-- Dates are boxed ('Day' isn't 'VU.Unbox'), so fuse into a V.Vector</span><span>
+</span><span id="line-135"></span><span class="hs-comment">-- (Maybe Day) in one pass.  Bails on the first non-null cell that</span><span>
+</span><span id="line-136"></span><span class="hs-comment">-- fails to parse.</span><span>
+</span><span id="line-137"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSDate"><span class="hs-identifier hs-type">handleBSDate</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span>
+</span><span id="line-138"></span><span id="handleBSDate"><span class="annot"><span class="annottext">handleBSDate :: String -&gt; Cells -&gt; Maybe Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSDate"><span class="hs-identifier hs-var hs-var">handleBSDate</span></a></span></span><span> </span><span id="local-6989586621679088106"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088106"><span class="hs-identifier hs-var">dfmt</span></a></span></span><span> </span><span id="local-6989586621679088107"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088107"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-139"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Maybe Day) -&gt; Cells -&gt; Maybe (Bool, Vector (Maybe Day))
+forall a.
+(Int -&gt; Maybe a) -&gt; Cells -&gt; Maybe (Bool, Vector (Maybe a))
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#parseBoxedMaybeCells"><span class="hs-identifier hs-var">parseBoxedMaybeCells</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">String -&gt; Cells -&gt; Int -&gt; Maybe Day
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#dateSliceParser"><span class="hs-identifier hs-var">dateSliceParser</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088106"><span class="hs-identifier hs-var">dfmt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088107"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088107"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-140"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679088109"><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679088109"><span class="hs-identifier hs-var">anyNull</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679088110"><span class="annot"><span class="annottext">Vector (Maybe Day)
+</span><a href="#local-6989586621679088110"><span class="hs-identifier hs-var">out</span></a></span></span><span class="hs-special">)</span><span>
+</span><span id="line-141"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679088109"><span class="hs-identifier hs-var">anyNull</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Column -&gt; Maybe Column
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Maybe Day) -&gt; Column
+forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+Vector a -&gt; Column
+</span><span class="hs-identifier hs-var">fromVector</span></span><span> </span><span class="annot"><span class="annottext">Vector (Maybe Day)
+</span><a href="#local-6989586621679088110"><span class="hs-identifier hs-var">out</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-142"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Column -&gt; Maybe Column
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Day -&gt; Column
+forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+Vector a -&gt; Column
+</span><span class="hs-identifier hs-var">fromVector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Maybe Day -&gt; Maybe Day) -&gt; Vector (Maybe Day) -&gt; Vector Day
+forall a b. (a -&gt; Maybe b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">V.mapMaybe</span></span><span> </span><span class="annot"><span class="annottext">Maybe Day -&gt; Maybe Day
+forall a. a -&gt; a
+</span><span class="hs-identifier hs-var">id</span></span><span> </span><span class="annot"><span class="annottext">Vector (Maybe Day)
+</span><a href="#local-6989586621679088110"><span class="hs-identifier hs-var">out</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-143"></span><span>        </span><span class="annot"><span class="annottext">Maybe (Bool, Vector (Maybe Day))
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe Column
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-144"></span><span>
+</span><span id="line-145"></span><span class="annot"><span class="hs-comment">{- | Text columns build through the WS-C 'TextBuilder': one shared byte
+array + offsets, 'Data.Text.Text' values sliced off it at freeze (UTF-8
+validated once, lenient per-field decode only when invalid).
+-}</span></span><span>
+</span><span id="line-149"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#textColumn"><span class="hs-identifier hs-type">textColumn</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span>
+</span><span id="line-150"></span><span id="textColumn"><span class="annot"><span class="annottext">textColumn :: Cells -&gt; IO Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#textColumn"><span class="hs-identifier hs-var hs-var">textColumn</span></a></span></span><span> </span><span id="local-6989586621679088113"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088113"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-151"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679088114"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679088114"><span class="hs-identifier hs-var hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Cells -&gt; Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cLen"><span class="hs-identifier hs-var">cLen</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088113"><span class="hs-identifier hs-var">cells</span></a></span><span>
+</span><span id="line-152"></span><span>    </span><span id="local-6989586621679088115"><span class="annot"><a href="#local-6989586621679088115"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">ST RealWorld (TextBuilder RealWorld) -&gt; IO (TextBuilder RealWorld)
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; ST RealWorld (TextBuilder RealWorld)
+forall s. Int -&gt; Int -&gt; ST s (TextBuilder s)
+</span><span class="hs-identifier hs-var">newTextBuilder</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088114"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088114"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-153"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">BSU.unsafeUseAsCStringLen</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#cBS"><span class="hs-identifier hs-var">cBS</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679088113"><span class="hs-identifier hs-type">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span class="hs-special">(</span><span id="local-6989586621679088120"><span class="annot"><span class="annottext">Ptr CChar
+</span><a href="#local-6989586621679088120"><span class="hs-identifier hs-var">p</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-154"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679088121"><span class="annot"><span class="annottext">base :: Ptr Word8
+</span><a href="#local-6989586621679088121"><span class="hs-identifier hs-var hs-var">base</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Ptr CChar -&gt; Ptr Word8
+forall a b. Ptr a -&gt; Ptr b
+</span><span class="hs-identifier hs-var">castPtr</span></span><span> </span><span class="annot"><span class="annottext">Ptr CChar
+</span><a href="#local-6989586621679088120"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ptr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span>
+</span><span id="line-155"></span><span>            </span><span id="local-6989586621679088122"><span class="annot"><span class="annottext">go :: Int -&gt; IO ()
+</span><a href="#local-6989586621679088122"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679088123"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088123"><span class="hs-identifier hs-var">i</span></a></span></span><span>
+</span><span id="line-156"></span><span>                </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088123"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088114"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">() -&gt; IO ()
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-157"></span><span>                </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-158"></span><span>                    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679088124"><span class="annot"><span class="annottext">s :: Int
+</span><a href="#local-6989586621679088124"><span class="hs-identifier hs-var hs-var hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Vector Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cOffs"><span class="hs-identifier hs-var">cOffs</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088113"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088123"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-159"></span><span>                        </span><span id="local-6989586621679088126"><span class="annot"><span class="annottext">e :: Int
+</span><a href="#local-6989586621679088126"><span class="hs-identifier hs-var hs-var hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Vector Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cOffs"><span class="hs-identifier hs-var">cOffs</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088113"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088123"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-160"></span><span>                    </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int -&gt; Bool
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#validAt"><span class="hs-identifier hs-var">validAt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088113"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088123"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-161"></span><span>                        </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextBuilder RealWorld -&gt; ST RealWorld ()
+forall s. TextBuilder s -&gt; ST s ()
+forall (b :: * -&gt; *) s. ColumnBuilder b =&gt; b s -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendNull</span></span><span> </span><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679088115"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-162"></span><span>                        </span><span class="hs-keyword">else</span><span>
+</span><span id="line-163"></span><span>                            </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088124"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-164"></span><span>                                </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextBuilder RealWorld -&gt; Ptr Word8 -&gt; Int -&gt; ST RealWorld ()
+forall s. TextBuilder s -&gt; Ptr Word8 -&gt; Int -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendTextSliceFromPtr</span></span><span> </span><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679088115"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Ptr Word8
+</span><a href="#local-6989586621679088121"><span class="hs-identifier hs-var">base</span></a></span><span> </span><span class="annot"><span class="annottext">Ptr Word8 -&gt; Int -&gt; Ptr Word8
+forall a b. Ptr a -&gt; Int -&gt; Ptr b
+</span><span class="hs-operator hs-var">`plusPtr`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088124"><span class="hs-identifier hs-var">s</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088126"><span class="hs-identifier hs-var">e</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088124"><span class="hs-identifier hs-var">s</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-165"></span><span>                                </span><span class="hs-keyword">else</span><span>
+</span><span id="line-166"></span><span>                                    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679088130"><span class="annot"><span class="annottext">cell :: ByteString
+</span><a href="#local-6989586621679088130"><span class="hs-identifier hs-var hs-var">cell</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Cells -&gt; IntMap ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cEsc"><span class="hs-identifier hs-var">cEsc</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088113"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">IntMap ByteString -&gt; Int -&gt; ByteString
+forall a. IntMap a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">IM.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088126"><span class="hs-identifier hs-var">e</span></a></span><span>
+</span><span id="line-167"></span><span>                                     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; (CStringLen -&gt; IO ()) -&gt; IO ()
+forall a. ByteString -&gt; (CStringLen -&gt; IO a) -&gt; IO a
+</span><span class="hs-identifier hs-var">BSU.unsafeUseAsCStringLen</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679088130"><span class="hs-identifier hs-var">cell</span></a></span><span> </span><span class="annot"><span class="annottext">((CStringLen -&gt; IO ()) -&gt; IO ()) -&gt; (CStringLen -&gt; IO ()) -&gt; IO ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span class="hs-special">(</span><span id="local-6989586621679088133"><span class="annot"><span class="annottext">Ptr CChar
+</span><a href="#local-6989586621679088133"><span class="hs-identifier hs-var">q</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679088134"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088134"><span class="hs-identifier hs-var">l</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-168"></span><span>                                            </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span>
+</span><span id="line-169"></span><span>                                                </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextBuilder RealWorld -&gt; Ptr Word8 -&gt; Int -&gt; ST RealWorld ()
+forall s. TextBuilder s -&gt; Ptr Word8 -&gt; Int -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendTextSliceFromPtr</span></span><span> </span><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679088115"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Ptr CChar -&gt; Ptr Word8
+forall a b. Ptr a -&gt; Ptr b
+</span><span class="hs-identifier hs-var">castPtr</span></span><span> </span><span class="annot"><span class="annottext">Ptr CChar
+</span><a href="#local-6989586621679088133"><span class="hs-identifier hs-var">q</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088134"><span class="hs-identifier hs-var">l</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-170"></span><span>                    </span><span class="annot"><span class="annottext">Int -&gt; IO ()
+</span><a href="#local-6989586621679088122"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088123"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-171"></span><span>        </span><span class="annot"><span class="annottext">Int -&gt; IO ()
+</span><a href="#local-6989586621679088122"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-172"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">freezeBuilder</span></span><span> </span><span class="annot"><a href="#local-6989586621679088115"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-173"></span><span>
+</span><span id="line-174"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSNo"><span class="hs-identifier hs-type">handleBSNo</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span>
+</span><span id="line-175"></span><span id="handleBSNo"><span class="annot"><span class="annottext">handleBSNo :: String -&gt; Cells -&gt; IO Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSNo"><span class="hs-identifier hs-var hs-var">handleBSNo</span></a></span></span><span> </span><span id="local-6989586621679088136"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088136"><span class="hs-identifier hs-var">dfmt</span></a></span></span><span> </span><span id="local-6989586621679088137"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088137"><span class="hs-identifier hs-var">cells</span></a></span></span><span>
+</span><span id="line-176"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">(Word8 -&gt; Bool) -&gt; Vector Word8 -&gt; Bool
+forall a. Unbox a =&gt; (a -&gt; Bool) -&gt; Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">VU.all</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Vector Word8
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cValid"><span class="hs-identifier hs-var">cValid</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088137"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-177"></span><span>        </span><span class="annot"><span class="annottext">Column -&gt; IO Column
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Maybe Text) -&gt; Column
+forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+Vector a -&gt; Column
+</span><span class="hs-identifier hs-var">fromVector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Maybe Text -&gt; Vector (Maybe Text)
+forall a. Int -&gt; a -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.replicate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cLen"><span class="hs-identifier hs-var">cLen</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088137"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe Text
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-178"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679088140"><span class="annot"><span class="annottext">Maybe (Vector Word8)
+</span><a href="#local-6989586621679088140"><span class="hs-identifier hs-var">mbm</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679088141"><span class="annot"><span class="annottext">Vector Bool
+</span><a href="#local-6989586621679088141"><span class="hs-identifier hs-var">out</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span>
+</span><span id="line-179"></span><span>        </span><span class="annot"><span class="annottext">Bool
+-&gt; (Int -&gt; Maybe Bool)
+-&gt; Cells
+-&gt; Maybe (Maybe (Vector Word8), Vector Bool)
+forall a.
+Unbox a =&gt;
+a
+-&gt; (Int -&gt; Maybe a)
+-&gt; Cells
+-&gt; Maybe (Maybe (Vector Word8), Vector a)
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#parseUnboxedCells"><span class="hs-identifier hs-var">parseUnboxedCells</span></a></span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">False</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679088142"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088142"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Cells
+-&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; Maybe Bool) -&gt; Maybe Bool
+forall r. Cells -&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier hs-var">withCell</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088137"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088142"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Bool
+</span><span class="hs-identifier hs-var">parseBoolFieldSlice</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088137"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-180"></span><span>        </span><span class="annot"><span class="annottext">Column -&gt; IO Column
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Vector Word8) -&gt; Vector Bool -&gt; Column
+forall a.
+(Columnable a, Unbox a) =&gt;
+Maybe (Vector Word8) -&gt; Vector a -&gt; Column
+</span><span class="hs-identifier hs-var">UnboxedColumn</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Word8)
+</span><a href="#local-6989586621679088140"><span class="hs-identifier hs-var">mbm</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Bool
+</span><a href="#local-6989586621679088141"><span class="hs-identifier hs-var">out</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-181"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679088143"><span class="annot"><span class="annottext">Maybe (Vector Word8)
+</span><a href="#local-6989586621679088143"><span class="hs-identifier hs-var">mbm</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679088144"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679088144"><span class="hs-identifier hs-var">out</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span>
+</span><span id="line-182"></span><span>        </span><span class="annot"><span class="annottext">Int
+-&gt; (Int -&gt; Maybe Int)
+-&gt; Cells
+-&gt; Maybe (Maybe (Vector Word8), Vector Int)
+forall a.
+Unbox a =&gt;
+a
+-&gt; (Int -&gt; Maybe a)
+-&gt; Cells
+-&gt; Maybe (Maybe (Vector Word8), Vector a)
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#parseUnboxedCells"><span class="hs-identifier hs-var">parseUnboxedCells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679088145"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088145"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Cells
+-&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; Maybe Int) -&gt; Maybe Int
+forall r. Cells -&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier hs-var">withCell</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088137"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088145"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Int
+</span><span class="hs-identifier hs-var">parseIntFieldSlice</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088137"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-183"></span><span>        </span><span class="annot"><span class="annottext">Column -&gt; IO Column
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Vector Word8) -&gt; Vector Int -&gt; Column
+forall a.
+(Columnable a, Unbox a) =&gt;
+Maybe (Vector Word8) -&gt; Vector a -&gt; Column
+</span><span class="hs-identifier hs-var">UnboxedColumn</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Word8)
+</span><a href="#local-6989586621679088143"><span class="hs-identifier hs-var">mbm</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679088144"><span class="hs-identifier hs-var">out</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-184"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679088146"><span class="annot"><span class="annottext">Maybe (Vector Word8)
+</span><a href="#local-6989586621679088146"><span class="hs-identifier hs-var">mbm</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679088147"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679088147"><span class="hs-identifier hs-var">out</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span>
+</span><span id="line-185"></span><span>        </span><span class="annot"><span class="annottext">Double
+-&gt; (Int -&gt; Maybe Double)
+-&gt; Cells
+-&gt; Maybe (Maybe (Vector Word8), Vector Double)
+forall a.
+Unbox a =&gt;
+a
+-&gt; (Int -&gt; Maybe a)
+-&gt; Cells
+-&gt; Maybe (Maybe (Vector Word8), Vector a)
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#parseUnboxedCells"><span class="hs-identifier hs-var">parseUnboxedCells</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679088148"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088148"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Cells
+-&gt; Int
+-&gt; (ByteString -&gt; Int -&gt; Int -&gt; Maybe Double)
+-&gt; Maybe Double
+forall r. Cells -&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier hs-var">withCell</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088137"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088148"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Double
+</span><span class="hs-identifier hs-var">parseDoubleFieldSlice</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088137"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-186"></span><span>        </span><span class="annot"><span class="annottext">Column -&gt; IO Column
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Vector Word8) -&gt; Vector Double -&gt; Column
+forall a.
+(Columnable a, Unbox a) =&gt;
+Maybe (Vector Word8) -&gt; Vector a -&gt; Column
+</span><span class="hs-identifier hs-var">UnboxedColumn</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Word8)
+</span><a href="#local-6989586621679088146"><span class="hs-identifier hs-var">mbm</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679088147"><span class="hs-identifier hs-var">out</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-187"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IO Column -&gt; (Column -&gt; IO Column) -&gt; Maybe Column -&gt; IO Column
+forall b a. b -&gt; (a -&gt; b) -&gt; Maybe a -&gt; b
+</span><span class="hs-identifier hs-var">maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; IO Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#textColumn"><span class="hs-identifier hs-var">textColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088137"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Column -&gt; IO Column
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">String -&gt; Cells -&gt; Maybe Column
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#handleBSDate"><span class="hs-identifier hs-var">handleBSDate</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679088136"><span class="hs-identifier hs-var">dfmt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088137"><span class="hs-identifier hs-var">cells</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-188"></span><span>
+</span><span id="line-189"></span><span class="hs-comment">-- Boxed counterpart to 'parseUnboxedCells' for types that aren't</span><span>
+</span><span id="line-190"></span><span class="hs-comment">-- 'VU.Unbox' (e.g. 'Day').  Same one-pass + early-bail shape.</span><span>
+</span><span id="line-191"></span><span id="local-6989586621679087761"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#parseBoxedMaybeCells"><span class="hs-identifier hs-type">parseBoxedMaybeCells</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-192"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="#local-6989586621679087761"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="#local-6989586621679087761"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span></span><span>
+</span><span id="line-193"></span><span id="parseBoxedMaybeCells"><span class="annot"><span class="annottext">parseBoxedMaybeCells :: forall a.
+(Int -&gt; Maybe a) -&gt; Cells -&gt; Maybe (Bool, Vector (Maybe a))
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#parseBoxedMaybeCells"><span class="hs-identifier hs-var hs-var">parseBoxedMaybeCells</span></a></span></span><span> </span><span id="local-6989586621679088149"><span class="annot"><span class="annottext">Int -&gt; Maybe a
+</span><a href="#local-6989586621679088149"><span class="hs-identifier hs-var">parser</span></a></span></span><span> </span><span id="local-6989586621679088150"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088150"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s (Maybe (Bool, Vector (Maybe a))))
+-&gt; Maybe (Bool, Vector (Maybe a))
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s (Maybe (Bool, Vector (Maybe a))))
+ -&gt; Maybe (Bool, Vector (Maybe a)))
+-&gt; (forall s. ST s (Maybe (Bool, Vector (Maybe a))))
+-&gt; Maybe (Bool, Vector (Maybe a))
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-194"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679088169"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679088169"><span class="hs-identifier hs-var hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Cells -&gt; Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cLen"><span class="hs-identifier hs-var">cLen</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088150"><span class="hs-identifier hs-var">cells</span></a></span><span>
+</span><span id="line-195"></span><span>    </span><span id="local-6989586621679088170"><span class="annot"><a href="#local-6989586621679088170"><span class="hs-identifier hs-var">out</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ST s (MVector (PrimState (ST s)) (Maybe a))
+forall (m :: * -&gt; *) a.
+PrimMonad m =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VM.new</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088169"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-196"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679088172"><span class="annot"><a href="#local-6989586621679088172"><span class="hs-identifier hs-var hs-var">loop</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679088173"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088173"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679088174"><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679088174"><span class="hs-identifier hs-var">anyNull</span></a></span></span><span>
+</span><span id="line-197"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088173"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088169"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-198"></span><span>                </span><span id="local-6989586621679088175"><span class="annot"><a href="#local-6989586621679088175"><span class="hs-identifier hs-var">frozen</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) (Maybe a) -&gt; ST s (Vector (Maybe a))
+forall (m :: * -&gt; *) a.
+PrimMonad m =&gt;
+MVector (PrimState m) a -&gt; m (Vector a)
+</span><span class="hs-identifier hs-var">V.unsafeFreeze</span></span><span> </span><span class="annot"><span class="annottext">MVector s (Maybe a)
+MVector (PrimState (ST s)) (Maybe a)
+</span><a href="#local-6989586621679088170"><span class="hs-identifier hs-var">out</span></a></span><span>
+</span><span id="line-199"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679088174"><span class="hs-identifier hs-type">anyNull</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679088175"><span class="hs-identifier hs-type">frozen</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-200"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int -&gt; Bool
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#validAt"><span class="hs-identifier hs-var">validAt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088150"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088173"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-201"></span><span>                </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) (Maybe a) -&gt; Int -&gt; Maybe a -&gt; ST s ()
+forall (m :: * -&gt; *) a.
+PrimMonad m =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">MVector s (Maybe a)
+MVector (PrimState (ST s)) (Maybe a)
+</span><a href="#local-6989586621679088170"><span class="hs-identifier hs-var">out</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088173"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe a
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-202"></span><span>                </span><span class="annot"><span class="annottext">Int -&gt; Bool -&gt; ST s (Maybe (Bool, Vector (Maybe a)))
+</span><a href="#local-6989586621679088172"><span class="hs-identifier hs-var">loop</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088173"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span>
+</span><span id="line-203"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Maybe a
+</span><a href="#local-6989586621679088149"><span class="hs-identifier hs-var">parser</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088173"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-204"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679088178"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679088178"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-205"></span><span>                    </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) (Maybe a) -&gt; Int -&gt; Maybe a -&gt; ST s ()
+forall (m :: * -&gt; *) a.
+PrimMonad m =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">MVector s (Maybe a)
+MVector (PrimState (ST s)) (Maybe a)
+</span><a href="#local-6989586621679088170"><span class="hs-identifier hs-var">out</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088173"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a -&gt; Maybe a
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679088178"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-206"></span><span>                    </span><span class="annot"><span class="annottext">Int -&gt; Bool -&gt; ST s (Maybe (Bool, Vector (Maybe a)))
+</span><a href="#local-6989586621679088172"><span class="hs-identifier hs-var">loop</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088173"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679088174"><span class="hs-identifier hs-var">anyNull</span></a></span><span>
+</span><span id="line-207"></span><span>                </span><span class="annot"><span class="annottext">Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (Bool, Vector (Maybe a))
+-&gt; ST s (Maybe (Bool, Vector (Maybe a)))
+forall a. a -&gt; ST s a
+forall (m :: * -&gt; *) a. Monad m =&gt; a -&gt; m a
+</span><span class="hs-identifier hs-var">return</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Bool, Vector (Maybe a))
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-208"></span><span>    </span><span class="annot"><a href="#local-6989586621679088172"><span class="hs-identifier hs-type">loop</span></a></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">False</span></span><span>
+</span><span id="line-209"></span><span>
+</span><span id="line-210"></span><span class="annot"><span class="hs-comment">{- | One-pass fused parse into a typed unboxed column, reading
+nullability from the builder's validity vector. Returns @Just@ only
+when every non-null cell parses; the first unparseable cell
+short-circuits so the caller can fall back to the next assumption.
+-}</span></span><span>
+</span><span id="line-215"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#parseUnboxedCells"><span class="hs-identifier hs-type">parseUnboxedCells</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-216"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679087757"><span class="annot"><a href="#local-6989586621679087757"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span>
+</span><span id="line-217"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Unbox</span></span><span> </span><span class="annot"><a href="#local-6989586621679087757"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span>
+</span><span id="line-218"></span><span>    </span><span class="annot"><a href="#local-6989586621679087757"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-219"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="#local-6989586621679087757"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-220"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-221"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bitmap</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679087757"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-222"></span><span id="parseUnboxedCells"><span class="annot"><span class="annottext">parseUnboxedCells :: forall a.
+Unbox a =&gt;
+a
+-&gt; (Int -&gt; Maybe a)
+-&gt; Cells
+-&gt; Maybe (Maybe (Vector Word8), Vector a)
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#parseUnboxedCells"><span class="hs-identifier hs-var hs-var">parseUnboxedCells</span></a></span></span><span> </span><span id="local-6989586621679088181"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679088181"><span class="hs-identifier hs-var">nullValue</span></a></span></span><span> </span><span id="local-6989586621679088182"><span class="annot"><span class="annottext">Int -&gt; Maybe a
+</span><a href="#local-6989586621679088182"><span class="hs-identifier hs-var">parser</span></a></span></span><span> </span><span id="local-6989586621679088183"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088183"><span class="hs-identifier hs-var">cells</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s (Maybe (Maybe (Vector Word8), Vector a)))
+-&gt; Maybe (Maybe (Vector Word8), Vector a)
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s (Maybe (Maybe (Vector Word8), Vector a)))
+ -&gt; Maybe (Maybe (Vector Word8), Vector a))
+-&gt; (forall s. ST s (Maybe (Maybe (Vector Word8), Vector a)))
+-&gt; Maybe (Maybe (Vector Word8), Vector a)
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-223"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679088212"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679088212"><span class="hs-identifier hs-var hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Cells -&gt; Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cLen"><span class="hs-identifier hs-var">cLen</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088183"><span class="hs-identifier hs-var">cells</span></a></span><span>
+</span><span id="line-224"></span><span>    </span><span id="local-6989586621679088213"><span class="annot"><a href="#local-6989586621679088213"><span class="hs-identifier hs-var">values</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ST s (MVector (PrimState (ST s)) a)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.unsafeNew</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088212"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-225"></span><span>    </span><span id="local-6989586621679088215"><span class="annot"><a href="#local-6989586621679088215"><span class="hs-identifier hs-var">vmask</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeNew</span></span><span> </span><span class="annot"><a href="#local-6989586621679088212"><span class="hs-identifier hs-type">n</span></a></span><span>
+</span><span id="line-226"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679088216"><span class="annot"><a href="#local-6989586621679088216"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679088217"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088217"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679088218"><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679088218"><span class="hs-identifier hs-var">anyNull</span></a></span></span><span>
+</span><span id="line-227"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088217"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088212"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">STVector s a
+-&gt; STVector s Word8
+-&gt; Bool
+-&gt; ST s (Maybe (Maybe (Vector Word8), Vector a))
+forall a s.
+Unbox a =&gt;
+STVector s a
+-&gt; STVector s Word8
+-&gt; Bool
+-&gt; ST s (Maybe (Maybe (Vector Word8), Vector a))
+</span><span class="hs-identifier hs-var">finalizeParseResult</span></span><span> </span><span class="annot"><span class="annottext">STVector s a
+</span><a href="#local-6989586621679088213"><span class="hs-identifier hs-var">values</span></a></span><span> </span><span class="annot"><span class="annottext">STVector s Word8
+</span><a href="#local-6989586621679088215"><span class="hs-identifier hs-var">vmask</span></a></span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679088218"><span class="hs-identifier hs-var">anyNull</span></a></span><span>
+</span><span id="line-228"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Int -&gt; Bool
+</span><a href="DataFrame.IO.CSV.Internal.Infer.html#validAt"><span class="hs-identifier hs-var">validAt</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679088183"><span class="hs-identifier hs-var">cells</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088217"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-229"></span><span>                </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Word8 -&gt; Int -&gt; Word8 -&gt; ST s ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">STVector s Word8
+MVector (PrimState (ST s)) Word8
+</span><a href="#local-6989586621679088215"><span class="hs-identifier hs-var">vmask</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088217"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-230"></span><span>                </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) a -&gt; Int -&gt; a -&gt; ST s ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">STVector s a
+MVector (PrimState (ST s)) a
+</span><a href="#local-6989586621679088213"><span class="hs-identifier hs-var">values</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088217"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679088181"><span class="hs-identifier hs-var">nullValue</span></a></span><span>
+</span><span id="line-231"></span><span>                </span><span class="annot"><span class="annottext">Int -&gt; Bool -&gt; ST s (Maybe (Maybe (Vector Word8), Vector a))
+</span><a href="#local-6989586621679088216"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088217"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span>
+</span><span id="line-232"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Maybe a
+</span><a href="#local-6989586621679088182"><span class="hs-identifier hs-var">parser</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088217"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-233"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679088221"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679088221"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-234"></span><span>                    </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Word8 -&gt; Int -&gt; Word8 -&gt; ST s ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">STVector s Word8
+MVector (PrimState (ST s)) Word8
+</span><a href="#local-6989586621679088215"><span class="hs-identifier hs-var">vmask</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088217"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-235"></span><span>                    </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) a -&gt; Int -&gt; a -&gt; ST s ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">STVector s a
+MVector (PrimState (ST s)) a
+</span><a href="#local-6989586621679088213"><span class="hs-identifier hs-var">values</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088217"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679088221"><span class="hs-identifier hs-var">v</span></a></span><span>
+</span><span id="line-236"></span><span>                    </span><span class="annot"><span class="annottext">Int -&gt; Bool -&gt; ST s (Maybe (Maybe (Vector Word8), Vector a))
+</span><a href="#local-6989586621679088216"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679088217"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679088218"><span class="hs-identifier hs-var">anyNull</span></a></span><span>
+</span><span id="line-237"></span><span>                </span><span class="annot"><span class="annottext">Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (Maybe (Vector Word8), Vector a)
+-&gt; ST s (Maybe (Maybe (Vector Word8), Vector a))
+forall a. a -&gt; ST s a
+forall (m :: * -&gt; *) a. Monad m =&gt; a -&gt; m a
+</span><span class="hs-identifier hs-var">return</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Maybe (Vector Word8), Vector a)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-238"></span><span>    </span><span class="annot"><a href="#local-6989586621679088216"><span class="hs-identifier hs-type">go</span></a></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">False</span></span><span>
+</span><span id="line-239"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Infer.html#parseUnboxedCells"><span class="hs-pragma hs-type">parseUnboxedCells</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-240"></span></pre></body></html>

@@ -1,0 +1,548 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-3"></span><span>
+</span><span id="line-4"></span><span class="annot"><span class="hs-comment">{- |
+Parallel chunked-probe join kernels. The build side is indexed once into a
+shared, read-only 'CompactIndex' (open-addressing, from
+&quot;DataFrame.Operations.Join&quot;); the probe side is split into @caps@ /contiguous/
+row ranges and probed in parallel by 'forkIO' workers (no sparks). Each worker
+makes two passes over its range &#8212; a count pass to size its slice, then a fill
+pass &#8212; and writes into the single shared output buffers at a precomputed
+prefix-sum offset. Because ranges are contiguous and laid out in range order,
+the produced @(probeIxs, buildIxs)@ vectors are /bit-for-bit identical/ to the
+sequential 'hashInnerKernel' \/ 'hashLeftKernel': probe rows appear in original
+order and, within a probe row, build matches in @ciSortedIndices@ order.
+
+This is the parallel==sequential correctness gate (see
+@tests/Operations/ParallelJoin.hs@). A sequential fallback is used when there is
+a single capability or the probe side is below 'parJoinThreshold'; the caller
+('innerJoin' \/ 'leftJoin') decides via 'shouldParallelizeJoin'.
+-}</span></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html"><span class="hs-identifier">DataFrame.Operations.JoinPar</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-22"></span><span>    </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#parInnerProbe"><span class="hs-identifier">parInnerProbe</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-23"></span><span>    </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#parLeftProbe"><span class="hs-identifier">parLeftProbe</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-24"></span><span>    </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#shouldParallelizeJoin"><span class="hs-identifier">shouldParallelizeJoin</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-25"></span><span>    </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#shouldParallelizeSmallBuildProbe"><span class="hs-identifier">shouldParallelizeSmallBuildProbe</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-26"></span><span>    </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#parJoinThreshold"><span class="hs-identifier">parJoinThreshold</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-27"></span><span>    </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#parBuildThreshold"><span class="hs-identifier">parBuildThreshold</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-28"></span><span>    </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#parProbeThreshold"><span class="hs-identifier">parProbeThreshold</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-29"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-30"></span><span>
+</span><span id="line-31"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Concurrent</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">forkIO</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">getNumCapabilities</span></span><span class="hs-special">)</span><span>
+</span><span id="line-32"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Concurrent.MVar</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">newEmptyMVar</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">putMVar</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">takeMVar</span></span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Exception</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">SomeException</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">throwIO</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">try</span></span><span class="hs-special">)</span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VUM</span></span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">System.IO.Unsafe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">unsafePerformIO</span></span><span class="hs-special">)</span><span>
+</span><span id="line-37"></span><span>
+</span><span id="line-38"></span><span class="annot"><span class="hs-comment">{- | Below this many probe rows the fork/coordination overhead is not worth it;
+the caller uses its sequential 'ST' kernel instead.
+-}</span></span><span>
+</span><span id="line-41"></span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#parJoinThreshold"><span class="hs-identifier hs-type">parJoinThreshold</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-42"></span><span id="parJoinThreshold"><span class="annot"><span class="annottext">parJoinThreshold :: Int
+</span><a href="DataFrame.Operations.JoinPar.html#parJoinThreshold"><span class="hs-identifier hs-var hs-var">parJoinThreshold</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">200000</span></span><span>
+</span><span id="line-43"></span><span>
+</span><span id="line-44"></span><span class="annot"><span class="hs-comment">{- | Below this many build rows the shared 'CompactIndex' is small and hot, so
+the sequential hash probe is already memory-bound-fast and the fork overhead
+loses (measured: a 1e4-row Text-key build probed by 1e7 rows is /slower/ in
+parallel). Parallelism only pays once the build index is large enough to spill
+cache &#8212; exactly the regime where sort-merge used to be chosen.
+-}</span></span><span>
+</span><span id="line-50"></span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#parBuildThreshold"><span class="hs-identifier hs-type">parBuildThreshold</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-51"></span><span id="parBuildThreshold"><span class="annot"><span class="annottext">parBuildThreshold :: Int
+</span><a href="DataFrame.Operations.JoinPar.html#parBuildThreshold"><span class="hs-identifier hs-var hs-var">parBuildThreshold</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">500000</span></span><span>
+</span><span id="line-52"></span><span>
+</span><span id="line-53"></span><span class="annot"><span class="hs-comment">{- | Whether a join should take the parallel probe path: more than one
+capability, a probe side of at least 'parJoinThreshold' rows, and a build side
+of at least 'parBuildThreshold' rows (a small/hot index is faster probed
+sequentially).
+-}</span></span><span>
+</span><span id="line-58"></span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#shouldParallelizeJoin"><span class="hs-identifier hs-type">shouldParallelizeJoin</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-59"></span><span id="shouldParallelizeJoin"><span class="annot"><span class="annottext">shouldParallelizeJoin :: Int -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Operations.JoinPar.html#shouldParallelizeJoin"><span class="hs-identifier hs-var hs-var">shouldParallelizeJoin</span></a></span></span><span> </span><span id="local-6989586621679146960"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146960"><span class="hs-identifier hs-var">probeRows</span></a></span></span><span> </span><span id="local-6989586621679146961"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146961"><span class="hs-identifier hs-var">buildRows</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-60"></span><span>    </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146960"><span class="hs-identifier hs-var">probeRows</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="DataFrame.Operations.JoinPar.html#parJoinThreshold"><span class="hs-identifier hs-var">parJoinThreshold</span></a></span><span>
+</span><span id="line-61"></span><span>        </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146961"><span class="hs-identifier hs-var">buildRows</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="DataFrame.Operations.JoinPar.html#parBuildThreshold"><span class="hs-identifier hs-var">parBuildThreshold</span></a></span><span>
+</span><span id="line-62"></span><span>        </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="DataFrame.Operations.JoinPar.html#capabilities"><span class="hs-identifier hs-var">capabilities</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-63"></span><span class="hs-pragma">{-# NOINLINE</span><span> </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#shouldParallelizeJoin"><span class="hs-pragma hs-type">shouldParallelizeJoin</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-64"></span><span>
+</span><span id="line-65"></span><span class="annot"><span class="hs-comment">{- | Above this many probe rows the probe-side row hashing and table lookups
+dominate the join, so partitioning the probe across cores wins even when the
+build side is small and cache-resident (the regime 'shouldParallelizeJoin'
+deliberately leaves sequential). Sized at 1e6: below it the per-question gain is
+swamped by 'forkIO'/coordination overhead, so small/medium-inner joins stay
+sequential (measured). This is the small-build large-probe lever closing the
+medium-factor 1e7 join (1e7 probe x ~1e4 build).
+-}</span></span><span>
+</span><span id="line-73"></span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#parProbeThreshold"><span class="hs-identifier hs-type">parProbeThreshold</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-74"></span><span id="parProbeThreshold"><span class="annot"><span class="annottext">parProbeThreshold :: Int
+</span><a href="DataFrame.Operations.JoinPar.html#parProbeThreshold"><span class="hs-identifier hs-var hs-var">parProbeThreshold</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1000000</span></span><span>
+</span><span id="line-75"></span><span>
+</span><span id="line-76"></span><span class="annot"><span class="hs-comment">{- | Whether a /small-build/ join (build below 'parBuildThreshold', so radix
+partitioning / sort-merge is not used) should take the parallel probe path: a
+very large probe side (at least 'parProbeThreshold') and more than one
+capability. The shared build index is read-only across threads, so probing it in
+parallel needs no synchronization. Independent of build size on purpose: the
+build is already tiny; the cost is the 1e7-row probe hashing, which parallelizes
+cleanly.
+-}</span></span><span>
+</span><span id="line-84"></span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#shouldParallelizeSmallBuildProbe"><span class="hs-identifier hs-type">shouldParallelizeSmallBuildProbe</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-85"></span><span id="shouldParallelizeSmallBuildProbe"><span class="annot"><span class="annottext">shouldParallelizeSmallBuildProbe :: Int -&gt; Bool
+</span><a href="DataFrame.Operations.JoinPar.html#shouldParallelizeSmallBuildProbe"><span class="hs-identifier hs-var hs-var">shouldParallelizeSmallBuildProbe</span></a></span></span><span> </span><span id="local-6989586621679146965"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146965"><span class="hs-identifier hs-var">probeRows</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-86"></span><span>    </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146965"><span class="hs-identifier hs-var">probeRows</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="DataFrame.Operations.JoinPar.html#parProbeThreshold"><span class="hs-identifier hs-var">parProbeThreshold</span></a></span><span>
+</span><span id="line-87"></span><span>        </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="DataFrame.Operations.JoinPar.html#capabilities"><span class="hs-identifier hs-var">capabilities</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-88"></span><span class="hs-pragma">{-# NOINLINE</span><span> </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#shouldParallelizeSmallBuildProbe"><span class="hs-pragma hs-type">shouldParallelizeSmallBuildProbe</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-89"></span><span>
+</span><span id="line-90"></span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#capabilities"><span class="hs-identifier hs-type">capabilities</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-91"></span><span id="capabilities"><span class="annot"><span class="annottext">capabilities :: Int
+</span><a href="DataFrame.Operations.JoinPar.html#capabilities"><span class="hs-identifier hs-var hs-var">capabilities</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IO Int -&gt; Int
+forall a. IO a -&gt; a
+</span><span class="hs-identifier hs-var">unsafePerformIO</span></span><span> </span><span class="annot"><span class="annottext">IO Int
+</span><span class="hs-identifier hs-var">getNumCapabilities</span></span><span>
+</span><span id="line-92"></span><span class="hs-pragma">{-# NOINLINE</span><span> </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#capabilities"><span class="hs-pragma hs-type">capabilities</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-93"></span><span>
+</span><span id="line-94"></span><span class="annot"><span class="hs-comment">{- | A read-only view of the build-side index needed by the probe: the lookup
+returns @(start, len)@ of the matching run in @sortedIndices@, or @(-1, 0)@ on a
+miss. Passed in by the caller so this module need not depend on the
+'CompactIndex' record directly.
+-}</span></span><span>
+</span><span id="line-99"></span><span class="hs-keyword">data</span><span> </span><span id="ProbeIndex"><span class="annot"><a href="DataFrame.Operations.JoinPar.html#ProbeIndex"><span class="hs-identifier hs-var">ProbeIndex</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="ProbeIndex"><span class="annot"><a href="DataFrame.Operations.JoinPar.html#ProbeIndex"><span class="hs-identifier hs-var">ProbeIndex</span></a></span></span><span>
+</span><span id="line-100"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="piSorted"><span class="annot"><span class="annottext">ProbeIndex -&gt; Vector Int
+</span><a href="DataFrame.Operations.JoinPar.html#piSorted"><span class="hs-identifier hs-var hs-var">piSorted</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-101"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="piLookup"><span class="annot"><span class="annottext">ProbeIndex -&gt; Int -&gt; (Int, Int)
+</span><a href="DataFrame.Operations.JoinPar.html#piLookup"><span class="hs-identifier hs-var hs-var">piLookup</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-102"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-103"></span><span>
+</span><span id="line-104"></span><span class="annot"><span class="hs-comment">{- | Parallel inner-join probe. @parInnerProbe sortedIdxs lookup probeHashes@
+returns @(probeIxs, buildIxs)@ identical to a sequential probe of the same
+index. The build index must already be constructed from the build side.
+-}</span></span><span>
+</span><span id="line-108"></span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#parInnerProbe"><span class="hs-identifier hs-type">parInnerProbe</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-109"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-110"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-111"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-112"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-113"></span><span id="parInnerProbe"><span class="annot"><span class="annottext">parInnerProbe :: Vector Int
+-&gt; (Int -&gt; (Int, Int)) -&gt; Vector Int -&gt; IO (Vector Int, Vector Int)
+</span><a href="DataFrame.Operations.JoinPar.html#parInnerProbe"><span class="hs-identifier hs-var hs-var">parInnerProbe</span></a></span></span><span> </span><span id="local-6989586621679146969"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679146969"><span class="hs-identifier hs-var">sortedIdxs</span></a></span></span><span> </span><span id="local-6989586621679146970"><span class="annot"><span class="annottext">Int -&gt; (Int, Int)
+</span><a href="#local-6989586621679146970"><span class="hs-identifier hs-var">lookupFn</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-114"></span><span>    </span><span class="annot"><span class="annottext">Bool -&gt; ProbeIndex -&gt; Vector Int -&gt; IO (Vector Int, Vector Int)
+</span><a href="DataFrame.Operations.JoinPar.html#runProbe"><span class="hs-identifier hs-var">runProbe</span></a></span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">False</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int -&gt; (Int -&gt; (Int, Int)) -&gt; ProbeIndex
+</span><a href="DataFrame.Operations.JoinPar.html#ProbeIndex"><span class="hs-identifier hs-var">ProbeIndex</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679146969"><span class="hs-identifier hs-var">sortedIdxs</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int, Int)
+</span><a href="#local-6989586621679146970"><span class="hs-identifier hs-var">lookupFn</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-115"></span><span>
+</span><span id="line-116"></span><span class="annot"><span class="hs-comment">{- | Parallel left-join probe. Like 'parInnerProbe' but every probe row emits at
+least one output row; unmatched rows carry a @-1@ sentinel in the build column.
+-}</span></span><span>
+</span><span id="line-119"></span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#parLeftProbe"><span class="hs-identifier hs-type">parLeftProbe</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-120"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-121"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-122"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-123"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-124"></span><span id="parLeftProbe"><span class="annot"><span class="annottext">parLeftProbe :: Vector Int
+-&gt; (Int -&gt; (Int, Int)) -&gt; Vector Int -&gt; IO (Vector Int, Vector Int)
+</span><a href="DataFrame.Operations.JoinPar.html#parLeftProbe"><span class="hs-identifier hs-var hs-var">parLeftProbe</span></a></span></span><span> </span><span id="local-6989586621679146972"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679146972"><span class="hs-identifier hs-var">sortedIdxs</span></a></span></span><span> </span><span id="local-6989586621679146973"><span class="annot"><span class="annottext">Int -&gt; (Int, Int)
+</span><a href="#local-6989586621679146973"><span class="hs-identifier hs-var">lookupFn</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-125"></span><span>    </span><span class="annot"><span class="annottext">Bool -&gt; ProbeIndex -&gt; Vector Int -&gt; IO (Vector Int, Vector Int)
+</span><a href="DataFrame.Operations.JoinPar.html#runProbe"><span class="hs-identifier hs-var">runProbe</span></a></span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int -&gt; (Int -&gt; (Int, Int)) -&gt; ProbeIndex
+</span><a href="DataFrame.Operations.JoinPar.html#ProbeIndex"><span class="hs-identifier hs-var">ProbeIndex</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679146972"><span class="hs-identifier hs-var">sortedIdxs</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int, Int)
+</span><a href="#local-6989586621679146973"><span class="hs-identifier hs-var">lookupFn</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-126"></span><span>
+</span><span id="line-127"></span><span class="annot"><span class="hs-comment">{- | Shared two-pass parallel probe. @keepUnmatched@ selects left- vs
+inner-join semantics. Splits @[0, probeN)@ into @caps@ contiguous ranges, counts
+each range's output, prefix-sums to global offsets, then fills the single output
+buffers in parallel.
+-}</span></span><span>
+</span><span id="line-132"></span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#runProbe"><span class="hs-identifier hs-type">runProbe</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-133"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-134"></span><span>    </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#ProbeIndex"><span class="hs-identifier hs-type">ProbeIndex</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-135"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-136"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-137"></span><span id="runProbe"><span class="annot"><span class="annottext">runProbe :: Bool -&gt; ProbeIndex -&gt; Vector Int -&gt; IO (Vector Int, Vector Int)
+</span><a href="DataFrame.Operations.JoinPar.html#runProbe"><span class="hs-identifier hs-var hs-var">runProbe</span></a></span></span><span> </span><span id="local-6989586621679146974"><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679146974"><span class="hs-identifier hs-var">keepUnmatched</span></a></span></span><span> </span><span id="local-6989586621679146975"><span class="annot"><span class="annottext">ProbeIndex
+</span><a href="#local-6989586621679146975"><span class="hs-identifier hs-var">pidx</span></a></span></span><span> </span><span id="local-6989586621679146976"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679146976"><span class="hs-identifier hs-var">probeHashes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-138"></span><span>    </span><span id="local-6989586621679146977"><span class="annot"><a href="#local-6989586621679146977"><span class="hs-identifier hs-var">caps</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">IO Int
+</span><span class="hs-identifier hs-var">getNumCapabilities</span></span><span>
+</span><span id="line-139"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679146979"><span class="annot"><a href="#local-6989586621679146979"><span class="hs-identifier hs-var hs-var">probeN</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679146976"><span class="hs-identifier hs-var">probeHashes</span></a></span><span>
+</span><span id="line-140"></span><span>        </span><span class="hs-glyph">!</span><span id="local-6989586621679146984"><span class="annot"><a href="#local-6989586621679146984"><span class="hs-identifier hs-var hs-var">nChunks</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146977"><span class="hs-identifier hs-var">caps</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146979"><span class="hs-identifier hs-var">probeN</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-141"></span><span>        </span><span class="hs-glyph">!</span><span id="local-6989586621679146987"><span class="annot"><a href="#local-6989586621679146987"><span class="hs-identifier hs-var hs-var">sorted</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ProbeIndex -&gt; Vector Int
+</span><a href="DataFrame.Operations.JoinPar.html#piSorted"><span class="hs-identifier hs-var">piSorted</span></a></span><span> </span><span class="annot"><span class="annottext">ProbeIndex
+</span><a href="#local-6989586621679146975"><span class="hs-identifier hs-var">pidx</span></a></span><span>
+</span><span id="line-142"></span><span>        </span><span class="hs-glyph">!</span><span id="local-6989586621679146988"><span class="annot"><a href="#local-6989586621679146988"><span class="hs-identifier hs-var hs-var">lookupFn</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ProbeIndex -&gt; Int -&gt; (Int, Int)
+</span><a href="DataFrame.Operations.JoinPar.html#piLookup"><span class="hs-identifier hs-var">piLookup</span></a></span><span> </span><span class="annot"><span class="annottext">ProbeIndex
+</span><a href="#local-6989586621679146975"><span class="hs-identifier hs-var">pidx</span></a></span><span>
+</span><span id="line-143"></span><span>        </span><span id="local-6989586621679146989"><span class="annot"><a href="#local-6989586621679146989"><span class="hs-identifier hs-var hs-var">chunkBounds</span></a></span></span><span> </span><span id="local-6989586621679146990"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146990"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146991"><span class="hs-identifier hs-var">lo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146992"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-144"></span><span>          </span><span class="hs-keyword">where</span><span>
+</span><span id="line-145"></span><span>            </span><span class="hs-glyph">!</span><span id="local-6989586621679146991"><span class="annot"><span class="annottext">lo :: Int
+</span><a href="#local-6989586621679146991"><span class="hs-identifier hs-var hs-var">lo</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146979"><span class="hs-identifier hs-var">probeN</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146990"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Integral a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">`div`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146984"><span class="hs-identifier hs-var">nChunks</span></a></span><span>
+</span><span id="line-146"></span><span>            </span><span class="hs-glyph">!</span><span id="local-6989586621679146992"><span class="annot"><span class="annottext">hi :: Int
+</span><a href="#local-6989586621679146992"><span class="hs-identifier hs-var hs-var">hi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146979"><span class="hs-identifier hs-var">probeN</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146990"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Integral a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">`div`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146984"><span class="hs-identifier hs-var">nChunks</span></a></span><span>
+</span><span id="line-147"></span><span>        </span><span class="hs-comment">-- Count pass: output rows produced by probe range [lo, hi).</span><span>
+</span><span id="line-148"></span><span>        </span><span id="local-6989586621679147003"><span class="annot"><a href="#local-6989586621679147003"><span class="hs-identifier hs-var hs-var">countRange</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147004"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147004"><span class="hs-identifier hs-var">lo</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147005"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147005"><span class="hs-identifier hs-var">hi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-149"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679147016"><span class="annot"><span class="annottext">go :: Int -&gt; Int -&gt; Int
+</span><a href="#local-6989586621679147016"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147017"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147017"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147018"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147018"><span class="hs-identifier hs-var">acc</span></a></span></span><span>
+</span><span id="line-150"></span><span>                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147017"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147005"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147018"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-151"></span><span>                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-152"></span><span>                        </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span class="hs-glyph">!</span><span id="local-6989586621679147020"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147020"><span class="hs-identifier hs-var">start</span></a></span></span><span class="hs-special">,</span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147021"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147021"><span class="hs-identifier hs-var">len</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int, Int)
+</span><a href="#local-6989586621679146988"><span class="hs-identifier hs-var">lookupFn</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679146976"><span class="hs-identifier hs-var">probeHashes</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147017"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-153"></span><span>                         </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147020"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-154"></span><span>                                </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+</span><a href="#local-6989586621679147016"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147017"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679146974"><span class="hs-identifier hs-var">keepUnmatched</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147018"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147018"><span class="hs-identifier hs-var">acc</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-155"></span><span>                                </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+</span><a href="#local-6989586621679147016"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147017"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147018"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147021"><span class="hs-identifier hs-var">len</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-156"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+</span><a href="#local-6989586621679147016"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147004"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-157"></span><span>    </span><span id="local-6989586621679147024"><span class="annot"><a href="#local-6989586621679147024"><span class="hs-identifier hs-var">chunkCounts</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.new</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679146984"><span class="hs-identifier hs-type">nChunks</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-158"></span><span>    </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#forkRanges"><span class="hs-identifier hs-type">forkRanges</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679146984"><span class="hs-identifier hs-type">nChunks</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679147027"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147027"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-159"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679147028"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147028"><span class="hs-identifier hs-var">lo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679147029"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147029"><span class="hs-identifier hs-var">hi</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int, Int)
+</span><a href="#local-6989586621679146989"><span class="hs-identifier hs-var">chunkBounds</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147027"><span class="hs-identifier hs-var">k</span></a></span><span>
+</span><span id="line-160"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState IO) Int -&gt; Int -&gt; Int -&gt; IO ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">MVector RealWorld Int
+MVector (PrimState IO) Int
+</span><a href="#local-6989586621679147024"><span class="hs-identifier hs-var">chunkCounts</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147027"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+</span><a href="#local-6989586621679147003"><span class="hs-identifier hs-var">countRange</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147028"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147029"><span class="hs-identifier hs-var">hi</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-161"></span><span>    </span><span class="hs-comment">-- Exclusive prefix sum -&gt; per-chunk global start offsets; total at [nChunks].</span><span>
+</span><span id="line-162"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679147066"><span class="annot"><a href="#local-6989586621679147066"><span class="hs-identifier hs-var hs-var">scan</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147067"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147067"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147068"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147068"><span class="hs-identifier hs-var">acc</span></a></span></span><span>
+</span><span id="line-163"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147067"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146984"><span class="hs-identifier hs-var">nChunks</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; f Int
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147068"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-164"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-165"></span><span>                </span><span id="local-6989586621679147069"><span class="annot"><a href="#local-6989586621679147069"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147067"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679146984"><span class="hs-identifier hs-var">nChunks</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Int -&gt; Int -&gt; f Int
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.unsafeRead</span></span><span> </span><span class="annot"><span class="annottext">MVector RealWorld Int
+MVector (PrimState f) Int
+</span><a href="#local-6989586621679147024"><span class="hs-identifier hs-var">chunkCounts</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147067"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Int -&gt; f Int
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-166"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeWrite</span></span><span> </span><span class="annot"><a href="#local-6989586621679147024"><span class="hs-identifier hs-type">chunkCounts</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679147067"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679147068"><span class="hs-identifier hs-type">acc</span></a></span><span>
+</span><span id="line-167"></span><span>                </span><span class="annot"><a href="#local-6989586621679147066"><span class="hs-identifier hs-type">scan</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679147067"><span class="hs-identifier hs-type">k</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679147068"><span class="hs-identifier hs-type">acc</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><a href="#local-6989586621679147069"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-168"></span><span>    </span><span class="hs-glyph">!</span><span id="local-6989586621679147071"><span class="annot"><a href="#local-6989586621679147071"><span class="hs-identifier hs-var">total</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679147066"><span class="hs-identifier hs-type">scan</span></a></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span>
+</span><span id="line-169"></span><span>    </span><span id="local-6989586621679147072"><span class="annot"><a href="#local-6989586621679147072"><span class="hs-identifier hs-var">pv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeNew</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">max</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span> </span><span class="annot"><a href="#local-6989586621679147071"><span class="hs-identifier hs-type">total</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-170"></span><span>    </span><span id="local-6989586621679147074"><span class="annot"><a href="#local-6989586621679147074"><span class="hs-identifier hs-var">bv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeNew</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">max</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span> </span><span class="annot"><a href="#local-6989586621679147071"><span class="hs-identifier hs-type">total</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-171"></span><span>    </span><span class="hs-comment">-- Fill pass: each chunk writes from its prefix-sum offset.</span><span>
+</span><span id="line-172"></span><span>    </span><span id="local-6989586621679147075"><span class="annot"><a href="#local-6989586621679147075"><span class="hs-identifier hs-var">offs</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.unsafeFreeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679147024"><span class="hs-identifier hs-type">chunkCounts</span></a></span><span>
+</span><span id="line-173"></span><span>    </span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#forkRanges"><span class="hs-identifier hs-type">forkRanges</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679146984"><span class="hs-identifier hs-type">nChunks</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679147077"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147077"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-174"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679147078"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147078"><span class="hs-identifier hs-var">lo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679147079"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147079"><span class="hs-identifier hs-var">hi</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int, Int)
+</span><a href="#local-6989586621679146989"><span class="hs-identifier hs-var">chunkBounds</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147077"><span class="hs-identifier hs-var">k</span></a></span><span>
+</span><span id="line-175"></span><span>            </span><span class="hs-glyph">!</span><span id="local-6989586621679147081"><span class="annot"><span class="annottext">base :: Int
+</span><a href="#local-6989586621679147081"><span class="hs-identifier hs-var hs-var">base</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679147075"><span class="hs-identifier hs-var">offs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147077"><span class="hs-identifier hs-var">k</span></a></span><span>
+</span><span id="line-176"></span><span>            </span><span id="local-6989586621679147119"><span class="annot"><span class="annottext">fill :: Int -&gt; Int -&gt; f ()
+</span><a href="#local-6989586621679147119"><span class="hs-identifier hs-var hs-var">fill</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147120"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147120"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147121"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147121"><span class="hs-identifier hs-var">p</span></a></span></span><span>
+</span><span id="line-177"></span><span>                </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147120"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147079"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">() -&gt; f ()
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-178"></span><span>                </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-179"></span><span>                    </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span class="hs-glyph">!</span><span id="local-6989586621679147123"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147123"><span class="hs-identifier hs-var">start</span></a></span></span><span class="hs-special">,</span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147124"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147124"><span class="hs-identifier hs-var">len</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int, Int)
+</span><a href="#local-6989586621679146988"><span class="hs-identifier hs-var">lookupFn</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679146976"><span class="hs-identifier hs-var">probeHashes</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147120"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-180"></span><span>                    </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147123"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-181"></span><span>                        </span><span class="hs-keyword">then</span><span>
+</span><span id="line-182"></span><span>                            </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679146974"><span class="hs-identifier hs-var">keepUnmatched</span></a></span><span>
+</span><span id="line-183"></span><span>                                </span><span class="hs-keyword">then</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-184"></span><span>                                    </span><span class="annot"><span class="annottext">MVector (PrimState f) Int -&gt; Int -&gt; Int -&gt; f ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">MVector RealWorld Int
+MVector (PrimState f) Int
+</span><a href="#local-6989586621679147072"><span class="hs-identifier hs-var">pv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147121"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147120"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-185"></span><span>                                    </span><span class="annot"><span class="annottext">MVector (PrimState f) Int -&gt; Int -&gt; Int -&gt; f ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">MVector RealWorld Int
+MVector (PrimState f) Int
+</span><a href="#local-6989586621679147074"><span class="hs-identifier hs-var">bv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147121"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">-</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-186"></span><span>                                    </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; f ()
+</span><a href="#local-6989586621679147119"><span class="hs-identifier hs-var">fill</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147120"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147121"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-187"></span><span>                                </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; f ()
+</span><a href="#local-6989586621679147119"><span class="hs-identifier hs-var">fill</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147120"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147121"><span class="hs-identifier hs-var">p</span></a></span><span>
+</span><span id="line-188"></span><span>                        </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-189"></span><span>                            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679147151"><span class="annot"><span class="annottext">writeMatch :: Int -&gt; Int -&gt; f ()
+</span><a href="#local-6989586621679147151"><span class="hs-identifier hs-var hs-var hs-var">writeMatch</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147152"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147152"><span class="hs-identifier hs-var">j</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679147153"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147153"><span class="hs-identifier hs-var">q</span></a></span></span><span>
+</span><span id="line-190"></span><span>                                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147152"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147124"><span class="hs-identifier hs-var">len</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">() -&gt; f ()
+forall a. a -&gt; f a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-191"></span><span>                                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-192"></span><span>                                        </span><span class="annot"><span class="annottext">MVector (PrimState f) Int -&gt; Int -&gt; Int -&gt; f ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">MVector RealWorld Int
+MVector (PrimState f) Int
+</span><a href="#local-6989586621679147072"><span class="hs-identifier hs-var">pv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147153"><span class="hs-identifier hs-var">q</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147120"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-193"></span><span>                                        </span><span class="annot"><span class="annottext">MVector (PrimState f) Int -&gt; Int -&gt; Int -&gt; f ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">MVector RealWorld Int
+MVector (PrimState f) Int
+</span><a href="#local-6989586621679147074"><span class="hs-identifier hs-var">bv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147153"><span class="hs-identifier hs-var">q</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679146987"><span class="hs-identifier hs-var">sorted</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147123"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147152"><span class="hs-identifier hs-var">j</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-194"></span><span>                                        </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; f ()
+</span><a href="#local-6989586621679147151"><span class="hs-identifier hs-var">writeMatch</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147152"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147153"><span class="hs-identifier hs-var">q</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-195"></span><span>                            </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; f ()
+forall {f :: * -&gt; *}.
+(PrimState f ~ RealWorld, PrimMonad f) =&gt;
+Int -&gt; Int -&gt; f ()
+</span><a href="#local-6989586621679147151"><span class="hs-identifier hs-var">writeMatch</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147121"><span class="hs-identifier hs-var">p</span></a></span><span>
+</span><span id="line-196"></span><span>                            </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; f ()
+</span><a href="#local-6989586621679147119"><span class="hs-identifier hs-var">fill</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147120"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147121"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147124"><span class="hs-identifier hs-var">len</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-197"></span><span>        </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; IO ()
+forall {f :: * -&gt; *}.
+(PrimState f ~ RealWorld, PrimMonad f) =&gt;
+Int -&gt; Int -&gt; f ()
+</span><a href="#local-6989586621679147119"><span class="hs-identifier hs-var">fill</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147078"><span class="hs-identifier hs-var">lo</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147081"><span class="hs-identifier hs-var">base</span></a></span><span>
+</span><span id="line-198"></span><span>    </span><span id="local-6989586621679147154"><span class="annot"><a href="#local-6989586621679147154"><span class="hs-identifier hs-var">pf</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.unsafeFreeze</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VUM.slice</span></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><a href="#local-6989586621679147071"><span class="hs-identifier hs-type">total</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679147072"><span class="hs-identifier hs-type">pv</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-199"></span><span>    </span><span id="local-6989586621679147156"><span class="annot"><a href="#local-6989586621679147156"><span class="hs-identifier hs-var">bf</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.unsafeFreeze</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VUM.slice</span></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><a href="#local-6989586621679147071"><span class="hs-identifier hs-type">total</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679147074"><span class="hs-identifier hs-type">bv</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-200"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679147154"><span class="hs-identifier hs-type">pf</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679147156"><span class="hs-identifier hs-type">bf</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-201"></span><span>
+</span><span id="line-202"></span><span class="annot"><span class="hs-comment">{- | Run @body k@ for @k@ in @[0, nChunks)@, one chunk per task, on @nChunks@
+forked threads; rethrow the first failure. Chunk @k@ is owned by exactly one
+thread, so concurrent writes to disjoint output regions are race-free.
+-}</span></span><span>
+</span><span id="line-206"></span><span class="annot"><a href="DataFrame.Operations.JoinPar.html#forkRanges"><span class="hs-identifier hs-type">forkRanges</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-207"></span><span id="forkRanges"><span class="annot"><span class="annottext">forkRanges :: Int -&gt; (Int -&gt; IO ()) -&gt; IO ()
+</span><a href="DataFrame.Operations.JoinPar.html#forkRanges"><span class="hs-identifier hs-var hs-var">forkRanges</span></a></span></span><span> </span><span id="local-6989586621679147157"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147157"><span class="hs-identifier hs-var">nChunks</span></a></span></span><span> </span><span id="local-6989586621679147158"><span class="annot"><span class="annottext">Int -&gt; IO ()
+</span><a href="#local-6989586621679147158"><span class="hs-identifier hs-var">body</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-208"></span><span>    </span><span id="local-6989586621679147159"><span class="annot"><a href="#local-6989586621679147159"><span class="hs-identifier hs-var">vars</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">(Int -&gt; IO (MVar (Either SomeException ())))
+-&gt; [Int] -&gt; IO [MVar (Either SomeException ())]
+forall (t :: * -&gt; *) (m :: * -&gt; *) a b.
+(Traversable t, Monad m) =&gt;
+(a -&gt; m b) -&gt; t a -&gt; m (t b)
+forall (m :: * -&gt; *) a b. Monad m =&gt; (a -&gt; m b) -&gt; [a] -&gt; m [b]
+</span><span class="hs-identifier hs-var">mapM</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; IO (MVar (Either SomeException ()))
+forall {e}. Exception e =&gt; Int -&gt; IO (MVar (Either e ()))
+</span><a href="#local-6989586621679147161"><span class="hs-identifier hs-var">spawn</span></a></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147157"><span class="hs-identifier hs-var">nChunks</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span>
+</span><span id="line-209"></span><span>    </span><span id="local-6989586621679147162"><span class="annot"><a href="#local-6989586621679147162"><span class="hs-identifier hs-var">results</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">mapM</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">takeMVar</span></span><span> </span><span class="annot"><a href="#local-6989586621679147159"><span class="hs-identifier hs-type">vars</span></a></span><span>
+</span><span id="line-210"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">mapM_</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">either</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">throwIO</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">SomeException</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679147162"><span class="hs-identifier hs-type">results</span></a></span><span>
+</span><span id="line-211"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-212"></span><span>    </span><span id="local-6989586621679147161"><span class="annot"><span class="annottext">spawn :: Int -&gt; IO (MVar (Either e ()))
+</span><a href="#local-6989586621679147161"><span class="hs-identifier hs-var hs-var">spawn</span></a></span></span><span> </span><span id="local-6989586621679147177"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679147177"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-213"></span><span>        </span><span id="local-6989586621679147178"><span class="annot"><a href="#local-6989586621679147178"><span class="hs-identifier hs-var">var</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">IO (MVar (Either e ()))
+forall a. IO (MVar a)
+</span><span class="hs-identifier hs-var">newEmptyMVar</span></span><span>
+</span><span id="line-214"></span><span>        </span><span class="annot"><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">forkIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">try</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679147158"><span class="hs-identifier hs-type">body</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679147177"><span class="hs-identifier hs-type">k</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">&gt;&gt;=</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">putMVar</span></span><span> </span><span class="annot"><a href="#local-6989586621679147178"><span class="hs-identifier hs-type">var</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-215"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><a href="#local-6989586621679147178"><span class="hs-identifier hs-type">var</span></a></span><span>
+</span><span id="line-216"></span></pre></body></html>

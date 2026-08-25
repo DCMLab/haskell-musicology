@@ -1,0 +1,476 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE DataKinds #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE FlexibleInstances #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE MultiParamTypeClasses #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE TypeFamilies #-}</span><span>
+</span><span id="line-5"></span><span>
+</span><span id="line-6"></span><span class="annot"><span class="hs-comment">{- | Linear regression with the standard penalties: OLS (QR), ridge (Cholesky),
+and lasso\/elastic net (FISTA). 'fit' produces a 'LinearRegressor'; 'predict'
+compiles it to an @Expr Double@ over the raw feature columns.
+-}</span></span><span>
+</span><span id="line-10"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html"><span class="hs-identifier">DataFrame.LinearModel.Regression</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-11"></span><span>    </span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#Penalty"><span class="hs-identifier">Penalty</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearConfig"><span class="hs-identifier">LinearConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#defaultLinearConfig"><span class="hs-identifier">defaultLinearConfig</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearRegressor"><span class="hs-identifier">LinearRegressor</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-17"></span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-21"></span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Featurize.Internal</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-23"></span><span>    </span><span class="annot"><span class="hs-identifier">affineExpr</span></span><span class="hs-special">,</span><span>
+</span><span id="line-24"></span><span>    </span><span class="annot"><span class="hs-identifier">featureNames</span></span><span class="hs-special">,</span><span>
+</span><span id="line-25"></span><span>    </span><span class="annot"><span class="hs-identifier">numericMatrix</span></span><span class="hs-special">,</span><span>
+</span><span id="line-26"></span><span>    </span><span class="annot"><span class="hs-identifier">targetDoubles</span></span><span class="hs-special">,</span><span>
+</span><span id="line-27"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span class="hs-special">)</span><span>
+</span><span id="line-29"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearAlgebra</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Matrix</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">dot</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">gram</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">tMatVec</span></span><span class="hs-special">)</span><span>
+</span><span id="line-30"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearAlgebra.Solve</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">choleskySolve</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">qrLeastSquares</span></span><span class="hs-special">)</span><span>
+</span><span id="line-31"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearSolver</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-32"></span><span>    </span><span class="annot"><span class="hs-identifier">LinearModel</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-33"></span><span>    </span><span class="annot"><span class="hs-identifier">SolverConfig</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-34"></span><span>    </span><span class="annot"><span class="hs-identifier">defaultSolverConfig</span></span><span class="hs-special">,</span><span>
+</span><span id="line-35"></span><span>    </span><span class="annot"><span class="hs-identifier">fitProx</span></span><span class="hs-special">,</span><span>
+</span><span id="line-36"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-37"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearSolver.Loss</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">squaredLoss</span></span><span class="hs-special">)</span><span>
+</span><span id="line-38"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span>
+</span><span id="line-39"></span><span>
+</span><span id="line-40"></span><span class="annot"><span class="hs-comment">-- | Regularization choice. @alpha@ is the penalty strength; @l1Ratio@ mixes L1/L2.</span></span><span>
+</span><span id="line-41"></span><span class="hs-keyword">data</span><span> </span><span id="Penalty"><span class="annot"><a href="DataFrame.LinearModel.Regression.html#Penalty"><span class="hs-identifier hs-var">Penalty</span></a></span></span><span>
+</span><span id="line-42"></span><span>    </span><span class="hs-glyph">=</span><span> </span><span id="OLS"><span class="annot"><a href="DataFrame.LinearModel.Regression.html#OLS"><span class="hs-identifier hs-var">OLS</span></a></span></span><span>
+</span><span id="line-43"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="Ridge"><span class="annot"><a href="DataFrame.LinearModel.Regression.html#Ridge"><span class="hs-identifier hs-var">Ridge</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-44"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="Lasso"><span class="annot"><a href="DataFrame.LinearModel.Regression.html#Lasso"><span class="hs-identifier hs-var">Lasso</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-45"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="ElasticNet"><span class="annot"><a href="DataFrame.LinearModel.Regression.html#ElasticNet"><span class="hs-identifier hs-var">ElasticNet</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-46"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129627"><span id="local-6989586621679129637"><span class="annot"><span class="annottext">Penalty -&gt; Penalty -&gt; Bool
+(Penalty -&gt; Penalty -&gt; Bool)
+-&gt; (Penalty -&gt; Penalty -&gt; Bool) -&gt; Eq Penalty
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: Penalty -&gt; Penalty -&gt; Bool
+== :: Penalty -&gt; Penalty -&gt; Bool
+$c/= :: Penalty -&gt; Penalty -&gt; Bool
+/= :: Penalty -&gt; Penalty -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129642"><span id="local-6989586621679129653"><span id="local-6989586621679129657"><span class="annot"><span class="annottext">Int -&gt; Penalty -&gt; ShowS
+[Penalty] -&gt; ShowS
+Penalty -&gt; String
+(Int -&gt; Penalty -&gt; ShowS)
+-&gt; (Penalty -&gt; String) -&gt; ([Penalty] -&gt; ShowS) -&gt; Show Penalty
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; Penalty -&gt; ShowS
+showsPrec :: Int -&gt; Penalty -&gt; ShowS
+$cshow :: Penalty -&gt; String
+show :: Penalty -&gt; String
+$cshowList :: [Penalty] -&gt; ShowS
+showList :: [Penalty] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-47"></span><span>
+</span><span id="line-48"></span><span class="annot"><span class="hs-comment">-- | Hyperparameters for linear regression: the penalty and the FISTA solver config.</span></span><span>
+</span><span id="line-49"></span><span class="hs-keyword">data</span><span> </span><span id="LinearConfig"><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearConfig"><span class="hs-identifier hs-var">LinearConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="LinearConfig"><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearConfig"><span class="hs-identifier hs-var">LinearConfig</span></a></span></span><span>
+</span><span id="line-50"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="lcPenalty"><span class="annot"><span class="annottext">LinearConfig -&gt; Penalty
+</span><a href="DataFrame.LinearModel.Regression.html#lcPenalty"><span class="hs-identifier hs-var hs-var">lcPenalty</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#Penalty"><span class="hs-identifier hs-type">Penalty</span></a></span><span>
+</span><span id="line-51"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="lcSolver"><span class="annot"><span class="annottext">LinearConfig -&gt; SolverConfig
+</span><a href="DataFrame.LinearModel.Regression.html#lcSolver"><span class="hs-identifier hs-var hs-var">lcSolver</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">SolverConfig</span></span><span>
+</span><span id="line-52"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-53"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129665"><span id="local-6989586621679129670"><span class="annot"><span class="annottext">LinearConfig -&gt; LinearConfig -&gt; Bool
+(LinearConfig -&gt; LinearConfig -&gt; Bool)
+-&gt; (LinearConfig -&gt; LinearConfig -&gt; Bool) -&gt; Eq LinearConfig
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: LinearConfig -&gt; LinearConfig -&gt; Bool
+== :: LinearConfig -&gt; LinearConfig -&gt; Bool
+$c/= :: LinearConfig -&gt; LinearConfig -&gt; Bool
+/= :: LinearConfig -&gt; LinearConfig -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129674"><span id="local-6989586621679129680"><span id="local-6989586621679129684"><span class="annot"><span class="annottext">Int -&gt; LinearConfig -&gt; ShowS
+[LinearConfig] -&gt; ShowS
+LinearConfig -&gt; String
+(Int -&gt; LinearConfig -&gt; ShowS)
+-&gt; (LinearConfig -&gt; String)
+-&gt; ([LinearConfig] -&gt; ShowS)
+-&gt; Show LinearConfig
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; LinearConfig -&gt; ShowS
+showsPrec :: Int -&gt; LinearConfig -&gt; ShowS
+$cshow :: LinearConfig -&gt; String
+show :: LinearConfig -&gt; String
+$cshowList :: [LinearConfig] -&gt; ShowS
+showList :: [LinearConfig] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-54"></span><span>
+</span><span id="line-55"></span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#defaultLinearConfig"><span class="hs-identifier hs-type">defaultLinearConfig</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearConfig"><span class="hs-identifier hs-type">LinearConfig</span></a></span><span>
+</span><span id="line-56"></span><span id="defaultLinearConfig"><span class="annot"><span class="annottext">defaultLinearConfig :: LinearConfig
+</span><a href="DataFrame.LinearModel.Regression.html#defaultLinearConfig"><span class="hs-identifier hs-var hs-var">defaultLinearConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearConfig"><span class="hs-identifier hs-type">LinearConfig</span></a></span><span class="hs-special">{</span><span class="annot"><span class="annottext">lcPenalty :: Penalty
+</span><a href="DataFrame.LinearModel.Regression.html#lcPenalty"><span class="hs-identifier hs-var">lcPenalty</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Penalty
+</span><a href="DataFrame.LinearModel.Regression.html#OLS"><span class="hs-identifier hs-var">OLS</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">lcSolver :: SolverConfig
+</span><a href="DataFrame.LinearModel.Regression.html#lcSolver"><span class="hs-identifier hs-var">lcSolver</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SolverConfig
+</span><span class="hs-identifier hs-var">defaultSolverConfig</span></span><span class="hs-special">}</span><span>
+</span><span id="line-57"></span><span>
+</span><span id="line-58"></span><span class="annot"><span class="hs-comment">{- | A fitted linear regressor. @regCoef@ and @regIntercept@ are sklearn's
+@coef_@ / @intercept_@ in raw feature space.
+-}</span></span><span>
+</span><span id="line-61"></span><span class="hs-keyword">data</span><span> </span><span id="LinearRegressor"><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearRegressor"><span class="hs-identifier hs-var">LinearRegressor</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="LinearRegressor"><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearRegressor"><span class="hs-identifier hs-var">LinearRegressor</span></a></span></span><span>
+</span><span id="line-62"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="regCoef"><span class="annot"><span class="annottext">LinearRegressor -&gt; Vector Double
+</span><a href="DataFrame.LinearModel.Regression.html#regCoef"><span class="hs-identifier hs-var hs-var">regCoef</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-63"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="regIntercept"><span class="annot"><span class="annottext">LinearRegressor -&gt; Double
+</span><a href="DataFrame.LinearModel.Regression.html#regIntercept"><span class="hs-identifier hs-var hs-var">regIntercept</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-64"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="regFeatureNames"><span class="annot"><span class="annottext">LinearRegressor -&gt; Vector Text
+</span><a href="DataFrame.LinearModel.Regression.html#regFeatureNames"><span class="hs-identifier hs-var hs-var">regFeatureNames</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">)</span><span>
+</span><span id="line-65"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="regPenalty"><span class="annot"><span class="annottext">LinearRegressor -&gt; Penalty
+</span><a href="DataFrame.LinearModel.Regression.html#regPenalty"><span class="hs-identifier hs-var hs-var">regPenalty</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#Penalty"><span class="hs-identifier hs-type">Penalty</span></a></span><span>
+</span><span id="line-66"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-67"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129691"><span id="local-6989586621679129701"><span class="annot"><span class="annottext">LinearRegressor -&gt; LinearRegressor -&gt; Bool
+(LinearRegressor -&gt; LinearRegressor -&gt; Bool)
+-&gt; (LinearRegressor -&gt; LinearRegressor -&gt; Bool)
+-&gt; Eq LinearRegressor
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: LinearRegressor -&gt; LinearRegressor -&gt; Bool
+== :: LinearRegressor -&gt; LinearRegressor -&gt; Bool
+$c/= :: LinearRegressor -&gt; LinearRegressor -&gt; Bool
+/= :: LinearRegressor -&gt; LinearRegressor -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129706"><span id="local-6989586621679129717"><span id="local-6989586621679129721"><span class="annot"><span class="annottext">Int -&gt; LinearRegressor -&gt; ShowS
+[LinearRegressor] -&gt; ShowS
+LinearRegressor -&gt; String
+(Int -&gt; LinearRegressor -&gt; ShowS)
+-&gt; (LinearRegressor -&gt; String)
+-&gt; ([LinearRegressor] -&gt; ShowS)
+-&gt; Show LinearRegressor
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; LinearRegressor -&gt; ShowS
+showsPrec :: Int -&gt; LinearRegressor -&gt; ShowS
+$cshow :: LinearRegressor -&gt; String
+show :: LinearRegressor -&gt; String
+$cshowList :: [LinearRegressor] -&gt; ShowS
+showList :: [LinearRegressor] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-68"></span><span>
+</span><span id="line-69"></span><span class="hs-keyword">instance</span><span> </span><span class="annot"><a href="DataFrame.Model.html#Fit"><span class="hs-identifier hs-type">Fit</span></a></span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearConfig"><span class="hs-identifier hs-type">LinearConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-70"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="ModelOf"><span class="annot"><a href="DataFrame.Model.html#ModelOf"><span class="hs-identifier hs-var">ModelOf</span></a></span></span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearConfig"><span class="hs-identifier hs-type">LinearConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearRegressor"><span class="hs-identifier hs-type">LinearRegressor</span></a></span><span>
+</span><span id="line-71"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="FrameReq"><span class="annot"><a href="DataFrame.Model.html#FrameReq"><span class="hs-identifier hs-var">FrameReq</span></a></span></span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearConfig"><span class="hs-identifier hs-type">LinearConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">'</span><span class="annot"><a href="DataFrame.Model.html#AllDoubleFrame"><span class="hs-identifier hs-type">AllDoubleFrame</span></a></span><span>
+</span><span id="line-72"></span><span>    </span><span id="local-6989586621679129734"><span class="annot"><span class="annottext">fit :: CheckFrame
+  (FrameReq LinearConfig (Expr Double)) (FrameFor (Expr Double)) =&gt;
+LinearConfig
+-&gt; Expr Double
+-&gt; FrameFor (Expr Double)
+-&gt; FitResult
+     (FrameFor (Expr Double)) (ModelOf LinearConfig (Expr Double))
+</span><a href="DataFrame.Model.html#fit"><span class="hs-identifier hs-var hs-var hs-var">fit</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearConfig"><span class="hs-identifier hs-type">LinearConfig</span></a></span><span> </span><span id="local-6989586621679129735"><span class="annot"><span class="annottext">Penalty
+</span><a href="#local-6989586621679129735"><span class="hs-identifier hs-var">penalty</span></a></span></span><span> </span><span id="local-6989586621679129736"><span class="annot"><span class="annottext">SolverConfig
+</span><a href="#local-6989586621679129736"><span class="hs-identifier hs-var">cfg</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679129737"><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679129737"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span id="local-6989586621679129738"><span class="annot"><span class="annottext">FrameFor (Expr Double)
+</span><a href="#local-6989586621679129738"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-73"></span><span>        </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Penalty
+</span><a href="#local-6989586621679129735"><span class="hs-identifier hs-var">penalty</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-74"></span><span>            </span><span class="annot"><span class="annottext">Penalty
+</span><a href="DataFrame.LinearModel.Regression.html#OLS"><span class="hs-identifier hs-var">OLS</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Vector Double, Double) -&gt; LinearRegressor
+</span><a href="#local-6989586621679129739"><span class="hs-identifier hs-var">closedForm</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Matrix -&gt; Vector Double -&gt; (Vector Double, Double)
+</span><a href="DataFrame.LinearModel.Regression.html#olsSolve"><span class="hs-identifier hs-var">olsSolve</span></a></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129741"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129742"><span class="hs-identifier hs-var">y</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-75"></span><span>            </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#Ridge"><span class="hs-identifier hs-type">Ridge</span></a></span><span> </span><span id="local-6989586621679129743"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129743"><span class="hs-identifier hs-var">alpha</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Vector Double, Double) -&gt; LinearRegressor
+</span><a href="#local-6989586621679129739"><span class="hs-identifier hs-var">closedForm</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Matrix -&gt; Vector Double -&gt; (Vector Double, Double)
+</span><a href="DataFrame.LinearModel.Regression.html#ridgeSolve"><span class="hs-identifier hs-var">ridgeSolve</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129743"><span class="hs-identifier hs-var">alpha</span></a></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129741"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129742"><span class="hs-identifier hs-var">y</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-76"></span><span>            </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#Lasso"><span class="hs-identifier hs-type">Lasso</span></a></span><span> </span><span id="local-6989586621679129745"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129745"><span class="hs-identifier hs-var">alpha</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; LinearRegressor
+</span><a href="#local-6989586621679129746"><span class="hs-identifier hs-var">proxFit</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129745"><span class="hs-identifier hs-var">alpha</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.0</span></span><span>
+</span><span id="line-77"></span><span>            </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#ElasticNet"><span class="hs-identifier hs-type">ElasticNet</span></a></span><span> </span><span id="local-6989586621679129747"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129747"><span class="hs-identifier hs-var">alpha</span></a></span></span><span> </span><span id="local-6989586621679129748"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129748"><span class="hs-identifier hs-var">l1r</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; LinearRegressor
+</span><a href="#local-6989586621679129746"><span class="hs-identifier hs-var">proxFit</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129747"><span class="hs-identifier hs-var">alpha</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129748"><span class="hs-identifier hs-var">l1r</span></a></span><span>
+</span><span id="line-78"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-79"></span><span>        </span><span id="local-6989586621679129749"><span class="annot"><span class="annottext">names :: [Text]
+</span><a href="#local-6989586621679129749"><span class="hs-identifier hs-var hs-var">names</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; DataFrame -&gt; [Text]
+forall a. Expr a -&gt; DataFrame -&gt; [Text]
+</span><span class="hs-identifier hs-var">featureNames</span></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679129737"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+FrameFor (Expr Double)
+</span><a href="#local-6989586621679129738"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-80"></span><span>        </span><span class="hs-special">(</span><span id="local-6989586621679129750"><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679129750"><span class="hs-identifier hs-var">nameVec</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129741"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129741"><span class="hs-identifier hs-var">mat</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; DataFrame -&gt; (Vector Text, Matrix)
+</span><span class="hs-identifier hs-var">numericMatrix</span></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679129749"><span class="hs-identifier hs-var">names</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+FrameFor (Expr Double)
+</span><a href="#local-6989586621679129738"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-81"></span><span>        </span><span id="local-6989586621679129742"><span class="annot"><span class="annottext">y :: Vector Double
+</span><a href="#local-6989586621679129742"><span class="hs-identifier hs-var hs-var">y</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; DataFrame -&gt; Vector Double
+</span><span class="hs-identifier hs-var">targetDoubles</span></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679129737"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+FrameFor (Expr Double)
+</span><a href="#local-6989586621679129738"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-82"></span><span>        </span><span id="local-6989586621679129739"><span class="annot"><span class="annottext">closedForm :: (Vector Double, Double) -&gt; LinearRegressor
+</span><a href="#local-6989586621679129739"><span class="hs-identifier hs-var hs-var">closedForm</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129751"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129751"><span class="hs-identifier hs-var">coef</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129752"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129752"><span class="hs-identifier hs-var">intercept</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-83"></span><span>            </span><span class="annot"><span class="annottext">Vector Double
+-&gt; Double -&gt; Vector Text -&gt; Penalty -&gt; LinearRegressor
+</span><a href="DataFrame.LinearModel.Regression.html#LinearRegressor"><span class="hs-identifier hs-var">LinearRegressor</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129751"><span class="hs-identifier hs-var">coef</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129752"><span class="hs-identifier hs-var">intercept</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679129750"><span class="hs-identifier hs-var">nameVec</span></a></span><span> </span><span class="annot"><span class="annottext">Penalty
+</span><a href="#local-6989586621679129735"><span class="hs-identifier hs-var">penalty</span></a></span><span>
+</span><span id="line-84"></span><span>        </span><span id="local-6989586621679129746"><span class="annot"><span class="annottext">proxFit :: Double -&gt; Double -&gt; LinearRegressor
+</span><a href="#local-6989586621679129746"><span class="hs-identifier hs-var hs-var">proxFit</span></a></span></span><span> </span><span id="local-6989586621679129753"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129753"><span class="hs-identifier hs-var">alpha</span></a></span></span><span> </span><span id="local-6989586621679129754"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129754"><span class="hs-identifier hs-var">l1r</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-85"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129755"><span class="annot"><span class="annottext">proxCfg :: SolverConfig
+</span><a href="#local-6989586621679129755"><span class="hs-identifier hs-var hs-var">proxCfg</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-86"></span><span>                    </span><span class="annot"><span class="annottext">SolverConfig
+</span><a href="#local-6989586621679129736"><span class="hs-identifier hs-var">cfg</span></a></span><span class="hs-special">{</span><span class="annot"><span class="hs-identifier hs-var">scL1Lambda</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679129753"><span class="hs-identifier hs-type">alpha</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679129754"><span class="hs-identifier hs-type">l1r</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-var">scL2Lambda</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679129753"><span class="hs-identifier hs-type">alpha</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><a href="#local-6989586621679129754"><span class="hs-identifier hs-type">l1r</span></a></span><span class="hs-special">)</span><span class="hs-special">}</span><span>
+</span><span id="line-87"></span><span>                </span><span id="local-6989586621679129759"><span class="annot"><span class="annottext">m :: LinearModel
+</span><a href="#local-6989586621679129759"><span class="hs-identifier hs-var hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SmoothLoss
+-&gt; SolverConfig
+-&gt; Matrix
+-&gt; Vector Double
+-&gt; Vector Text
+-&gt; LinearModel
+</span><span class="hs-identifier hs-var">fitProx</span></span><span> </span><span class="annot"><span class="annottext">SmoothLoss
+</span><span class="hs-identifier hs-var">squaredLoss</span></span><span> </span><span class="annot"><span class="annottext">SolverConfig
+</span><a href="#local-6989586621679129755"><span class="hs-identifier hs-var">proxCfg</span></a></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129741"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129742"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679129750"><span class="hs-identifier hs-var">nameVec</span></a></span><span>
+</span><span id="line-88"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Vector Double
+-&gt; Double -&gt; Vector Text -&gt; Penalty -&gt; LinearRegressor
+</span><a href="DataFrame.LinearModel.Regression.html#LinearRegressor"><span class="hs-identifier hs-var">LinearRegressor</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Vector Double
+</span><span class="hs-identifier hs-var">lmWeights</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679129759"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Double
+</span><span class="hs-identifier hs-var">lmIntercept</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679129759"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679129750"><span class="hs-identifier hs-var">nameVec</span></a></span><span> </span><span class="annot"><span class="annottext">Penalty
+</span><a href="#local-6989586621679129735"><span class="hs-identifier hs-var">penalty</span></a></span><span>
+</span><span id="line-89"></span><span>
+</span><span id="line-90"></span><span class="hs-keyword">instance</span><span> </span><span class="annot"><a href="DataFrame.Model.html#Predict"><span class="hs-identifier hs-type">Predict</span></a></span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearRegressor"><span class="hs-identifier hs-type">LinearRegressor</span></a></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-91"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="Prediction"><span class="annot"><a href="DataFrame.Model.html#Prediction"><span class="hs-identifier hs-var">Prediction</span></a></span></span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearRegressor"><span class="hs-identifier hs-type">LinearRegressor</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-92"></span><span>    </span><span id="local-6989586621679129766"><span class="annot"><span class="annottext">predict :: LinearRegressor -&gt; Prediction LinearRegressor
+</span><a href="DataFrame.Model.html#predict"><span class="hs-identifier hs-var hs-var hs-var">predict</span></a></span></span><span> </span><span id="local-6989586621679129767"><span class="annot"><span class="annottext">LinearRegressor
+</span><a href="#local-6989586621679129767"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-93"></span><span>        </span><span class="annot"><span class="annottext">Double -&gt; [(Double, Text)] -&gt; Expr Double
+</span><span class="hs-identifier hs-var">affineExpr</span></span><span>
+</span><span id="line-94"></span><span>            </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearRegressor -&gt; Double
+</span><a href="DataFrame.LinearModel.Regression.html#regIntercept"><span class="hs-identifier hs-var">regIntercept</span></a></span><span> </span><span class="annot"><span class="annottext">LinearRegressor
+</span><a href="#local-6989586621679129767"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-95"></span><span>            </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; [Text] -&gt; [(Double, Text)]
+forall a b. [a] -&gt; [b] -&gt; [(a, b)]
+</span><span class="hs-identifier hs-var">zip</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; [Double]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearRegressor -&gt; Vector Double
+</span><a href="DataFrame.LinearModel.Regression.html#regCoef"><span class="hs-identifier hs-var">regCoef</span></a></span><span> </span><span class="annot"><span class="annottext">LinearRegressor
+</span><a href="#local-6989586621679129767"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Text -&gt; [Text]
+forall a. Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">V.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearRegressor -&gt; Vector Text
+</span><a href="DataFrame.LinearModel.Regression.html#regFeatureNames"><span class="hs-identifier hs-var">regFeatureNames</span></a></span><span> </span><span class="annot"><span class="annottext">LinearRegressor
+</span><a href="#local-6989586621679129767"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-96"></span><span>
+</span><span id="line-97"></span><span class="annot"><span class="hs-comment">-- | OLS via QR on the intercept-augmented design matrix.</span></span><span>
+</span><span id="line-98"></span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#olsSolve"><span class="hs-identifier hs-type">olsSolve</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Matrix</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-99"></span><span id="olsSolve"><span class="annot"><span class="annottext">olsSolve :: Matrix -&gt; Vector Double -&gt; (Vector Double, Double)
+</span><a href="DataFrame.LinearModel.Regression.html#olsSolve"><span class="hs-identifier hs-var hs-var">olsSolve</span></a></span></span><span> </span><span id="local-6989586621679129770"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129770"><span class="hs-identifier hs-var">mat</span></a></span></span><span> </span><span id="local-6989586621679129771"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129771"><span class="hs-identifier hs-var">y</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-100"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Vector Double -&gt; Either [Int] (Vector Double)
+</span><span class="hs-identifier hs-var">qrLeastSquares</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129772"><span class="hs-identifier hs-var">augmented</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129771"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-101"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Right</span></span><span> </span><span id="local-6989586621679129773"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129773"><span class="hs-identifier hs-var">sol</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Vector Double -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.drop</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129773"><span class="hs-identifier hs-var">sol</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129773"><span class="hs-identifier hs-var">sol</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span>
+</span><span id="line-102"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Left</span></span><span> </span><span class="annot"><span class="annottext">[Int]
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Matrix -&gt; Vector Double -&gt; (Vector Double, Double)
+</span><a href="DataFrame.LinearModel.Regression.html#ridgeSolve"><span class="hs-identifier hs-var">ridgeSolve</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1e-8</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129770"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129771"><span class="hs-identifier hs-var">y</span></a></span><span>
+</span><span id="line-103"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-104"></span><span>    </span><span id="local-6989586621679129772"><span class="annot"><span class="annottext">augmented :: Matrix
+</span><a href="#local-6989586621679129772"><span class="hs-identifier hs-var hs-var">augmented</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Vector Double -&gt; Vector Double) -&gt; Matrix -&gt; Matrix
+forall a b. (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">V.map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Vector Double -&gt; Vector Double
+forall a. Unbox a =&gt; a -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.cons</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129770"><span class="hs-identifier hs-var">mat</span></a></span><span>
+</span><span id="line-105"></span><span>
+</span><span id="line-106"></span><span class="annot"><span class="hs-comment">{- | Ridge via Cholesky on @(Xc&#7488;Xc + &#945;I) w = Xc&#7488; yc@ over centred data; the
+intercept is recovered from the column/target means.
+-}</span></span><span>
+</span><span id="line-109"></span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#ridgeSolve"><span class="hs-identifier hs-type">ridgeSolve</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Matrix</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-110"></span><span id="ridgeSolve"><span class="annot"><span class="annottext">ridgeSolve :: Double -&gt; Matrix -&gt; Vector Double -&gt; (Vector Double, Double)
+</span><a href="DataFrame.LinearModel.Regression.html#ridgeSolve"><span class="hs-identifier hs-var hs-var">ridgeSolve</span></a></span></span><span> </span><span id="local-6989586621679129778"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129778"><span class="hs-identifier hs-var">alpha</span></a></span></span><span> </span><span id="local-6989586621679129779"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129779"><span class="hs-identifier hs-var">mat</span></a></span></span><span> </span><span id="local-6989586621679129780"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129780"><span class="hs-identifier hs-var">y</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-111"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Vector Double -&gt; Maybe (Vector Double)
+</span><span class="hs-identifier hs-var">choleskySolve</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129781"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129782"><span class="hs-identifier hs-var">rhs</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-112"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679129783"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129783"><span class="hs-identifier hs-var">w</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129783"><span class="hs-identifier hs-var">w</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129784"><span class="hs-identifier hs-var">meanY</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Vector Double -&gt; Double
+</span><span class="hs-identifier hs-var">dot</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129783"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129785"><span class="hs-identifier hs-var">meansX</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-113"></span><span>        </span><span class="annot"><span class="annottext">Maybe (Vector Double)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Double -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.replicate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129787"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129784"><span class="hs-identifier hs-var">meanY</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-114"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-115"></span><span>    </span><span id="local-6989586621679129788"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679129788"><span class="hs-identifier hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129779"><span class="hs-identifier hs-var">mat</span></a></span><span>
+</span><span id="line-116"></span><span>    </span><span id="local-6989586621679129787"><span class="annot"><span class="annottext">d :: Int
+</span><a href="#local-6989586621679129787"><span class="hs-identifier hs-var hs-var">d</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129788"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Matrix -&gt; Vector Double
+forall a. Vector a -&gt; a
+</span><span class="hs-identifier hs-var">V.head</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129779"><span class="hs-identifier hs-var">mat</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-117"></span><span>    </span><span id="local-6989586621679129785"><span class="annot"><span class="annottext">meansX :: Vector Double
+</span><a href="#local-6989586621679129785"><span class="hs-identifier hs-var hs-var">meansX</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-118"></span><span>        </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Double) -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129787"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="annot"><span class="annottext">((Int -&gt; Double) -&gt; Vector Double)
+-&gt; (Int -&gt; Double) -&gt; Vector Double
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679129793"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129793"><span class="hs-identifier hs-var">j</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-119"></span><span>            </span><span class="annot"><span class="annottext">[Double] -&gt; Double
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129779"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129796"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129793"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679129796"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129796"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129788"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129788"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-120"></span><span>    </span><span id="local-6989586621679129784"><span class="annot"><span class="annottext">meanY :: Double
+</span><a href="#local-6989586621679129784"><span class="hs-identifier hs-var hs-var">meanY</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Num a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.sum</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129780"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129788"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-121"></span><span>    </span><span id="local-6989586621679129799"><span class="annot"><span class="annottext">centered :: Matrix
+</span><a href="#local-6989586621679129799"><span class="hs-identifier hs-var hs-var">centered</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Vector Double -&gt; Vector Double) -&gt; Matrix -&gt; Matrix
+forall a b. (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">V.map</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679129800"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129800"><span class="hs-identifier hs-var">row</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Double -&gt; Double)
+-&gt; Vector Double -&gt; Vector Double -&gt; Vector Double
+forall a b c.
+(Unbox a, Unbox b, Unbox c) =&gt;
+(a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.zipWith</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">-</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129800"><span class="hs-identifier hs-var">row</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129785"><span class="hs-identifier hs-var">meansX</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129779"><span class="hs-identifier hs-var">mat</span></a></span><span>
+</span><span id="line-122"></span><span>    </span><span id="local-6989586621679129802"><span class="annot"><span class="annottext">yc :: Vector Double
+</span><a href="#local-6989586621679129802"><span class="hs-identifier hs-var hs-var">yc</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Double) -&gt; Vector Double -&gt; Vector Double
+forall a b. (Unbox a, Unbox b) =&gt; (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">VU.map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">subtract</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129784"><span class="hs-identifier hs-var">meanY</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129780"><span class="hs-identifier hs-var">y</span></a></span><span>
+</span><span id="line-123"></span><span>    </span><span id="local-6989586621679129781"><span class="annot"><span class="annottext">a :: Matrix
+</span><a href="#local-6989586621679129781"><span class="hs-identifier hs-var hs-var">a</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Matrix -&gt; Matrix
+</span><a href="DataFrame.LinearModel.Regression.html#addDiag"><span class="hs-identifier hs-var">addDiag</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129778"><span class="hs-identifier hs-var">alpha</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Matrix -&gt; Matrix
+</span><span class="hs-identifier hs-var">gram</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129799"><span class="hs-identifier hs-var">centered</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-124"></span><span>    </span><span id="local-6989586621679129782"><span class="annot"><span class="annottext">rhs :: Vector Double
+</span><a href="#local-6989586621679129782"><span class="hs-identifier hs-var hs-var">rhs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Matrix -&gt; Vector Double -&gt; Vector Double
+</span><span class="hs-identifier hs-var">tMatVec</span></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679129799"><span class="hs-identifier hs-var">centered</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129802"><span class="hs-identifier hs-var">yc</span></a></span><span>
+</span><span id="line-125"></span><span>
+</span><span id="line-126"></span><span class="annot"><span class="hs-comment">-- | Add @alpha@ to the diagonal of a square matrix.</span></span><span>
+</span><span id="line-127"></span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#addDiag"><span class="hs-identifier hs-type">addDiag</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Matrix</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Matrix</span></span><span>
+</span><span id="line-128"></span><span id="addDiag"><span class="annot"><span class="annottext">addDiag :: Double -&gt; Matrix -&gt; Matrix
+</span><a href="DataFrame.LinearModel.Regression.html#addDiag"><span class="hs-identifier hs-var hs-var">addDiag</span></a></span></span><span> </span><span id="local-6989586621679129806"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129806"><span class="hs-identifier hs-var">alpha</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Vector Double -&gt; Vector Double) -&gt; Matrix -&gt; Matrix
+forall a b. (Int -&gt; a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">V.imap</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679129808"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129808"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679129809"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129809"><span class="hs-identifier hs-var">row</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129809"><span class="hs-identifier hs-var">row</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; [(Int, Double)] -&gt; Vector Double
+forall a. Unbox a =&gt; Vector a -&gt; [(Int, a)] -&gt; Vector a
+</span><span class="hs-operator hs-var">VU.//</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129808"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129809"><span class="hs-identifier hs-var">row</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129808"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679129806"><span class="hs-identifier hs-var">alpha</span></a></span><span class="hs-special">)</span><span class="hs-special">]</span><span class="hs-special">)</span><span>
+</span><span id="line-129"></span><span>
+</span><span id="line-130"></span><span class="annot"><span class="hs-comment">-- | Predict the target for each row of a feature matrix.</span></span><span>
+</span><span id="line-131"></span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#predictLinear"><span class="hs-identifier hs-type">predictLinear</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.LinearModel.Regression.html#LinearRegressor"><span class="hs-identifier hs-type">LinearRegressor</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Matrix</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-132"></span><span id="predictLinear"><span class="annot"><span class="annottext">predictLinear :: LinearRegressor -&gt; Matrix -&gt; Vector Double
+</span><a href="DataFrame.LinearModel.Regression.html#predictLinear"><span class="hs-identifier hs-var hs-var">predictLinear</span></a></span></span><span> </span><span id="local-6989586621679129813"><span class="annot"><span class="annottext">LinearRegressor
+</span><a href="#local-6989586621679129813"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Vector Double
+forall (v :: * -&gt; *) a (w :: * -&gt; *).
+(Vector v a, Vector w a) =&gt;
+v a -&gt; w a
+</span><span class="hs-identifier hs-var">VU.convert</span></span><span> </span><span class="annot"><span class="annottext">(Vector Double -&gt; Vector Double)
+-&gt; (Matrix -&gt; Vector Double) -&gt; Matrix -&gt; Vector Double
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">(Vector Double -&gt; Double) -&gt; Matrix -&gt; Vector Double
+forall a b. (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">V.map</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679129816"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129816"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">LinearRegressor -&gt; Double
+</span><a href="DataFrame.LinearModel.Regression.html#regIntercept"><span class="hs-identifier hs-var">regIntercept</span></a></span><span> </span><span class="annot"><span class="annottext">LinearRegressor
+</span><a href="#local-6989586621679129813"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Vector Double -&gt; Double
+</span><span class="hs-identifier hs-var">dot</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearRegressor -&gt; Vector Double
+</span><a href="DataFrame.LinearModel.Regression.html#regCoef"><span class="hs-identifier hs-var">regCoef</span></a></span><span> </span><span class="annot"><span class="annottext">LinearRegressor
+</span><a href="#local-6989586621679129813"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679129816"><span class="hs-identifier hs-var">x</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-133"></span></pre></body></html>

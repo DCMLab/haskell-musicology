@@ -1,0 +1,755 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE FlexibleInstances #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE MultiParamTypeClasses #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE OverloadedStrings #-}</span><span>
+</span><span id="line-5"></span><span class="hs-pragma">{-# LANGUAGE TypeFamilies #-}</span><span>
+</span><span id="line-6"></span><span>
+</span><span id="line-7"></span><span class="annot"><span class="hs-comment">{- | k-means clustering (Lloyd's algorithm with k-means++ seeding and multiple
+restarts). 'fit' trains a 'KMeansModel' (inspectable centres); 'predict' is the
+arg-min cluster assignment. Per-cluster distance features are available via
+'kmeansDistanceExprs' / 'kmeansTransform'.
+-}</span></span><span>
+</span><span id="line-12"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.KMeans.html"><span class="hs-identifier">DataFrame.KMeans</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-13"></span><span>    </span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansConfig"><span class="hs-identifier">KMeansConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.KMeans.html#defaultKMeansConfig"><span class="hs-identifier">defaultKMeansConfig</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansModel"><span class="hs-identifier">KMeansModel</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.KMeans.html#kmeansDistanceExprs"><span class="hs-identifier">kmeansDistanceExprs</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span>    </span><span class="annot"><a href="DataFrame.KMeans.html#kmeansTransform"><span class="hs-identifier">kmeansTransform</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-19"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-20"></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.List</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">minimumBy</span></span><span class="hs-special">)</span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">fromMaybe</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">listToMaybe</span></span><span class="hs-special">)</span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Ord</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">comparing</span></span><span class="hs-special">)</span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-25"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-26"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-27"></span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Featurize.Internal</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Features</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">argMinExpr</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">extractFeatures</span></span><span class="hs-special">)</span><span>
+</span><span id="line-29"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Functions</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">F</span></span><span>
+</span><span id="line-30"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">DataFrame</span></span><span class="hs-special">)</span><span>
+</span><span id="line-31"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">UExpr</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-32"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearAlgebra</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Matrix</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">nearestCenter</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">sqDist</span></span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Operators</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-operator">(.*.)</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-operator">(.+.)</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-operator">(.-.)</span></span><span class="hs-special">)</span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Random</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Gen</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">mkGen</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">nextDouble</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">nextIntR</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">splitGen</span></span><span class="hs-special">)</span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Transform.html"><span class="hs-identifier">DataFrame.Transform</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Transform.html#Transform"><span class="hs-identifier">Transform</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-37"></span><span>
+</span><span id="line-38"></span><span class="hs-keyword">data</span><span> </span><span id="KMeansConfig"><span class="annot"><a href="DataFrame.KMeans.html#KMeansConfig"><span class="hs-identifier hs-var">KMeansConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="KMeansConfig"><span class="annot"><a href="DataFrame.KMeans.html#KMeansConfig"><span class="hs-identifier hs-var">KMeansConfig</span></a></span></span><span>
+</span><span id="line-39"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="kmK"><span class="annot"><span class="annottext">KMeansConfig -&gt; Int
+</span><a href="DataFrame.KMeans.html#kmK"><span class="hs-identifier hs-var hs-var">kmK</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-40"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="kmNInit"><span class="annot"><span class="annottext">KMeansConfig -&gt; Int
+</span><a href="DataFrame.KMeans.html#kmNInit"><span class="hs-identifier hs-var hs-var">kmNInit</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-41"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="kmMaxIter"><span class="annot"><span class="annottext">KMeansConfig -&gt; Int
+</span><a href="DataFrame.KMeans.html#kmMaxIter"><span class="hs-identifier hs-var hs-var">kmMaxIter</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-42"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="kmTol"><span class="annot"><span class="annottext">KMeansConfig -&gt; Double
+</span><a href="DataFrame.KMeans.html#kmTol"><span class="hs-identifier hs-var hs-var">kmTol</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-43"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="kmSeed"><span class="annot"><span class="annottext">KMeansConfig -&gt; Int
+</span><a href="DataFrame.KMeans.html#kmSeed"><span class="hs-identifier hs-var hs-var">kmSeed</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-44"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-45"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679137466"><span id="local-6989586621679137473"><span class="annot"><span class="annottext">KMeansConfig -&gt; KMeansConfig -&gt; Bool
+(KMeansConfig -&gt; KMeansConfig -&gt; Bool)
+-&gt; (KMeansConfig -&gt; KMeansConfig -&gt; Bool) -&gt; Eq KMeansConfig
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: KMeansConfig -&gt; KMeansConfig -&gt; Bool
+== :: KMeansConfig -&gt; KMeansConfig -&gt; Bool
+$c/= :: KMeansConfig -&gt; KMeansConfig -&gt; Bool
+/= :: KMeansConfig -&gt; KMeansConfig -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679137478"><span id="local-6989586621679137486"><span id="local-6989586621679137490"><span class="annot"><span class="annottext">Int -&gt; KMeansConfig -&gt; ShowS
+[KMeansConfig] -&gt; ShowS
+KMeansConfig -&gt; String
+(Int -&gt; KMeansConfig -&gt; ShowS)
+-&gt; (KMeansConfig -&gt; String)
+-&gt; ([KMeansConfig] -&gt; ShowS)
+-&gt; Show KMeansConfig
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; KMeansConfig -&gt; ShowS
+showsPrec :: Int -&gt; KMeansConfig -&gt; ShowS
+$cshow :: KMeansConfig -&gt; String
+show :: KMeansConfig -&gt; String
+$cshowList :: [KMeansConfig] -&gt; ShowS
+showList :: [KMeansConfig] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-46"></span><span>
+</span><span id="line-47"></span><span class="annot"><a href="DataFrame.KMeans.html#defaultKMeansConfig"><span class="hs-identifier hs-type">defaultKMeansConfig</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansConfig"><span class="hs-identifier hs-type">KMeansConfig</span></a></span><span>
+</span><span id="line-48"></span><span id="defaultKMeansConfig"><span class="annot"><span class="annottext">defaultKMeansConfig :: KMeansConfig
+</span><a href="DataFrame.KMeans.html#defaultKMeansConfig"><span class="hs-identifier hs-var hs-var">defaultKMeansConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-49"></span><span>    </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansConfig"><span class="hs-identifier hs-type">KMeansConfig</span></a></span><span class="hs-special">{</span><span class="annot"><span class="annottext">kmK :: Int
+</span><a href="DataFrame.KMeans.html#kmK"><span class="hs-identifier hs-var">kmK</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">kmNInit :: Int
+</span><a href="DataFrame.KMeans.html#kmNInit"><span class="hs-identifier hs-var">kmNInit</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">10</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">kmMaxIter :: Int
+</span><a href="DataFrame.KMeans.html#kmMaxIter"><span class="hs-identifier hs-var">kmMaxIter</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">300</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">kmTol :: Double
+</span><a href="DataFrame.KMeans.html#kmTol"><span class="hs-identifier hs-var">kmTol</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.0e-4</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">kmSeed :: Int
+</span><a href="DataFrame.KMeans.html#kmSeed"><span class="hs-identifier hs-var">kmSeed</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span class="hs-special">}</span><span>
+</span><span id="line-50"></span><span>
+</span><span id="line-51"></span><span class="annot"><span class="hs-comment">-- | A fitted k-means model. 'kmCenters' are sklearn's @cluster_centers_@.</span></span><span>
+</span><span id="line-52"></span><span class="hs-keyword">data</span><span> </span><span id="KMeansModel"><span class="annot"><a href="DataFrame.KMeans.html#KMeansModel"><span class="hs-identifier hs-var">KMeansModel</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="KMeansModel"><span class="annot"><a href="DataFrame.KMeans.html#KMeansModel"><span class="hs-identifier hs-var">KMeansModel</span></a></span></span><span>
+</span><span id="line-53"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="kmCenters"><span class="annot"><span class="annottext">KMeansModel -&gt; Vector (Vector Double)
+</span><a href="DataFrame.KMeans.html#kmCenters"><span class="hs-identifier hs-var hs-var">kmCenters</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-54"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="kmLabels"><span class="annot"><span class="annottext">KMeansModel -&gt; Vector Int
+</span><a href="DataFrame.KMeans.html#kmLabels"><span class="hs-identifier hs-var hs-var">kmLabels</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-55"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="kmInertia"><span class="annot"><span class="annottext">KMeansModel -&gt; Double
+</span><a href="DataFrame.KMeans.html#kmInertia"><span class="hs-identifier hs-var hs-var">kmInertia</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-56"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="kmNIter"><span class="annot"><span class="annottext">KMeansModel -&gt; Int
+</span><a href="DataFrame.KMeans.html#kmNIter"><span class="hs-identifier hs-var hs-var">kmNIter</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-57"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="kmFeatureNames"><span class="annot"><span class="annottext">KMeansModel -&gt; Vector Text
+</span><a href="DataFrame.KMeans.html#kmFeatureNames"><span class="hs-identifier hs-var hs-var">kmFeatureNames</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">)</span><span>
+</span><span id="line-58"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-59"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679137500"><span id="local-6989586621679137511"><span class="annot"><span class="annottext">KMeansModel -&gt; KMeansModel -&gt; Bool
+(KMeansModel -&gt; KMeansModel -&gt; Bool)
+-&gt; (KMeansModel -&gt; KMeansModel -&gt; Bool) -&gt; Eq KMeansModel
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: KMeansModel -&gt; KMeansModel -&gt; Bool
+== :: KMeansModel -&gt; KMeansModel -&gt; Bool
+$c/= :: KMeansModel -&gt; KMeansModel -&gt; Bool
+/= :: KMeansModel -&gt; KMeansModel -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679137516"><span id="local-6989586621679137528"><span id="local-6989586621679137532"><span class="annot"><span class="annottext">Int -&gt; KMeansModel -&gt; ShowS
+[KMeansModel] -&gt; ShowS
+KMeansModel -&gt; String
+(Int -&gt; KMeansModel -&gt; ShowS)
+-&gt; (KMeansModel -&gt; String)
+-&gt; ([KMeansModel] -&gt; ShowS)
+-&gt; Show KMeansModel
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; KMeansModel -&gt; ShowS
+showsPrec :: Int -&gt; KMeansModel -&gt; ShowS
+$cshow :: KMeansModel -&gt; String
+show :: KMeansModel -&gt; String
+$cshowList :: [KMeansModel] -&gt; ShowS
+showList :: [KMeansModel] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-60"></span><span>
+</span><span id="line-61"></span><span class="hs-keyword">instance</span><span> </span><span class="annot"><a href="DataFrame.Model.html#Fit"><span class="hs-identifier hs-type">Fit</span></a></span><span> </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansConfig"><span class="hs-identifier hs-type">KMeansConfig</span></a></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-62"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="ModelOf"><span class="annot"><a href="DataFrame.Model.html#ModelOf"><span class="hs-identifier hs-var">ModelOf</span></a></span></span><span> </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansConfig"><span class="hs-identifier hs-type">KMeansConfig</span></a></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansModel"><span class="hs-identifier hs-type">KMeansModel</span></a></span><span>
+</span><span id="line-63"></span><span>    </span><span id="local-6989586621679137539"><span class="annot"><span class="annottext">fit :: CheckFrame
+  (FrameReq KMeansConfig [Expr Double]) (FrameFor [Expr Double]) =&gt;
+KMeansConfig
+-&gt; [Expr Double]
+-&gt; FrameFor [Expr Double]
+-&gt; FitResult
+     (FrameFor [Expr Double]) (ModelOf KMeansConfig [Expr Double])
+</span><a href="DataFrame.Model.html#fit"><span class="hs-identifier hs-var hs-var hs-var">fit</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">KMeansConfig -&gt; [Expr Double] -&gt; DataFrame -&gt; KMeansModel
+KMeansConfig
+-&gt; [Expr Double]
+-&gt; FrameFor [Expr Double]
+-&gt; FitResult
+     (FrameFor [Expr Double]) (ModelOf KMeansConfig [Expr Double])
+</span><a href="DataFrame.KMeans.html#fitKMeans"><span class="hs-identifier hs-var">fitKMeans</span></a></span><span>
+</span><span id="line-64"></span><span>
+</span><span id="line-65"></span><span class="hs-keyword">instance</span><span> </span><span class="annot"><a href="DataFrame.Model.html#Predict"><span class="hs-identifier hs-type">Predict</span></a></span><span> </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansModel"><span class="hs-identifier hs-type">KMeansModel</span></a></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-66"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="Prediction"><span class="annot"><a href="DataFrame.Model.html#Prediction"><span class="hs-identifier hs-var">Prediction</span></a></span></span><span> </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansModel"><span class="hs-identifier hs-type">KMeansModel</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-67"></span><span>    </span><span id="local-6989586621679137551"><span class="annot"><span class="annottext">predict :: KMeansModel -&gt; Prediction KMeansModel
+</span><a href="DataFrame.Model.html#predict"><span class="hs-identifier hs-var hs-var hs-var">predict</span></a></span></span><span> </span><span id="local-6989586621679137552"><span class="annot"><span class="annottext">KMeansModel
+</span><a href="#local-6989586621679137552"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(Int, Expr Double)] -&gt; Expr Int
+forall a. Columnable a =&gt; [(a, Expr Double)] -&gt; Expr a
+</span><span class="hs-identifier hs-var">argMinExpr</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Int] -&gt; [Expr Double] -&gt; [(Int, Expr Double)]
+forall a b. [a] -&gt; [b] -&gt; [(a, b)]
+</span><span class="hs-identifier hs-var">zip</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">..</span><span class="hs-special">]</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Text, Expr Double) -&gt; Expr Double)
+-&gt; [(Text, Expr Double)] -&gt; [Expr Double]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">(Text, Expr Double) -&gt; Expr Double
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">KMeansModel -&gt; [(Text, Expr Double)]
+</span><a href="DataFrame.KMeans.html#kmeansDistanceExprs"><span class="hs-identifier hs-var">kmeansDistanceExprs</span></a></span><span> </span><span class="annot"><span class="annottext">KMeansModel
+</span><a href="#local-6989586621679137552"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-68"></span><span>
+</span><span id="line-69"></span><span class="annot"><span class="hs-comment">-- | Fit k-means over the given feature columns.</span></span><span>
+</span><span id="line-70"></span><span class="annot"><a href="DataFrame.KMeans.html#fitKMeans"><span class="hs-identifier hs-type">fitKMeans</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansConfig"><span class="hs-identifier hs-type">KMeansConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansModel"><span class="hs-identifier hs-type">KMeansModel</span></a></span><span>
+</span><span id="line-71"></span><span id="fitKMeans"><span class="annot"><span class="annottext">fitKMeans :: KMeansConfig -&gt; [Expr Double] -&gt; DataFrame -&gt; KMeansModel
+</span><a href="DataFrame.KMeans.html#fitKMeans"><span class="hs-identifier hs-var hs-var">fitKMeans</span></a></span></span><span> </span><span id="local-6989586621679137554"><span class="annot"><span class="annottext">KMeansConfig
+</span><a href="#local-6989586621679137554"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679137555"><span class="annot"><span class="annottext">[Expr Double]
+</span><a href="#local-6989586621679137555"><span class="hs-identifier hs-var">features</span></a></span></span><span> </span><span id="local-6989586621679137556"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679137556"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">KMeansModel
+</span><a href="#local-6989586621679137557"><span class="hs-identifier hs-var">best</span></a></span><span>
+</span><span id="line-72"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-73"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Features</span></span><span> </span><span id="local-6989586621679137559"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679137559"><span class="hs-identifier hs-var">names</span></a></span></span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679137560"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137560"><span class="hs-identifier hs-var">rows</span></a></span></span><span> </span><span id="local-6989586621679137561"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137561"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Expr Double] -&gt; DataFrame -&gt; Features
+</span><span class="hs-identifier hs-var">extractFeatures</span></span><span> </span><span class="annot"><span class="annottext">[Expr Double]
+</span><a href="#local-6989586621679137555"><span class="hs-identifier hs-var">features</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679137556"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-74"></span><span>    </span><span id="local-6989586621679137562"><span class="annot"><span class="annottext">k :: Int
+</span><a href="#local-6989586621679137562"><span class="hs-identifier hs-var hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">KMeansConfig -&gt; Int
+</span><a href="DataFrame.KMeans.html#kmK"><span class="hs-identifier hs-var">kmK</span></a></span><span> </span><span class="annot"><span class="annottext">KMeansConfig
+</span><a href="#local-6989586621679137554"><span class="hs-identifier hs-var">cfg</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137561"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-75"></span><span>    </span><span id="local-6989586621679137565"><span class="annot"><span class="annottext">seeds :: [Gen]
+</span><a href="#local-6989586621679137565"><span class="hs-identifier hs-var hs-var">seeds</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; [Gen] -&gt; [Gen]
+forall a. Int -&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">take</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">KMeansConfig -&gt; Int
+</span><a href="DataFrame.KMeans.html#kmNInit"><span class="hs-identifier hs-var">kmNInit</span></a></span><span> </span><span class="annot"><span class="annottext">KMeansConfig
+</span><a href="#local-6989586621679137554"><span class="hs-identifier hs-var">cfg</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Gen -&gt; [Gen]
+</span><a href="DataFrame.KMeans.html#genSeeds"><span class="hs-identifier hs-var">genSeeds</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Gen
+</span><span class="hs-identifier hs-var">mkGen</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">KMeansConfig -&gt; Int
+</span><a href="DataFrame.KMeans.html#kmSeed"><span class="hs-identifier hs-var">kmSeed</span></a></span><span> </span><span class="annot"><span class="annottext">KMeansConfig
+</span><a href="#local-6989586621679137554"><span class="hs-identifier hs-var">cfg</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-76"></span><span>    </span><span id="local-6989586621679137568"><span class="annot"><span class="annottext">runs :: [(Vector (Vector Double), Vector Int, Double, Int)]
+</span><a href="#local-6989586621679137568"><span class="hs-identifier hs-var hs-var">runs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Gen -&gt; (Vector (Vector Double), Vector Int, Double, Int))
+-&gt; [Gen] -&gt; [(Vector (Vector Double), Vector Int, Double, Int)]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">KMeansConfig
+-&gt; Int
+-&gt; Vector (Vector Double)
+-&gt; Gen
+-&gt; (Vector (Vector Double), Vector Int, Double, Int)
+</span><a href="DataFrame.KMeans.html#lloyd"><span class="hs-identifier hs-var">lloyd</span></a></span><span> </span><span class="annot"><span class="annottext">KMeansConfig
+</span><a href="#local-6989586621679137554"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137562"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137560"><span class="hs-identifier hs-var">rows</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Gen]
+</span><a href="#local-6989586621679137565"><span class="hs-identifier hs-var">seeds</span></a></span><span>
+</span><span id="line-77"></span><span>    </span><span id="local-6989586621679137557"><span class="annot"><span class="annottext">best :: KMeansModel
+</span><a href="#local-6989586621679137557"><span class="hs-identifier hs-var hs-var">best</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-78"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679137570"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137570"><span class="hs-identifier hs-var">centers</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679137571"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679137571"><span class="hs-identifier hs-var">labels</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679137572"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137572"><span class="hs-identifier hs-var">inertia</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679137573"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137573"><span class="hs-identifier hs-var">iters</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-79"></span><span>                </span><span class="annot"><span class="annottext">((Vector (Vector Double), Vector Int, Double, Int)
+ -&gt; (Vector (Vector Double), Vector Int, Double, Int) -&gt; Ordering)
+-&gt; [(Vector (Vector Double), Vector Int, Double, Int)]
+-&gt; (Vector (Vector Double), Vector Int, Double, Int)
+forall (t :: * -&gt; *) a.
+Foldable t =&gt;
+(a -&gt; a -&gt; Ordering) -&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">minimumBy</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Vector (Vector Double), Vector Int, Double, Int) -&gt; Double)
+-&gt; (Vector (Vector Double), Vector Int, Double, Int)
+-&gt; (Vector (Vector Double), Vector Int, Double, Int)
+-&gt; Ordering
+forall a b. Ord a =&gt; (b -&gt; a) -&gt; b -&gt; b -&gt; Ordering
+</span><span class="hs-identifier hs-var">comparing</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679137574"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137574"><span class="hs-identifier hs-var">i</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137574"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(Vector (Vector Double), Vector Int, Double, Int)]
+</span><a href="#local-6989586621679137568"><span class="hs-identifier hs-var">runs</span></a></span><span>
+</span><span id="line-80"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+-&gt; Vector Int -&gt; Double -&gt; Int -&gt; Vector Text -&gt; KMeansModel
+</span><a href="DataFrame.KMeans.html#KMeansModel"><span class="hs-identifier hs-var">KMeansModel</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137570"><span class="hs-identifier hs-var">centers</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679137571"><span class="hs-identifier hs-var">labels</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137572"><span class="hs-identifier hs-var">inertia</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137573"><span class="hs-identifier hs-var">iters</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Vector Text
+forall a. [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.fromList</span></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679137559"><span class="hs-identifier hs-var">names</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-81"></span><span>
+</span><span id="line-82"></span><span class="annot"><a href="DataFrame.KMeans.html#genSeeds"><span class="hs-identifier hs-type">genSeeds</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Gen</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Gen</span></span><span class="hs-special">]</span><span>
+</span><span id="line-83"></span><span id="genSeeds"><span class="annot"><span class="annottext">genSeeds :: Gen -&gt; [Gen]
+</span><a href="DataFrame.KMeans.html#genSeeds"><span class="hs-identifier hs-var hs-var">genSeeds</span></a></span></span><span> </span><span id="local-6989586621679137576"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137576"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679137577"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137577"><span class="hs-identifier hs-var">g1</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679137578"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137578"><span class="hs-identifier hs-var">g2</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Gen -&gt; (Gen, Gen)
+</span><span class="hs-identifier hs-var">splitGen</span></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137576"><span class="hs-identifier hs-var">g</span></a></span><span> </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137577"><span class="hs-identifier hs-var">g1</span></a></span><span> </span><span class="annot"><span class="annottext">Gen -&gt; [Gen] -&gt; [Gen]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">Gen -&gt; [Gen]
+</span><a href="DataFrame.KMeans.html#genSeeds"><span class="hs-identifier hs-var">genSeeds</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137578"><span class="hs-identifier hs-var">g2</span></a></span><span>
+</span><span id="line-84"></span><span>
+</span><span id="line-85"></span><span class="annot"><span class="hs-comment">{- | One k-means run: k-means++ seeding then Lloyd iterations. Returns
+@(centers, labels, inertia, nIter)@.
+-}</span></span><span>
+</span><span id="line-88"></span><span class="annot"><a href="DataFrame.KMeans.html#lloyd"><span class="hs-identifier hs-type">lloyd</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-89"></span><span>    </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansConfig"><span class="hs-identifier hs-type">KMeansConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-90"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-91"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Matrix</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-92"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Gen</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-93"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-94"></span><span id="lloyd"><span class="annot"><span class="annottext">lloyd :: KMeansConfig
+-&gt; Int
+-&gt; Vector (Vector Double)
+-&gt; Gen
+-&gt; (Vector (Vector Double), Vector Int, Double, Int)
+</span><a href="DataFrame.KMeans.html#lloyd"><span class="hs-identifier hs-var hs-var">lloyd</span></a></span></span><span> </span><span id="local-6989586621679137579"><span class="annot"><span class="annottext">KMeansConfig
+</span><a href="#local-6989586621679137579"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679137580"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137580"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679137581"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137581"><span class="hs-identifier hs-var">rows</span></a></span></span><span> </span><span id="local-6989586621679137582"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137582"><span class="hs-identifier hs-var">g0</span></a></span></span><span>
+</span><span id="line-95"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Bool
+forall a. Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">V.null</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137581"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double)
+forall a. Vector a
+</span><span class="hs-identifier hs-var">V.empty</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector Int
+forall a. Unbox a =&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.empty</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span>
+</span><span id="line-96"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+-&gt; Vector (Vector Double)
+-&gt; (Vector (Vector Double), Vector Int, Double, Int)
+</span><a href="#local-6989586621679137586"><span class="hs-identifier hs-var">iterate'</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137587"><span class="hs-identifier hs-var">initCenters</span></a></span><span>
+</span><span id="line-97"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-98"></span><span>    </span><span id="local-6989586621679137587"><span class="annot"><span class="annottext">initCenters :: Vector (Vector Double)
+</span><a href="#local-6989586621679137587"><span class="hs-identifier hs-var hs-var">initCenters</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Vector (Vector Double) -&gt; Gen -&gt; Vector (Vector Double)
+</span><a href="DataFrame.KMeans.html#kmeansPP"><span class="hs-identifier hs-var">kmeansPP</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137580"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137581"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137582"><span class="hs-identifier hs-var">g0</span></a></span><span>
+</span><span id="line-99"></span><span>    </span><span id="local-6989586621679137586"><span class="annot"><span class="annottext">iterate' :: Int
+-&gt; Vector (Vector Double)
+-&gt; (Vector (Vector Double), Vector Int, Double, Int)
+</span><a href="#local-6989586621679137586"><span class="hs-identifier hs-var hs-var">iterate'</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679137589"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137589"><span class="hs-identifier hs-var">iter</span></a></span></span><span> </span><span id="local-6989586621679137590"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137590"><span class="hs-identifier hs-var">centers</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-100"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679137591"><span class="annot"><span class="annottext">labels :: Vector Int
+</span><a href="#local-6989586621679137591"><span class="hs-identifier hs-var hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Int) -&gt; Vector Int
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137581"><span class="hs-identifier hs-var">rows</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679137594"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137594"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Int, Double) -&gt; Int
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Vector Double -&gt; (Int, Double)
+</span><span class="hs-identifier hs-var">nearestCenter</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137590"><span class="hs-identifier hs-var">centers</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137581"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137594"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-101"></span><span>            </span><span id="local-6989586621679137597"><span class="annot"><span class="annottext">newCenters :: Vector (Vector Double)
+</span><a href="#local-6989586621679137597"><span class="hs-identifier hs-var hs-var">newCenters</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Vector Int -&gt; Vector (Vector Double)
+</span><a href="#local-6989586621679137598"><span class="hs-identifier hs-var">recompute</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137590"><span class="hs-identifier hs-var">centers</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679137591"><span class="hs-identifier hs-var">labels</span></a></span><span>
+</span><span id="line-102"></span><span>            </span><span id="local-6989586621679137599"><span class="annot"><span class="annottext">shift :: Double
+</span><a href="#local-6989586621679137599"><span class="hs-identifier hs-var hs-var">shift</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. Num a =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">V.sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Vector Double -&gt; Vector Double -&gt; Double)
+-&gt; Vector (Vector Double)
+-&gt; Vector (Vector Double)
+-&gt; Vector Double
+forall a b c. (a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">V.zipWith</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Vector Double -&gt; Double
+</span><span class="hs-identifier hs-var">sqDist</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137590"><span class="hs-identifier hs-var">centers</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137597"><span class="hs-identifier hs-var">newCenters</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-103"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137589"><span class="hs-identifier hs-var">iter</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">KMeansConfig -&gt; Int
+</span><a href="DataFrame.KMeans.html#kmMaxIter"><span class="hs-identifier hs-var">kmMaxIter</span></a></span><span> </span><span class="annot"><span class="annottext">KMeansConfig
+</span><a href="#local-6989586621679137579"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137599"><span class="hs-identifier hs-var">shift</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">KMeansConfig -&gt; Double
+</span><a href="DataFrame.KMeans.html#kmTol"><span class="hs-identifier hs-var">kmTol</span></a></span><span> </span><span class="annot"><span class="annottext">KMeansConfig
+</span><a href="#local-6989586621679137579"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-104"></span><span>                </span><span class="hs-keyword">then</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137597"><span class="hs-identifier hs-var">newCenters</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679137591"><span class="hs-identifier hs-var">labels</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Vector Int -&gt; Double
+</span><a href="#local-6989586621679137605"><span class="hs-identifier hs-var">inertiaOf</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137597"><span class="hs-identifier hs-var">newCenters</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679137591"><span class="hs-identifier hs-var">labels</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137589"><span class="hs-identifier hs-var">iter</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-105"></span><span>                </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Int
+-&gt; Vector (Vector Double)
+-&gt; (Vector (Vector Double), Vector Int, Double, Int)
+</span><a href="#local-6989586621679137586"><span class="hs-identifier hs-var">iterate'</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137589"><span class="hs-identifier hs-var">iter</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137597"><span class="hs-identifier hs-var">newCenters</span></a></span><span>
+</span><span id="line-106"></span><span>    </span><span id="local-6989586621679137598"><span class="annot"><span class="annottext">recompute :: Vector (Vector Double) -&gt; Vector Int -&gt; Vector (Vector Double)
+</span><a href="#local-6989586621679137598"><span class="hs-identifier hs-var hs-var">recompute</span></a></span></span><span> </span><span id="local-6989586621679137606"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137606"><span class="hs-identifier hs-var">centers</span></a></span></span><span> </span><span id="local-6989586621679137607"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679137607"><span class="hs-identifier hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-107"></span><span>        </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Vector Double) -&gt; Vector (Vector Double)
+forall a. Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137580"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">((Int -&gt; Vector Double) -&gt; Vector (Vector Double))
+-&gt; (Int -&gt; Vector Double) -&gt; Vector (Vector Double)
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679137609"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137609"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-108"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679137610"><span class="annot"><span class="annottext">members :: [Vector Double]
+</span><a href="#local-6989586621679137610"><span class="hs-identifier hs-var hs-var">members</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137581"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137611"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679137611"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137611"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137581"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679137607"><span class="hs-identifier hs-var">labels</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137611"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137609"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-109"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">[Vector Double] -&gt; Bool
+forall a. [a] -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">null</span></span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679137610"><span class="hs-identifier hs-var">members</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137606"><span class="hs-identifier hs-var">centers</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137609"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">[Vector Double] -&gt; Vector Double
+</span><a href="DataFrame.KMeans.html#meanOf"><span class="hs-identifier hs-var">meanOf</span></a></span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679137610"><span class="hs-identifier hs-var">members</span></a></span><span>
+</span><span id="line-110"></span><span>    </span><span id="local-6989586621679137605"><span class="annot"><span class="annottext">inertiaOf :: Vector (Vector Double) -&gt; Vector Int -&gt; Double
+</span><a href="#local-6989586621679137605"><span class="hs-identifier hs-var hs-var">inertiaOf</span></a></span></span><span> </span><span id="local-6989586621679137615"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137615"><span class="hs-identifier hs-var">centers</span></a></span></span><span> </span><span id="local-6989586621679137616"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679137616"><span class="hs-identifier hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-111"></span><span>        </span><span class="annot"><span class="annottext">[Double] -&gt; Double
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span>
+</span><span id="line-112"></span><span>            </span><span class="hs-special">[</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Vector Double -&gt; Double
+</span><span class="hs-identifier hs-var">sqDist</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137581"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137618"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137615"><span class="hs-identifier hs-var">centers</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679137616"><span class="hs-identifier hs-var">labels</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137618"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-113"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679137618"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137618"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137581"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span>
+</span><span id="line-114"></span><span>            </span><span class="hs-special">]</span><span>
+</span><span id="line-115"></span><span>
+</span><span id="line-116"></span><span class="annot"><a href="DataFrame.KMeans.html#meanOf"><span class="hs-identifier hs-type">meanOf</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-117"></span><span id="meanOf"><span class="annot"><span class="annottext">meanOf :: [Vector Double] -&gt; Vector Double
+</span><a href="DataFrame.KMeans.html#meanOf"><span class="hs-identifier hs-var hs-var">meanOf</span></a></span></span><span> </span><span id="local-6989586621679137619"><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679137619"><span class="hs-identifier hs-var">vs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-118"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679137620"><span class="annot"><span class="annottext">d :: Int
+</span><a href="#local-6989586621679137620"><span class="hs-identifier hs-var hs-var">d</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double
+forall a. Unbox a =&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.empty</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Maybe (Vector Double) -&gt; Vector Double
+forall a. a -&gt; Maybe a -&gt; a
+</span><span class="hs-operator hs-var">`fromMaybe`</span></span><span> </span><span class="annot"><span class="annottext">[Vector Double] -&gt; Maybe (Vector Double)
+forall a. [a] -&gt; Maybe a
+</span><span class="hs-identifier hs-var">listToMaybe</span></span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679137619"><span class="hs-identifier hs-var">vs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-119"></span><span>        </span><span id="local-6989586621679137622"><span class="annot"><span class="annottext">s :: Vector Double
+</span><a href="#local-6989586621679137622"><span class="hs-identifier hs-var hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Vector Double -&gt; Vector Double -&gt; Vector Double)
+-&gt; Vector Double -&gt; [Vector Double] -&gt; Vector Double
+forall a b. (a -&gt; b -&gt; b) -&gt; b -&gt; [a] -&gt; b
+forall (t :: * -&gt; *) a b.
+Foldable t =&gt;
+(a -&gt; b -&gt; b) -&gt; b -&gt; t a -&gt; b
+</span><span class="hs-identifier hs-var">foldr</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Double -&gt; Double)
+-&gt; Vector Double -&gt; Vector Double -&gt; Vector Double
+forall a b c.
+(Unbox a, Unbox b, Unbox c) =&gt;
+(a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.zipWith</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">(+)</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Double -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.replicate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137620"><span class="hs-identifier hs-var">d</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679137619"><span class="hs-identifier hs-var">vs</span></a></span><span>
+</span><span id="line-120"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Double) -&gt; Vector Double -&gt; Vector Double
+forall a b. (Unbox a, Unbox b) =&gt; (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">VU.map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Vector Double] -&gt; Int
+forall a. [a] -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679137619"><span class="hs-identifier hs-var">vs</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137622"><span class="hs-identifier hs-var">s</span></a></span><span>
+</span><span id="line-121"></span><span>
+</span><span id="line-122"></span><span class="annot"><span class="hs-comment">-- | k-means++ seeding: spread initial centres by squared-distance sampling.</span></span><span>
+</span><span id="line-123"></span><span class="annot"><a href="DataFrame.KMeans.html#kmeansPP"><span class="hs-identifier hs-type">kmeansPP</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Matrix</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Gen</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-124"></span><span id="kmeansPP"><span class="annot"><span class="annottext">kmeansPP :: Int -&gt; Vector (Vector Double) -&gt; Gen -&gt; Vector (Vector Double)
+</span><a href="DataFrame.KMeans.html#kmeansPP"><span class="hs-identifier hs-var hs-var">kmeansPP</span></a></span></span><span> </span><span id="local-6989586621679137629"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137629"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679137630"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137630"><span class="hs-identifier hs-var">rows</span></a></span></span><span> </span><span id="local-6989586621679137631"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137631"><span class="hs-identifier hs-var">g0</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Vector Double] -&gt; Vector (Vector Double)
+forall a. [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Vector Double] -&gt; [Vector Double]
+forall a. [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">reverse</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Vector Double] -&gt; Gen -&gt; [Vector Double]
+</span><a href="#local-6989586621679137633"><span class="hs-identifier hs-var">pick</span></a></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137634"><span class="hs-identifier hs-var">first</span></a></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137635"><span class="hs-identifier hs-var">g1</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-125"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-126"></span><span>    </span><span id="local-6989586621679137636"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679137636"><span class="hs-identifier hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137630"><span class="hs-identifier hs-var">rows</span></a></span><span>
+</span><span id="line-127"></span><span>    </span><span class="hs-special">(</span><span id="local-6989586621679137637"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137637"><span class="hs-identifier hs-var">i0</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679137635"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137635"><span class="hs-identifier hs-var">g1</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Int, Int) -&gt; Gen -&gt; (Int, Gen)
+</span><span class="hs-identifier hs-var">nextIntR</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137636"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137631"><span class="hs-identifier hs-var">g0</span></a></span><span>
+</span><span id="line-128"></span><span>    </span><span id="local-6989586621679137634"><span class="annot"><span class="annottext">first :: Vector Double
+</span><a href="#local-6989586621679137634"><span class="hs-identifier hs-var hs-var">first</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137630"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137637"><span class="hs-identifier hs-var">i0</span></a></span><span>
+</span><span id="line-129"></span><span>    </span><span id="local-6989586621679137633"><span class="annot"><span class="annottext">pick :: [Vector Double] -&gt; Gen -&gt; [Vector Double]
+</span><a href="#local-6989586621679137633"><span class="hs-identifier hs-var hs-var">pick</span></a></span></span><span> </span><span id="local-6989586621679137638"><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679137638"><span class="hs-identifier hs-var">chosen</span></a></span></span><span> </span><span id="local-6989586621679137639"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137639"><span class="hs-identifier hs-var">g</span></a></span></span><span>
+</span><span id="line-130"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">[Vector Double] -&gt; Int
+forall a. [a] -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679137638"><span class="hs-identifier hs-var">chosen</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137629"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679137638"><span class="hs-identifier hs-var">chosen</span></a></span><span>
+</span><span id="line-131"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-132"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679137640"><span class="annot"><span class="annottext">dists :: Vector Double
+</span><a href="#local-6989586621679137640"><span class="hs-identifier hs-var hs-var">dists</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Double) -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137636"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679137641"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137641"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; Double
+forall a. Ord a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Ord a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">minimum</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Vector Double -&gt; Vector Double -&gt; Double
+</span><span class="hs-identifier hs-var">sqDist</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137630"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137641"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137643"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679137643"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137643"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679137638"><span class="hs-identifier hs-var">chosen</span></a></span><span class="hs-special">]</span><span class="hs-special">)</span><span>
+</span><span id="line-133"></span><span>                </span><span class="hs-special">(</span><span id="local-6989586621679137644"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137644"><span class="hs-identifier hs-var">u</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679137645"><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137645"><span class="hs-identifier hs-var">g'</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Gen -&gt; (Double, Gen)
+</span><span class="hs-identifier hs-var">nextDouble</span></span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137639"><span class="hs-identifier hs-var">g</span></a></span><span>
+</span><span id="line-134"></span><span>                </span><span id="local-6989586621679137646"><span class="annot"><span class="annottext">idx :: Int
+</span><a href="#local-6989586621679137646"><span class="hs-identifier hs-var hs-var">idx</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double -&gt; Int
+</span><a href="DataFrame.KMeans.html#sampleCumulative"><span class="hs-identifier hs-var">sampleCumulative</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137640"><span class="hs-identifier hs-var">dists</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137644"><span class="hs-identifier hs-var">u</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Num a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.sum</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137640"><span class="hs-identifier hs-var">dists</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-135"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">[Vector Double] -&gt; Gen -&gt; [Vector Double]
+</span><a href="#local-6989586621679137633"><span class="hs-identifier hs-var">pick</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679137630"><span class="hs-identifier hs-var">rows</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137646"><span class="hs-identifier hs-var">idx</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; [Vector Double] -&gt; [Vector Double]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><a href="#local-6989586621679137638"><span class="hs-identifier hs-var">chosen</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Gen
+</span><a href="#local-6989586621679137645"><span class="hs-identifier hs-var">g'</span></a></span><span>
+</span><span id="line-136"></span><span>
+</span><span id="line-137"></span><span class="annot"><a href="DataFrame.KMeans.html#sampleCumulative"><span class="hs-identifier hs-type">sampleCumulative</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-138"></span><span id="sampleCumulative"><span class="annot"><span class="annottext">sampleCumulative :: Vector Double -&gt; Double -&gt; Int
+</span><a href="DataFrame.KMeans.html#sampleCumulative"><span class="hs-identifier hs-var hs-var">sampleCumulative</span></a></span></span><span> </span><span id="local-6989586621679137650"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137650"><span class="hs-identifier hs-var">dists</span></a></span></span><span> </span><span id="local-6989586621679137651"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137651"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double -&gt; Int
+</span><a href="#local-6989586621679137652"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-139"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-140"></span><span>    </span><span id="local-6989586621679137652"><span class="annot"><span class="annottext">go :: Int -&gt; Double -&gt; Int
+</span><a href="#local-6989586621679137652"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span id="local-6989586621679137653"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137653"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679137654"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137654"><span class="hs-identifier hs-var">acc</span></a></span></span><span>
+</span><span id="line-141"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137653"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137650"><span class="hs-identifier hs-var">dists</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137650"><span class="hs-identifier hs-var">dists</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-142"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137654"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137650"><span class="hs-identifier hs-var">dists</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137653"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137651"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137653"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-143"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double -&gt; Int
+</span><a href="#local-6989586621679137652"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137653"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137654"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137650"><span class="hs-identifier hs-var">dists</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int -&gt; Double
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137653"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-144"></span><span>
+</span><span id="line-145"></span><span class="annot"><span class="hs-comment">-- | Per-cluster squared-distance expressions, named @dist1@, @dist2@, &#8230;</span></span><span>
+</span><span id="line-146"></span><span class="annot"><a href="DataFrame.KMeans.html#kmeansDistanceExprs"><span class="hs-identifier hs-type">kmeansDistanceExprs</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansModel"><span class="hs-identifier hs-type">KMeansModel</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">]</span><span>
+</span><span id="line-147"></span><span id="kmeansDistanceExprs"><span class="annot"><span class="annottext">kmeansDistanceExprs :: KMeansModel -&gt; [(Text, Expr Double)]
+</span><a href="DataFrame.KMeans.html#kmeansDistanceExprs"><span class="hs-identifier hs-var hs-var">kmeansDistanceExprs</span></a></span></span><span> </span><span id="local-6989586621679137655"><span class="annot"><span class="annottext">KMeansModel
+</span><a href="#local-6989586621679137655"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-148"></span><span>    </span><span class="hs-special">[</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;dist&quot;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">String -&gt; Text
+</span><span class="hs-identifier hs-var">T.pack</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; String
+forall a. Show a =&gt; a -&gt; String
+</span><span class="hs-identifier hs-var">show</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137658"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Expr Double
+</span><a href="#local-6989586621679137659"><span class="hs-identifier hs-var">distExpr</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">KMeansModel -&gt; Vector (Vector Double)
+</span><a href="DataFrame.KMeans.html#kmCenters"><span class="hs-identifier hs-var">kmCenters</span></a></span><span> </span><span class="annot"><span class="annottext">KMeansModel
+</span><a href="#local-6989586621679137655"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137658"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-149"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679137658"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679137658"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">KMeansModel -&gt; Vector (Vector Double)
+</span><a href="DataFrame.KMeans.html#kmCenters"><span class="hs-identifier hs-var">kmCenters</span></a></span><span> </span><span class="annot"><span class="annottext">KMeansModel
+</span><a href="#local-6989586621679137655"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span>
+</span><span id="line-150"></span><span>    </span><span class="hs-special">]</span><span>
+</span><span id="line-151"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-152"></span><span>    </span><span id="local-6989586621679137660"><span class="annot"><span class="annottext">names :: [Text]
+</span><a href="#local-6989586621679137660"><span class="hs-identifier hs-var hs-var">names</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Text -&gt; [Text]
+forall a. Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">V.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">KMeansModel -&gt; Vector Text
+</span><a href="DataFrame.KMeans.html#kmFeatureNames"><span class="hs-identifier hs-var">kmFeatureNames</span></a></span><span> </span><span class="annot"><span class="annottext">KMeansModel
+</span><a href="#local-6989586621679137655"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-153"></span><span>    </span><span id="local-6989586621679137659"><span class="annot"><span class="annottext">distExpr :: Vector Double -&gt; Expr Double
+</span><a href="#local-6989586621679137659"><span class="hs-identifier hs-var hs-var">distExpr</span></a></span></span><span> </span><span id="local-6989586621679137662"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137662"><span class="hs-identifier hs-var">center</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-154"></span><span>        </span><span class="annot"><span class="annottext">(Expr Double -&gt; Expr Double -&gt; Expr Double)
+-&gt; Expr Double -&gt; [Expr Double] -&gt; Expr Double
+forall a b. (a -&gt; b -&gt; b) -&gt; b -&gt; [a] -&gt; b
+forall (t :: * -&gt; *) a b.
+Foldable t =&gt;
+(a -&gt; b -&gt; b) -&gt; b -&gt; t a -&gt; b
+</span><span class="hs-identifier hs-var">foldr</span></span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double -&gt; Expr Double
+forall a. (Columnable a, Num a) =&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-operator hs-var">(.+.)</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Expr Double
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.lit</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">([Expr Double] -&gt; Expr Double) -&gt; [Expr Double] -&gt; Expr Double
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span>
+</span><span id="line-155"></span><span>            </span><span class="hs-special">[</span><span> </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679137664"><span class="annot"><span class="annottext">diff :: Expr Double
+</span><a href="#local-6989586621679137664"><span class="hs-identifier hs-var hs-var">diff</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text -&gt; Expr Double
+forall a. Columnable a =&gt; Text -&gt; Expr a
+</span><span class="hs-identifier hs-var">Col</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679137666"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double -&gt; Expr Double
+forall a. (Columnable a, Num a) =&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-operator hs-var">.-.</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Expr Double
+forall a. Columnable a =&gt; a -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.lit</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137667"><span class="hs-identifier hs-var">ci</span></a></span><span> </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679137664"><span class="hs-identifier hs-var">diff</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; Expr Double -&gt; Expr Double
+forall a. (Columnable a, Num a) =&gt; Expr a -&gt; Expr a -&gt; Expr a
+</span><span class="hs-operator hs-var">.*.</span></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679137664"><span class="hs-identifier hs-var">diff</span></a></span><span>
+</span><span id="line-156"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679137666"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679137666"><span class="hs-identifier hs-var">n</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679137667"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679137667"><span class="hs-identifier hs-var">ci</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; [Double] -&gt; [(Text, Double)]
+forall a b. [a] -&gt; [b] -&gt; [(a, b)]
+</span><span class="hs-identifier hs-var">zip</span></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679137660"><span class="hs-identifier hs-var">names</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; [Double]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679137662"><span class="hs-identifier hs-var">center</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-157"></span><span>            </span><span class="hs-special">]</span><span>
+</span><span id="line-158"></span><span>
+</span><span id="line-159"></span><span class="annot"><span class="hs-comment">-- | The per-cluster distance features as a composable fitted 'Transform'.</span></span><span>
+</span><span id="line-160"></span><span class="annot"><a href="DataFrame.KMeans.html#kmeansTransform"><span class="hs-identifier hs-type">kmeansTransform</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.KMeans.html#KMeansModel"><span class="hs-identifier hs-type">KMeansModel</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Transform.html#Transform"><span class="hs-identifier hs-type">Transform</span></a></span><span>
+</span><span id="line-161"></span><span id="kmeansTransform"><span class="annot"><span class="annottext">kmeansTransform :: KMeansModel -&gt; Transform
+</span><a href="DataFrame.KMeans.html#kmeansTransform"><span class="hs-identifier hs-var hs-var">kmeansTransform</span></a></span></span><span> </span><span id="local-6989586621679137670"><span class="annot"><span class="annottext">KMeansModel
+</span><a href="#local-6989586621679137670"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[NamedExpr] -&gt; Transform
+</span><a href="DataFrame.Transform.html#Transform"><span class="hs-identifier hs-var">Transform</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679137671"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Expr Double -&gt; UExpr
+forall a. Columnable a =&gt; Expr a -&gt; UExpr
+</span><span class="hs-identifier hs-var">UExpr</span></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679137673"><span class="hs-identifier hs-var">e</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679137671"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679137671"><span class="hs-identifier hs-var">n</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679137673"><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679137673"><span class="hs-identifier hs-var">e</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">KMeansModel -&gt; [(Text, Expr Double)]
+</span><a href="DataFrame.KMeans.html#kmeansDistanceExprs"><span class="hs-identifier hs-var">kmeansDistanceExprs</span></a></span><span> </span><span class="annot"><span class="annottext">KMeansModel
+</span><a href="#local-6989586621679137670"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-162"></span></pre></body></html>

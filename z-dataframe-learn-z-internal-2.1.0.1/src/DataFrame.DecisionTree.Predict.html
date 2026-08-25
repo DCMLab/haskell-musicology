@@ -1,0 +1,782 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE TypeApplications #-}</span><span>
+</span><span id="line-4"></span><span>
+</span><span id="line-5"></span><span class="annot"><span class="hs-comment">{- | Prediction, care-point identification, node validity, and tree loss. The
+batched, cache-aware variants resolve each branch condition's truth vector
+once per call instead of once per row.
+-}</span></span><span>
+</span><span id="line-9"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html"><span class="hs-identifier">DataFrame.DecisionTree.Predict</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#predictWithTree"><span class="hs-identifier">predictWithTree</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#predictManyWithTree"><span class="hs-identifier">predictManyWithTree</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#predictManyWithTreeCached"><span class="hs-identifier">predictManyWithTreeCached</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#identifyCarePoints"><span class="hs-identifier">identifyCarePoints</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#identifyCarePointsCached"><span class="hs-identifier">identifyCarePointsCached</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#countCarePointErrors"><span class="hs-identifier">countCarePointErrors</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#partitionIndices"><span class="hs-identifier">partitionIndices</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#partitionIndicesCached"><span class="hs-identifier">partitionIndicesCached</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#majorityValueFromIndices"><span class="hs-identifier">majorityValueFromIndices</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-19"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#computeTreeLoss"><span class="hs-identifier">computeTreeLoss</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-20"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#computeTreeLossCached"><span class="hs-identifier">computeTreeLossCached</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-21"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#isValidAtNode"><span class="hs-identifier">isValidAtNode</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-22"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-23"></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.CondVec.html"><span class="hs-identifier">DataFrame.DecisionTree.CondVec</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-25"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.CondVec.html#CondCache"><span class="hs-identifier">CondCache</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-26"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.CondVec.html#countErrorsByVec"><span class="hs-identifier">countErrorsByVec</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-27"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.CondVec.html#lookupCondVec"><span class="hs-identifier">lookupCondVec</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-28"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-29"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html"><span class="hs-identifier">DataFrame.DecisionTree.Types</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-30"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier">CarePoint</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-31"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Direction"><span class="hs-identifier">Direction</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-32"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier">Tree</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-33"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#TreeConfig"><span class="hs-identifier">TreeConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-34"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Column</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Columnable</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">TypedColumn</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">toVector</span></span><span class="hs-special">)</span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">DataFrame</span></span><span class="hs-special">)</span><span>
+</span><span id="line-37"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-38"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Interpreter</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">interpret</span></span><span class="hs-special">)</span><span>
+</span><span id="line-39"></span><span>
+</span><span id="line-40"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Exception</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">throw</span></span><span class="hs-special">)</span><span>
+</span><span id="line-41"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.ST</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">ST</span></span><span class="hs-special">)</span><span>
+</span><span id="line-42"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Function</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">on</span></span><span class="hs-special">)</span><span>
+</span><span id="line-43"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.List</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">maximumBy</span></span><span class="hs-special">)</span><span>
+</span><span id="line-44"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Map.Strict</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">M</span></span><span>
+</span><span id="line-45"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-46"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-47"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VM</span></span><span>
+</span><span id="line-48"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-49"></span><span>
+</span><span id="line-50"></span><span class="annot"><span class="hs-comment">{- | A condition's truth vector over the DataFrame, or 'Nothing' on a
+type/interpret failure (callers default such rows to the left child).
+-}</span></span><span>
+</span><span id="line-53"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#branchBool"><span class="hs-identifier hs-type">branchBool</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span class="hs-special">)</span><span>
+</span><span id="line-54"></span><span id="branchBool"><span class="annot"><span class="annottext">branchBool :: DataFrame -&gt; Expr Bool -&gt; Maybe (Vector Bool)
+</span><a href="DataFrame.DecisionTree.Predict.html#branchBool"><span class="hs-identifier hs-var hs-var">branchBool</span></a></span></span><span> </span><span id="local-6989586621679120441"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120441"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120442"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120442"><span class="hs-identifier hs-var">cond</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">forall a.
+Columnable a =&gt;
+DataFrame -&gt; Expr a -&gt; Either DataFrameException (TypedColumn a)
+</span><span class="hs-identifier hs-var">interpret</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120441"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120442"><span class="hs-identifier hs-var">cond</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-55"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Right</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">TColumn</span></span><span> </span><span id="local-6989586621679120451"><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679120451"><span class="hs-identifier hs-var">column</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(DataFrameException -&gt; Maybe (Vector Bool))
+-&gt; (Vector Bool -&gt; Maybe (Vector Bool))
+-&gt; Either DataFrameException (Vector Bool)
+-&gt; Maybe (Vector Bool)
+forall a c b. (a -&gt; c) -&gt; (b -&gt; c) -&gt; Either a b -&gt; c
+</span><span class="hs-identifier hs-var">either</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Vector Bool) -&gt; DataFrameException -&gt; Maybe (Vector Bool)
+forall a b. a -&gt; b -&gt; a
+</span><span class="hs-identifier hs-var">const</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Bool)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Bool -&gt; Maybe (Vector Bool)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a (v :: * -&gt; *).
+(Vector v a, Columnable a) =&gt;
+Column -&gt; Either DataFrameException (v a)
+</span><span class="hs-identifier hs-var">toVector</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679120451"><span class="hs-identifier hs-var">column</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-56"></span><span>    </span><span class="annot"><span class="annottext">Either DataFrameException (TypedColumn Bool)
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Bool)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-57"></span><span>
+</span><span id="line-58"></span><span class="annot"><span class="hs-comment">-- | The target column as a label vector, or 'Nothing' on failure.</span></span><span>
+</span><span id="line-59"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#interpretLabelCol"><span class="hs-identifier hs-type">interpretLabelCol</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-60"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679120267"><span class="annot"><a href="#local-6989586621679120267"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679120267"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120267"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-61"></span><span id="interpretLabelCol"><span class="annot"><span class="annottext">interpretLabelCol :: forall a. Columnable a =&gt; DataFrame -&gt; Text -&gt; Maybe (Vector a)
+</span><a href="DataFrame.DecisionTree.Predict.html#interpretLabelCol"><span class="hs-identifier hs-var hs-var">interpretLabelCol</span></a></span></span><span> </span><span id="local-6989586621679120458"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120458"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120459"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120459"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">forall a.
+Columnable a =&gt;
+DataFrame -&gt; Expr a -&gt; Either DataFrameException (TypedColumn a)
+</span><span class="hs-identifier hs-var">interpret</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679120267"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120458"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text -&gt; Expr a
+forall a. Columnable a =&gt; Text -&gt; Expr a
+</span><span class="hs-identifier hs-var">Col</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120459"><span class="hs-identifier hs-var">target</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-62"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Right</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">TColumn</span></span><span> </span><span id="local-6989586621679120465"><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679120465"><span class="hs-identifier hs-var">column</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(DataFrameException -&gt; Maybe (Vector a))
+-&gt; (Vector a -&gt; Maybe (Vector a))
+-&gt; Either DataFrameException (Vector a)
+-&gt; Maybe (Vector a)
+forall a c b. (a -&gt; c) -&gt; (b -&gt; c) -&gt; Either a b -&gt; c
+</span><span class="hs-identifier hs-var">either</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Vector a) -&gt; DataFrameException -&gt; Maybe (Vector a)
+forall a b. a -&gt; b -&gt; a
+</span><span class="hs-identifier hs-var">const</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Vector a)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Maybe (Vector a)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a (v :: * -&gt; *).
+(Vector v a, Columnable a) =&gt;
+Column -&gt; Either DataFrameException (v a)
+</span><span class="hs-identifier hs-var">toVector</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679120267"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679120465"><span class="hs-identifier hs-var">column</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-63"></span><span>    </span><span class="annot"><span class="annottext">Either DataFrameException (TypedColumn a)
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (Vector a)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-64"></span><span>
+</span><span id="line-65"></span><span class="annot"><span class="hs-comment">-- | Predict the label for a single row by walking a fixed tree (@True@ &#8594; left).</span></span><span>
+</span><span id="line-66"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#predictWithTree"><span class="hs-identifier hs-type">predictWithTree</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-67"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679120273"><span class="annot"><a href="#local-6989586621679120273"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679120273"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120273"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679120273"><span class="hs-identifier hs-type">a</span></a></span><span>
+</span><span id="line-68"></span><span id="predictWithTree"><span class="annot"><span class="annottext">predictWithTree :: forall a. Columnable a =&gt; Text -&gt; DataFrame -&gt; Int -&gt; Tree a -&gt; a
+</span><a href="DataFrame.DecisionTree.Predict.html#predictWithTree"><span class="hs-identifier hs-var hs-var">predictWithTree</span></a></span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Leaf"><span class="hs-identifier hs-type">Leaf</span></a></span><span> </span><span id="local-6989586621679120469"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679120469"><span class="hs-identifier hs-var">v</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679120469"><span class="hs-identifier hs-var">v</span></a></span><span>
+</span><span id="line-69"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#predictWithTree"><span class="hs-identifier hs-var">predictWithTree</span></a></span><span> </span><span id="local-6989586621679120470"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120470"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span id="local-6989586621679120471"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120471"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120472"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120472"><span class="hs-identifier hs-var">idx</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Branch"><span class="hs-identifier hs-type">Branch</span></a></span><span> </span><span id="local-6989586621679120474"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120474"><span class="hs-identifier hs-var">cond</span></a></span></span><span> </span><span id="local-6989586621679120475"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120475"><span class="hs-identifier hs-var">left</span></a></span></span><span> </span><span id="local-6989586621679120476"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120476"><span class="hs-identifier hs-var">right</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-70"></span><span>    </span><span class="annot"><span class="annottext">forall a. Columnable a =&gt; Text -&gt; DataFrame -&gt; Int -&gt; Tree a -&gt; a
+</span><a href="DataFrame.DecisionTree.Predict.html#predictWithTree"><span class="hs-identifier hs-var">predictWithTree</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679120273"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120470"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120471"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120472"><span class="hs-identifier hs-var">idx</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Bool -&gt; Tree a -&gt; Tree a -&gt; Int -&gt; DataFrame -&gt; Tree a
+forall a.
+Expr Bool -&gt; Tree a -&gt; Tree a -&gt; Int -&gt; DataFrame -&gt; Tree a
+</span><a href="DataFrame.DecisionTree.Predict.html#childFor"><span class="hs-identifier hs-var">childFor</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120474"><span class="hs-identifier hs-var">cond</span></a></span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120475"><span class="hs-identifier hs-var">left</span></a></span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120476"><span class="hs-identifier hs-var">right</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120472"><span class="hs-identifier hs-var">idx</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120471"><span class="hs-identifier hs-var">df</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-71"></span><span>
+</span><span id="line-72"></span><span id="local-6989586621679120276"><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#childFor"><span class="hs-identifier hs-type">childFor</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120276"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120276"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120276"><span class="hs-identifier hs-type">a</span></a></span></span><span>
+</span><span id="line-73"></span><span id="childFor"><span class="annot"><span class="annottext">childFor :: forall a.
+Expr Bool -&gt; Tree a -&gt; Tree a -&gt; Int -&gt; DataFrame -&gt; Tree a
+</span><a href="DataFrame.DecisionTree.Predict.html#childFor"><span class="hs-identifier hs-var hs-var">childFor</span></a></span></span><span> </span><span id="local-6989586621679120479"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120479"><span class="hs-identifier hs-var">cond</span></a></span></span><span> </span><span id="local-6989586621679120480"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120480"><span class="hs-identifier hs-var">left</span></a></span></span><span> </span><span id="local-6989586621679120481"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120481"><span class="hs-identifier hs-var">right</span></a></span></span><span> </span><span id="local-6989586621679120482"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120482"><span class="hs-identifier hs-var">idx</span></a></span></span><span> </span><span id="local-6989586621679120483"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120483"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">DataFrame -&gt; Expr Bool -&gt; Maybe (Vector Bool)
+</span><a href="DataFrame.DecisionTree.Predict.html#branchBool"><span class="hs-identifier hs-var">branchBool</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120483"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120479"><span class="hs-identifier hs-var">cond</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-74"></span><span>    </span><span class="annot"><span class="annottext">Maybe (Vector Bool)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120480"><span class="hs-identifier hs-var">left</span></a></span><span>
+</span><span id="line-75"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679120484"><span class="annot"><span class="annottext">Vector Bool
+</span><a href="#local-6989586621679120484"><span class="hs-identifier hs-var">boolVals</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Vector Bool
+</span><a href="#local-6989586621679120484"><span class="hs-identifier hs-var">boolVals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Bool -&gt; Int -&gt; Bool
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120482"><span class="hs-identifier hs-var">idx</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120480"><span class="hs-identifier hs-var">left</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120481"><span class="hs-identifier hs-var">right</span></a></span><span>
+</span><span id="line-76"></span><span>
+</span><span id="line-77"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#predictManyWithTree"><span class="hs-identifier hs-type">predictManyWithTree</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-78"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679120279"><span class="annot"><a href="#local-6989586621679120279"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679120279"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120279"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120279"><span class="hs-identifier hs-type">a</span></a></span><span>
+</span><span id="line-79"></span><span id="predictManyWithTree"><span class="annot"><span class="annottext">predictManyWithTree :: forall a.
+Columnable a =&gt;
+Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a
+</span><a href="DataFrame.DecisionTree.Predict.html#predictManyWithTree"><span class="hs-identifier hs-var hs-var">predictManyWithTree</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">forall a.
+Columnable a =&gt;
+CondCache -&gt; Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a
+</span><a href="DataFrame.DecisionTree.Predict.html#predictManyWithTreeCached"><span class="hs-identifier hs-var">predictManyWithTreeCached</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679120279"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">CondCache
+forall k a. Map k a
+</span><span class="hs-identifier hs-var">M.empty</span></span><span>
+</span><span id="line-80"></span><span>
+</span><span id="line-81"></span><span class="annot"><span class="hs-comment">{- | 'predictManyWithTree' resolving each branch condition through a 'CondCache'.
+Each condition is read at most once per call rather than once per row.
+-}</span></span><span>
+</span><span id="line-84"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#predictManyWithTreeCached"><span class="hs-identifier hs-type">predictManyWithTreeCached</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-85"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679120282"><span class="annot"><a href="#local-6989586621679120282"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span>
+</span><span id="line-86"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679120282"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.CondVec.html#CondCache"><span class="hs-identifier hs-type">CondCache</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120282"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120282"><span class="hs-identifier hs-type">a</span></a></span><span>
+</span><span id="line-87"></span><span id="predictManyWithTreeCached"><span class="annot"><span class="annottext">predictManyWithTreeCached :: forall a.
+Columnable a =&gt;
+CondCache -&gt; Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a
+</span><a href="DataFrame.DecisionTree.Predict.html#predictManyWithTreeCached"><span class="hs-identifier hs-var hs-var">predictManyWithTreeCached</span></a></span></span><span> </span><span id="local-6989586621679120490"><span class="annot"><span class="annottext">CondCache
+</span><a href="#local-6989586621679120490"><span class="hs-identifier hs-var">cache</span></a></span></span><span> </span><span id="local-6989586621679120491"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120491"><span class="hs-identifier hs-var">tree</span></a></span></span><span> </span><span id="local-6989586621679120492"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120492"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120493"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120493"><span class="hs-identifier hs-var">indices</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s (MVector s a)) -&gt; Vector a
+forall a. (forall s. ST s (MVector s a)) -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.create</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s (MVector s a)) -&gt; Vector a)
+-&gt; (forall s. ST s (MVector s a)) -&gt; Vector a
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-88"></span><span>    </span><span id="local-6989586621679120505"><span class="annot"><a href="#local-6989586621679120505"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ST s (MVector (PrimState (ST s)) a)
+forall (m :: * -&gt; *) a.
+PrimMonad m =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VM.new</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120493"><span class="hs-identifier hs-var">indices</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-89"></span><span>    </span><span class="annot"><a href="#local-6989586621679120508"><span class="hs-identifier hs-type">fill</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120505"><span class="hs-identifier hs-type">mv</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.zip</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.enumFromN</span></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.length</span></span><span> </span><span class="annot"><a href="#local-6989586621679120493"><span class="hs-identifier hs-type">indices</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679120493"><span class="hs-identifier hs-type">indices</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679120491"><span class="hs-identifier hs-type">tree</span></a></span><span>
+</span><span id="line-90"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><a href="#local-6989586621679120505"><span class="hs-identifier hs-type">mv</span></a></span><span>
+</span><span id="line-91"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-92"></span><span>    </span><span id="local-6989586621679120304"><span class="annot"><a href="#local-6989586621679120508"><span class="hs-identifier hs-type">fill</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VM.MVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120304"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120282"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120282"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">ST</span></span><span> </span><span class="annot"><a href="#local-6989586621679120304"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span></span><span>
+</span><span id="line-93"></span><span>    </span><span id="local-6989586621679120508"><span class="annot"><span class="annottext">fill :: forall s. MVector s a -&gt; Vector (Int, Int) -&gt; Tree a -&gt; ST s ()
+</span><a href="#local-6989586621679120508"><span class="hs-identifier hs-var hs-var">fill</span></a></span></span><span> </span><span id="local-6989586621679120514"><span class="annot"><span class="annottext">MVector s a
+</span><a href="#local-6989586621679120514"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span id="local-6989586621679120515"><span class="annot"><span class="annottext">Vector (Int, Int)
+</span><a href="#local-6989586621679120515"><span class="hs-identifier hs-var">prs</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Leaf"><span class="hs-identifier hs-type">Leaf</span></a></span><span> </span><span id="local-6989586621679120516"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679120516"><span class="hs-identifier hs-var">v</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">((Int, Int) -&gt; ST s ()) -&gt; Vector (Int, Int) -&gt; ST s ()
+forall (m :: * -&gt; *) a b. Monad m =&gt; (a -&gt; m b) -&gt; Vector a -&gt; m ()
+</span><span class="hs-identifier hs-var">V.mapM_</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span class="hs-special">(</span><span id="local-6989586621679120518"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120518"><span class="hs-identifier hs-var">p</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) a -&gt; Int -&gt; a -&gt; ST s ()
+forall (m :: * -&gt; *) a.
+PrimMonad m =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VM.write</span></span><span> </span><span class="annot"><span class="annottext">MVector s a
+MVector (PrimState (ST s)) a
+</span><a href="#local-6989586621679120514"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120518"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679120516"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector (Int, Int)
+</span><a href="#local-6989586621679120515"><span class="hs-identifier hs-var">prs</span></a></span><span>
+</span><span id="line-94"></span><span>    </span><span class="annot"><a href="#local-6989586621679120508"><span class="hs-identifier hs-var">fill</span></a></span><span> </span><span id="local-6989586621679120520"><span class="annot"><span class="annottext">MVector s a
+</span><a href="#local-6989586621679120520"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span id="local-6989586621679120521"><span class="annot"><span class="annottext">Vector (Int, Int)
+</span><a href="#local-6989586621679120521"><span class="hs-identifier hs-var">prs</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Branch"><span class="hs-identifier hs-type">Branch</span></a></span><span> </span><span id="local-6989586621679120522"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120522"><span class="hs-identifier hs-var">cond</span></a></span></span><span> </span><span id="local-6989586621679120523"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120523"><span class="hs-identifier hs-var">left</span></a></span></span><span> </span><span id="local-6989586621679120524"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120524"><span class="hs-identifier hs-var">right</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">CondCache -&gt; DataFrame -&gt; Expr Bool -&gt; Maybe (Vector Bool)
+</span><a href="DataFrame.DecisionTree.CondVec.html#lookupCondVec"><span class="hs-identifier hs-var">lookupCondVec</span></a></span><span> </span><span class="annot"><span class="annottext">CondCache
+</span><a href="#local-6989586621679120490"><span class="hs-identifier hs-var">cache</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120492"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120522"><span class="hs-identifier hs-var">cond</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-95"></span><span>        </span><span class="annot"><span class="annottext">Maybe (Vector Bool)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">MVector s a -&gt; Vector (Int, Int) -&gt; Tree a -&gt; ST s ()
+forall s. MVector s a -&gt; Vector (Int, Int) -&gt; Tree a -&gt; ST s ()
+</span><a href="#local-6989586621679120508"><span class="hs-identifier hs-var">fill</span></a></span><span> </span><span class="annot"><span class="annottext">MVector s a
+</span><a href="#local-6989586621679120520"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Int, Int)
+</span><a href="#local-6989586621679120521"><span class="hs-identifier hs-var">prs</span></a></span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120523"><span class="hs-identifier hs-var">left</span></a></span><span>
+</span><span id="line-96"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679120525"><span class="annot"><span class="annottext">Vector Bool
+</span><a href="#local-6989586621679120525"><span class="hs-identifier hs-var">boolVals</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">MVector s a
+-&gt; (Vector (Int, Int), Vector (Int, Int))
+-&gt; Tree a
+-&gt; Tree a
+-&gt; ST s ()
+forall s.
+MVector s a
+-&gt; (Vector (Int, Int), Vector (Int, Int))
+-&gt; Tree a
+-&gt; Tree a
+-&gt; ST s ()
+</span><a href="#local-6989586621679120526"><span class="hs-identifier hs-var">fillSplit</span></a></span><span> </span><span class="annot"><span class="annottext">MVector s a
+</span><a href="#local-6989586621679120520"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Int, Int) -&gt; Bool)
+-&gt; Vector (Int, Int) -&gt; (Vector (Int, Int), Vector (Int, Int))
+forall a. (a -&gt; Bool) -&gt; Vector a -&gt; (Vector a, Vector a)
+</span><span class="hs-identifier hs-var">V.partition</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679120528"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120528"><span class="hs-identifier hs-var">i</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Vector Bool
+</span><a href="#local-6989586621679120525"><span class="hs-identifier hs-var">boolVals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Bool -&gt; Int -&gt; Bool
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120528"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector (Int, Int)
+</span><a href="#local-6989586621679120521"><span class="hs-identifier hs-var">prs</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120523"><span class="hs-identifier hs-var">left</span></a></span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120524"><span class="hs-identifier hs-var">right</span></a></span><span>
+</span><span id="line-97"></span><span>
+</span><span id="line-98"></span><span>    </span><span id="local-6989586621679120317"><span class="annot"><a href="#local-6989586621679120526"><span class="hs-identifier hs-type">fillSplit</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-99"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">VM.MVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120317"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120282"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-100"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-101"></span><span>        </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120282"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-102"></span><span>        </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120282"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-103"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">ST</span></span><span> </span><span class="annot"><a href="#local-6989586621679120317"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span></span><span>
+</span><span id="line-104"></span><span>    </span><span id="local-6989586621679120526"><span class="annot"><span class="annottext">fillSplit :: forall s.
+MVector s a
+-&gt; (Vector (Int, Int), Vector (Int, Int))
+-&gt; Tree a
+-&gt; Tree a
+-&gt; ST s ()
+</span><a href="#local-6989586621679120526"><span class="hs-identifier hs-var hs-var">fillSplit</span></a></span></span><span> </span><span id="local-6989586621679120530"><span class="annot"><span class="annottext">MVector s a
+</span><a href="#local-6989586621679120530"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679120531"><span class="annot"><span class="annottext">Vector (Int, Int)
+</span><a href="#local-6989586621679120531"><span class="hs-identifier hs-var">leftPrs</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679120532"><span class="annot"><span class="annottext">Vector (Int, Int)
+</span><a href="#local-6989586621679120532"><span class="hs-identifier hs-var">rightPrs</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679120533"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120533"><span class="hs-identifier hs-var">left</span></a></span></span><span> </span><span id="local-6989586621679120534"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120534"><span class="hs-identifier hs-var">right</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">MVector s a -&gt; Vector (Int, Int) -&gt; Tree a -&gt; ST s ()
+forall s. MVector s a -&gt; Vector (Int, Int) -&gt; Tree a -&gt; ST s ()
+</span><a href="#local-6989586621679120508"><span class="hs-identifier hs-var">fill</span></a></span><span> </span><span class="annot"><span class="annottext">MVector s a
+</span><a href="#local-6989586621679120530"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Int, Int)
+</span><a href="#local-6989586621679120531"><span class="hs-identifier hs-var">leftPrs</span></a></span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120533"><span class="hs-identifier hs-var">left</span></a></span><span> </span><span class="annot"><span class="annottext">ST s () -&gt; ST s () -&gt; ST s ()
+forall a b. ST s a -&gt; ST s b -&gt; ST s b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; m b -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">MVector s a -&gt; Vector (Int, Int) -&gt; Tree a -&gt; ST s ()
+forall s. MVector s a -&gt; Vector (Int, Int) -&gt; Tree a -&gt; ST s ()
+</span><a href="#local-6989586621679120508"><span class="hs-identifier hs-var">fill</span></a></span><span> </span><span class="annot"><span class="annottext">MVector s a
+</span><a href="#local-6989586621679120530"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Int, Int)
+</span><a href="#local-6989586621679120532"><span class="hs-identifier hs-var">rightPrs</span></a></span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120534"><span class="hs-identifier hs-var">right</span></a></span><span>
+</span><span id="line-105"></span><span>
+</span><span id="line-106"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#identifyCarePoints"><span class="hs-identifier hs-type">identifyCarePoints</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-107"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679120323"><span class="annot"><a href="#local-6989586621679120323"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span>
+</span><span id="line-108"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679120323"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span>
+</span><span id="line-109"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120323"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120323"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-type">CarePoint</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-110"></span><span id="identifyCarePoints"><span class="annot"><span class="annottext">identifyCarePoints :: forall a.
+Columnable a =&gt;
+Text -&gt; DataFrame -&gt; Vector Int -&gt; Tree a -&gt; Tree a -&gt; [CarePoint]
+</span><a href="DataFrame.DecisionTree.Predict.html#identifyCarePoints"><span class="hs-identifier hs-var hs-var">identifyCarePoints</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">forall a.
+Columnable a =&gt;
+CondCache
+-&gt; Text
+-&gt; DataFrame
+-&gt; Vector Int
+-&gt; Tree a
+-&gt; Tree a
+-&gt; [CarePoint]
+</span><a href="DataFrame.DecisionTree.Predict.html#identifyCarePointsCached"><span class="hs-identifier hs-var">identifyCarePointsCached</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679120323"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">CondCache
+forall k a. Map k a
+</span><span class="hs-identifier hs-var">M.empty</span></span><span>
+</span><span id="line-111"></span><span>
+</span><span id="line-112"></span><span class="annot"><span class="hs-comment">{- | Rows the parent must route to a specific child for the (fixed) subtrees to
+classify correctly; a 'CondCache' avoids re-interpreting subtree conditions.
+-}</span></span><span>
+</span><span id="line-115"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#identifyCarePointsCached"><span class="hs-identifier hs-type">identifyCarePointsCached</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-116"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679120326"><span class="annot"><a href="#local-6989586621679120326"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span>
+</span><span id="line-117"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679120326"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span>
+</span><span id="line-118"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.CondVec.html#CondCache"><span class="hs-identifier hs-type">CondCache</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-119"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-120"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-121"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-122"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120326"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-123"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120326"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-124"></span><span>    </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-type">CarePoint</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-125"></span><span id="identifyCarePointsCached"><span class="annot"><span class="annottext">identifyCarePointsCached :: forall a.
+Columnable a =&gt;
+CondCache
+-&gt; Text
+-&gt; DataFrame
+-&gt; Vector Int
+-&gt; Tree a
+-&gt; Tree a
+-&gt; [CarePoint]
+</span><a href="DataFrame.DecisionTree.Predict.html#identifyCarePointsCached"><span class="hs-identifier hs-var hs-var">identifyCarePointsCached</span></a></span></span><span> </span><span id="local-6989586621679120551"><span class="annot"><span class="annottext">CondCache
+</span><a href="#local-6989586621679120551"><span class="hs-identifier hs-var">cache</span></a></span></span><span> </span><span id="local-6989586621679120552"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120552"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span id="local-6989586621679120553"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120553"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120554"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120554"><span class="hs-identifier hs-var">indices</span></a></span></span><span> </span><span id="local-6989586621679120555"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120555"><span class="hs-identifier hs-var">leftTree</span></a></span></span><span> </span><span id="local-6989586621679120556"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120556"><span class="hs-identifier hs-var">rightTree</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-126"></span><span>    </span><span class="annot"><span class="annottext">[CarePoint]
+-&gt; (Vector a -&gt; [CarePoint]) -&gt; Maybe (Vector a) -&gt; [CarePoint]
+forall b a. b -&gt; (a -&gt; b) -&gt; Maybe a -&gt; b
+</span><span class="hs-identifier hs-var">maybe</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; [CarePoint]
+</span><a href="#local-6989586621679120558"><span class="hs-identifier hs-var">carePoints</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Columnable a =&gt; DataFrame -&gt; Text -&gt; Maybe (Vector a)
+</span><a href="DataFrame.DecisionTree.Predict.html#interpretLabelCol"><span class="hs-identifier hs-var">interpretLabelCol</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679120326"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120553"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120552"><span class="hs-identifier hs-var">target</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-127"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-128"></span><span>    </span><span id="local-6989586621679120572"><span class="annot"><span class="annottext">leftPreds :: Vector a
+</span><a href="#local-6989586621679120572"><span class="hs-identifier hs-var hs-var">leftPreds</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">CondCache -&gt; Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a
+forall a.
+Columnable a =&gt;
+CondCache -&gt; Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a
+</span><a href="DataFrame.DecisionTree.Predict.html#predictManyWithTreeCached"><span class="hs-identifier hs-var">predictManyWithTreeCached</span></a></span><span> </span><span class="annot"><span class="annottext">CondCache
+</span><a href="#local-6989586621679120551"><span class="hs-identifier hs-var">cache</span></a></span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120555"><span class="hs-identifier hs-var">leftTree</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120553"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120554"><span class="hs-identifier hs-var">indices</span></a></span><span>
+</span><span id="line-129"></span><span>    </span><span id="local-6989586621679120586"><span class="annot"><span class="annottext">rightPreds :: Vector a
+</span><a href="#local-6989586621679120586"><span class="hs-identifier hs-var hs-var">rightPreds</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">CondCache -&gt; Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a
+forall a.
+Columnable a =&gt;
+CondCache -&gt; Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a
+</span><a href="DataFrame.DecisionTree.Predict.html#predictManyWithTreeCached"><span class="hs-identifier hs-var">predictManyWithTreeCached</span></a></span><span> </span><span class="annot"><span class="annottext">CondCache
+</span><a href="#local-6989586621679120551"><span class="hs-identifier hs-var">cache</span></a></span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120556"><span class="hs-identifier hs-var">rightTree</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120553"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120554"><span class="hs-identifier hs-var">indices</span></a></span><span>
+</span><span id="line-130"></span><span>    </span><span id="local-6989586621679120558"><span class="annot"><span class="annottext">carePoints :: Vector a -&gt; [CarePoint]
+</span><a href="#local-6989586621679120558"><span class="hs-identifier hs-var hs-var">carePoints</span></a></span></span><span> </span><span id="local-6989586621679120588"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120588"><span class="hs-identifier hs-var">targetVals</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector CarePoint -&gt; [CarePoint]
+forall a. Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">V.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Int -&gt; Int -&gt; Maybe CarePoint) -&gt; Vector Int -&gt; Vector CarePoint
+forall a b. (Int -&gt; a -&gt; Maybe b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">V.imapMaybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector a -&gt; Vector a -&gt; Vector a -&gt; Int -&gt; Int -&gt; Maybe CarePoint
+forall a.
+Eq a =&gt;
+Vector a -&gt; Vector a -&gt; Vector a -&gt; Int -&gt; Int -&gt; Maybe CarePoint
+</span><a href="DataFrame.DecisionTree.Predict.html#checkPoint"><span class="hs-identifier hs-var">checkPoint</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120588"><span class="hs-identifier hs-var">targetVals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120572"><span class="hs-identifier hs-var">leftPreds</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120586"><span class="hs-identifier hs-var">rightPreds</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120554"><span class="hs-identifier hs-var">indices</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-131"></span><span>
+</span><span id="line-132"></span><span id="local-6989586621679120339"><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#checkPoint"><span class="hs-identifier hs-type">checkPoint</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-133"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Eq</span></span><span> </span><span class="annot"><a href="#local-6989586621679120339"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span>
+</span><span id="line-134"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120339"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120339"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120339"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-type">CarePoint</span></a></span></span><span>
+</span><span id="line-135"></span><span id="checkPoint"><span class="annot"><span class="annottext">checkPoint :: forall a.
+Eq a =&gt;
+Vector a -&gt; Vector a -&gt; Vector a -&gt; Int -&gt; Int -&gt; Maybe CarePoint
+</span><a href="DataFrame.DecisionTree.Predict.html#checkPoint"><span class="hs-identifier hs-var hs-var">checkPoint</span></a></span></span><span> </span><span id="local-6989586621679120595"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120595"><span class="hs-identifier hs-var">targetVals</span></a></span></span><span> </span><span id="local-6989586621679120596"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120596"><span class="hs-identifier hs-var">leftPreds</span></a></span></span><span> </span><span id="local-6989586621679120597"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120597"><span class="hs-identifier hs-var">rightPreds</span></a></span></span><span> </span><span id="local-6989586621679120598"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120598"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679120599"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120599"><span class="hs-identifier hs-var">idx</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-136"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120596"><span class="hs-identifier hs-var">leftPreds</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int -&gt; a
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120598"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679120601"><span class="hs-identifier hs-var">trueLabel</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120597"><span class="hs-identifier hs-var">rightPreds</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int -&gt; a
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120598"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679120601"><span class="hs-identifier hs-var">trueLabel</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-137"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">False</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">CarePoint -&gt; Maybe CarePoint
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Direction -&gt; CarePoint
+</span><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-var">CarePoint</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120599"><span class="hs-identifier hs-var">idx</span></a></span><span> </span><span class="annot"><span class="annottext">Direction
+</span><a href="DataFrame.DecisionTree.Types.html#GoLeft"><span class="hs-identifier hs-var">GoLeft</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-138"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">False</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">CarePoint -&gt; Maybe CarePoint
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Direction -&gt; CarePoint
+</span><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-var">CarePoint</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120599"><span class="hs-identifier hs-var">idx</span></a></span><span> </span><span class="annot"><span class="annottext">Direction
+</span><a href="DataFrame.DecisionTree.Types.html#GoRight"><span class="hs-identifier hs-var">GoRight</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-139"></span><span>        </span><span class="annot"><span class="annottext">(Bool, Bool)
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe CarePoint
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-140"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-141"></span><span>    </span><span id="local-6989586621679120601"><span class="annot"><span class="annottext">trueLabel :: a
+</span><a href="#local-6989586621679120601"><span class="hs-identifier hs-var hs-var">trueLabel</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120595"><span class="hs-identifier hs-var">targetVals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int -&gt; a
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120599"><span class="hs-identifier hs-var">idx</span></a></span><span>
+</span><span id="line-142"></span><span>
+</span><span id="line-143"></span><span class="annot"><span class="hs-comment">-- | Care points a free condition misroutes (uncached; for the linear path).</span></span><span>
+</span><span id="line-144"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#countCarePointErrors"><span class="hs-identifier hs-type">countCarePointErrors</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#CarePoint"><span class="hs-identifier hs-type">CarePoint</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-145"></span><span id="countCarePointErrors"><span class="annot"><span class="annottext">countCarePointErrors :: Expr Bool -&gt; DataFrame -&gt; [CarePoint] -&gt; Int
+</span><a href="DataFrame.DecisionTree.Predict.html#countCarePointErrors"><span class="hs-identifier hs-var hs-var">countCarePointErrors</span></a></span></span><span> </span><span id="local-6989586621679120605"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120605"><span class="hs-identifier hs-var">cond</span></a></span></span><span> </span><span id="local-6989586621679120606"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120606"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120607"><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679120607"><span class="hs-identifier hs-var">carePoints</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-146"></span><span>    </span><span class="annot"><span class="annottext">Int -&gt; (Vector Bool -&gt; Int) -&gt; Maybe (Vector Bool) -&gt; Int
+forall b a. b -&gt; (a -&gt; b) -&gt; Maybe a -&gt; b
+</span><span class="hs-identifier hs-var">maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[CarePoint] -&gt; Int
+forall a. [a] -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679120607"><span class="hs-identifier hs-var">carePoints</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Bool -&gt; [CarePoint] -&gt; Int
+</span><a href="DataFrame.DecisionTree.CondVec.html#countErrorsByVec"><span class="hs-operator hs-var">`countErrorsByVec`</span></a></span><span> </span><span class="annot"><span class="annottext">[CarePoint]
+</span><a href="#local-6989586621679120607"><span class="hs-identifier hs-var">carePoints</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DataFrame -&gt; Expr Bool -&gt; Maybe (Vector Bool)
+</span><a href="DataFrame.DecisionTree.Predict.html#branchBool"><span class="hs-identifier hs-var">branchBool</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120606"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120605"><span class="hs-identifier hs-var">cond</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-147"></span><span>
+</span><span id="line-148"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#partitionIndices"><span class="hs-identifier hs-type">partitionIndices</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-149"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-150"></span><span id="partitionIndices"><span class="annot"><span class="annottext">partitionIndices :: Expr Bool -&gt; DataFrame -&gt; Vector Int -&gt; (Vector Int, Vector Int)
+</span><a href="DataFrame.DecisionTree.Predict.html#partitionIndices"><span class="hs-identifier hs-var hs-var">partitionIndices</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">CondCache
+-&gt; Expr Bool -&gt; DataFrame -&gt; Vector Int -&gt; (Vector Int, Vector Int)
+</span><a href="DataFrame.DecisionTree.Predict.html#partitionIndicesCached"><span class="hs-identifier hs-var">partitionIndicesCached</span></a></span><span> </span><span class="annot"><span class="annottext">CondCache
+forall k a. Map k a
+</span><span class="hs-identifier hs-var">M.empty</span></span><span>
+</span><span id="line-151"></span><span>
+</span><span id="line-152"></span><span class="annot"><span class="hs-comment">{- | 'partitionIndices' resolving the condition through a 'CondCache'; a miss
+routes every index left (matching the uncached fallback).
+-}</span></span><span>
+</span><span id="line-155"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#partitionIndicesCached"><span class="hs-identifier hs-type">partitionIndicesCached</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-156"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.CondVec.html#CondCache"><span class="hs-identifier hs-type">CondCache</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-157"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-158"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-159"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-160"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-161"></span><span id="partitionIndicesCached"><span class="annot"><span class="annottext">partitionIndicesCached :: CondCache
+-&gt; Expr Bool -&gt; DataFrame -&gt; Vector Int -&gt; (Vector Int, Vector Int)
+</span><a href="DataFrame.DecisionTree.Predict.html#partitionIndicesCached"><span class="hs-identifier hs-var hs-var">partitionIndicesCached</span></a></span></span><span> </span><span id="local-6989586621679120609"><span class="annot"><span class="annottext">CondCache
+</span><a href="#local-6989586621679120609"><span class="hs-identifier hs-var">cache</span></a></span></span><span> </span><span id="local-6989586621679120610"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120610"><span class="hs-identifier hs-var">cond</span></a></span></span><span> </span><span id="local-6989586621679120611"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120611"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120612"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120612"><span class="hs-identifier hs-var">indices</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">CondCache -&gt; DataFrame -&gt; Expr Bool -&gt; Maybe (Vector Bool)
+</span><a href="DataFrame.DecisionTree.CondVec.html#lookupCondVec"><span class="hs-identifier hs-var">lookupCondVec</span></a></span><span> </span><span class="annot"><span class="annottext">CondCache
+</span><a href="#local-6989586621679120609"><span class="hs-identifier hs-var">cache</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120611"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120610"><span class="hs-identifier hs-var">cond</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-162"></span><span>    </span><span class="annot"><span class="annottext">Maybe (Vector Bool)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120612"><span class="hs-identifier hs-var">indices</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector Int
+forall a. Vector a
+</span><span class="hs-identifier hs-var">V.empty</span></span><span class="hs-special">)</span><span>
+</span><span id="line-163"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679120614"><span class="annot"><span class="annottext">Vector Bool
+</span><a href="#local-6989586621679120614"><span class="hs-identifier hs-var">boolVals</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Bool) -&gt; Vector Int -&gt; (Vector Int, Vector Int)
+forall a. (a -&gt; Bool) -&gt; Vector a -&gt; (Vector a, Vector a)
+</span><span class="hs-identifier hs-var">V.partition</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Bool
+</span><a href="#local-6989586621679120614"><span class="hs-identifier hs-var">boolVals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Bool -&gt; Int -&gt; Bool
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">VU.!</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120612"><span class="hs-identifier hs-var">indices</span></a></span><span>
+</span><span id="line-164"></span><span>
+</span><span id="line-165"></span><span class="annot"><span class="hs-comment">-- | A split is valid at a node when both children keep at least 'minLeafSize'.</span></span><span>
+</span><span id="line-166"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#isValidAtNode"><span class="hs-identifier hs-type">isValidAtNode</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#TreeConfig"><span class="hs-identifier hs-type">TreeConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-167"></span><span id="isValidAtNode"><span class="annot"><span class="annottext">isValidAtNode :: TreeConfig -&gt; DataFrame -&gt; Vector Int -&gt; Expr Bool -&gt; Bool
+</span><a href="DataFrame.DecisionTree.Predict.html#isValidAtNode"><span class="hs-identifier hs-var hs-var">isValidAtNode</span></a></span></span><span> </span><span id="local-6989586621679120616"><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679120616"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679120617"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120617"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120618"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120618"><span class="hs-identifier hs-var">indices</span></a></span></span><span> </span><span id="local-6989586621679120619"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120619"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-168"></span><span>    </span><span class="annot"><span class="annottext">Vector Int -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120620"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">TreeConfig -&gt; Int
+</span><a href="DataFrame.DecisionTree.Types.html#minLeafSize"><span class="hs-identifier hs-var">minLeafSize</span></a></span><span> </span><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679120616"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120622"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">TreeConfig -&gt; Int
+</span><a href="DataFrame.DecisionTree.Types.html#minLeafSize"><span class="hs-identifier hs-var">minLeafSize</span></a></span><span> </span><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679120616"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-169"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-170"></span><span>    </span><span class="hs-special">(</span><span id="local-6989586621679120620"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120620"><span class="hs-identifier hs-var">t</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679120622"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120622"><span class="hs-identifier hs-var">f</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr Bool -&gt; DataFrame -&gt; Vector Int -&gt; (Vector Int, Vector Int)
+</span><a href="DataFrame.DecisionTree.Predict.html#partitionIndices"><span class="hs-identifier hs-var">partitionIndices</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679120619"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120617"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120618"><span class="hs-identifier hs-var">indices</span></a></span><span>
+</span><span id="line-171"></span><span>
+</span><span id="line-172"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#majorityValueFromIndices"><span class="hs-identifier hs-type">majorityValueFromIndices</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-173"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679120349"><span class="annot"><a href="#local-6989586621679120349"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679120349"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679120349"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679120349"><span class="hs-identifier hs-type">a</span></a></span><span>
+</span><span id="line-174"></span><span id="majorityValueFromIndices"><span class="annot"><span class="annottext">majorityValueFromIndices :: forall a.
+(Columnable a, Ord a) =&gt;
+Text -&gt; DataFrame -&gt; Vector Int -&gt; a
+</span><a href="DataFrame.DecisionTree.Predict.html#majorityValueFromIndices"><span class="hs-identifier hs-var hs-var">majorityValueFromIndices</span></a></span></span><span> </span><span id="local-6989586621679120627"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120627"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span id="local-6989586621679120628"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120628"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120629"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120629"><span class="hs-identifier hs-var">indices</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Map a Int -&gt; a
+forall a. Map a Int -&gt; a
+</span><a href="DataFrame.DecisionTree.Predict.html#majorityOf"><span class="hs-identifier hs-var">majorityOf</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector a -&gt; Vector Int -&gt; Map a Int
+forall a. Ord a =&gt; Vector a -&gt; Vector Int -&gt; Map a Int
+</span><a href="DataFrame.DecisionTree.Predict.html#countLabels"><span class="hs-identifier hs-var">countLabels</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Columnable a =&gt; DataFrame -&gt; Text -&gt; Vector a
+</span><a href="DataFrame.DecisionTree.Predict.html#labelColOrThrow"><span class="hs-identifier hs-var">labelColOrThrow</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679120349"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120628"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120627"><span class="hs-identifier hs-var">target</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120629"><span class="hs-identifier hs-var">indices</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-175"></span><span>
+</span><span id="line-176"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#labelColOrThrow"><span class="hs-identifier hs-type">labelColOrThrow</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679120353"><span class="annot"><a href="#local-6989586621679120353"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679120353"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120353"><span class="hs-identifier hs-type">a</span></a></span><span>
+</span><span id="line-177"></span><span id="labelColOrThrow"><span class="annot"><span class="annottext">labelColOrThrow :: forall a. Columnable a =&gt; DataFrame -&gt; Text -&gt; Vector a
+</span><a href="DataFrame.DecisionTree.Predict.html#labelColOrThrow"><span class="hs-identifier hs-var hs-var">labelColOrThrow</span></a></span></span><span> </span><span id="local-6989586621679120640"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120640"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120641"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120641"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">forall a.
+Columnable a =&gt;
+DataFrame -&gt; Expr a -&gt; Either DataFrameException (TypedColumn a)
+</span><span class="hs-identifier hs-var">interpret</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679120353"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120640"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text -&gt; Expr a
+forall a. Columnable a =&gt; Text -&gt; Expr a
+</span><span class="hs-identifier hs-var">Col</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120641"><span class="hs-identifier hs-var">target</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-178"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Left</span></span><span> </span><span id="local-6989586621679120642"><span class="annot"><span class="annottext">DataFrameException
+</span><a href="#local-6989586621679120642"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">DataFrameException -&gt; Vector a
+forall a e. (HasCallStack, Exception e) =&gt; e -&gt; a
+</span><span class="hs-identifier hs-var">throw</span></span><span> </span><span class="annot"><span class="annottext">DataFrameException
+</span><a href="#local-6989586621679120642"><span class="hs-identifier hs-var">e</span></a></span><span>
+</span><span id="line-179"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Right</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">TColumn</span></span><span> </span><span id="local-6989586621679120649"><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679120649"><span class="hs-identifier hs-var">column</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(DataFrameException -&gt; Vector a)
+-&gt; (Vector a -&gt; Vector a)
+-&gt; Either DataFrameException (Vector a)
+-&gt; Vector a
+forall a c b. (a -&gt; c) -&gt; (b -&gt; c) -&gt; Either a b -&gt; c
+</span><span class="hs-identifier hs-var">either</span></span><span> </span><span class="annot"><span class="annottext">DataFrameException -&gt; Vector a
+forall a e. (HasCallStack, Exception e) =&gt; e -&gt; a
+</span><span class="hs-identifier hs-var">throw</span></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Vector a
+forall a. a -&gt; a
+</span><span class="hs-identifier hs-var">id</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a (v :: * -&gt; *).
+(Vector v a, Columnable a) =&gt;
+Column -&gt; Either DataFrameException (v a)
+</span><span class="hs-identifier hs-var">toVector</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679120353"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679120649"><span class="hs-identifier hs-var">column</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-180"></span><span>
+</span><span id="line-181"></span><span id="local-6989586621679120352"><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#countLabels"><span class="hs-identifier hs-type">countLabels</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679120352"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120352"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.Map</span></span><span> </span><span class="annot"><a href="#local-6989586621679120352"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span></span><span>
+</span><span id="line-182"></span><span id="countLabels"><span class="annot"><span class="annottext">countLabels :: forall a. Ord a =&gt; Vector a -&gt; Vector Int -&gt; Map a Int
+</span><a href="DataFrame.DecisionTree.Predict.html#countLabels"><span class="hs-identifier hs-var hs-var">countLabels</span></a></span></span><span> </span><span id="local-6989586621679120654"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120654"><span class="hs-identifier hs-var">vals</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Map a Int -&gt; Int -&gt; Map a Int)
+-&gt; Map a Int -&gt; Vector Int -&gt; Map a Int
+forall a b. (a -&gt; b -&gt; a) -&gt; a -&gt; Vector b -&gt; a
+</span><span class="hs-identifier hs-var">V.foldl'</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679120656"><span class="annot"><span class="annottext">Map a Int
+</span><a href="#local-6989586621679120656"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span id="local-6989586621679120657"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120657"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Int -&gt; Int) -&gt; a -&gt; Int -&gt; Map a Int -&gt; Map a Int
+forall k a. Ord k =&gt; (a -&gt; a -&gt; a) -&gt; k -&gt; a -&gt; Map k a -&gt; Map k a
+</span><span class="hs-identifier hs-var">M.insertWith</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">(+)</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120654"><span class="hs-identifier hs-var">vals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int -&gt; a
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120657"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Map a Int
+</span><a href="#local-6989586621679120656"><span class="hs-identifier hs-var">acc</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Map a Int
+forall k a. Map k a
+</span><span class="hs-identifier hs-var">M.empty</span></span><span>
+</span><span id="line-183"></span><span>
+</span><span id="line-184"></span><span id="local-6989586621679120351"><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#majorityOf"><span class="hs-identifier hs-type">majorityOf</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.Map</span></span><span> </span><span class="annot"><a href="#local-6989586621679120351"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679120351"><span class="hs-identifier hs-type">a</span></a></span></span><span>
+</span><span id="line-185"></span><span id="majorityOf"><span class="annot"><span class="annottext">majorityOf :: forall a. Map a Int -&gt; a
+</span><a href="DataFrame.DecisionTree.Predict.html#majorityOf"><span class="hs-identifier hs-var hs-var">majorityOf</span></a></span></span><span> </span><span id="local-6989586621679120664"><span class="annot"><span class="annottext">Map a Int
+</span><a href="#local-6989586621679120664"><span class="hs-identifier hs-var">counts</span></a></span></span><span>
+</span><span id="line-186"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Map a Int -&gt; Bool
+forall k a. Map k a -&gt; Bool
+</span><span class="hs-identifier hs-var">M.null</span></span><span> </span><span class="annot"><span class="annottext">Map a Int
+</span><a href="#local-6989586621679120664"><span class="hs-identifier hs-var">counts</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; a
+forall a. HasCallStack =&gt; [Char] -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">[Char]
+</span><span class="hs-string">&quot;Empty indices in majorityValueFromIndices&quot;</span></span><span>
+</span><span id="line-187"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(a, Int) -&gt; a
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((a, Int) -&gt; (a, Int) -&gt; Ordering) -&gt; [(a, Int)] -&gt; (a, Int)
+forall (t :: * -&gt; *) a.
+Foldable t =&gt;
+(a -&gt; a -&gt; Ordering) -&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">maximumBy</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Ordering
+forall a. Ord a =&gt; a -&gt; a -&gt; Ordering
+</span><span class="hs-identifier hs-var">compare</span></span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Int -&gt; Ordering)
+-&gt; ((a, Int) -&gt; Int) -&gt; (a, Int) -&gt; (a, Int) -&gt; Ordering
+forall b c a. (b -&gt; b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">`on`</span></span><span> </span><span class="annot"><span class="annottext">(a, Int) -&gt; Int
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Map a Int -&gt; [(a, Int)]
+forall k a. Map k a -&gt; [(k, a)]
+</span><span class="hs-identifier hs-var">M.toList</span></span><span> </span><span class="annot"><span class="annottext">Map a Int
+</span><a href="#local-6989586621679120664"><span class="hs-identifier hs-var">counts</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-188"></span><span>
+</span><span id="line-189"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#computeTreeLoss"><span class="hs-identifier hs-type">computeTreeLoss</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-190"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679120382"><span class="annot"><a href="#local-6989586621679120382"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span>
+</span><span id="line-191"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679120382"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120382"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-192"></span><span id="computeTreeLoss"><span class="annot"><span class="annottext">computeTreeLoss :: forall a.
+Columnable a =&gt;
+Text -&gt; DataFrame -&gt; Vector Int -&gt; Tree a -&gt; Double
+</span><a href="DataFrame.DecisionTree.Predict.html#computeTreeLoss"><span class="hs-identifier hs-var hs-var">computeTreeLoss</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">forall a.
+Columnable a =&gt;
+CondCache -&gt; Text -&gt; DataFrame -&gt; Vector Int -&gt; Tree a -&gt; Double
+</span><a href="DataFrame.DecisionTree.Predict.html#computeTreeLossCached"><span class="hs-identifier hs-var">computeTreeLossCached</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679120382"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">CondCache
+forall k a. Map k a
+</span><span class="hs-identifier hs-var">M.empty</span></span><span>
+</span><span id="line-193"></span><span>
+</span><span id="line-194"></span><span class="annot"><span class="hs-comment">-- | 0/1 loss of a tree over @indices@, with a 'CondCache' for the predictions.</span></span><span>
+</span><span id="line-195"></span><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#computeTreeLossCached"><span class="hs-identifier hs-type">computeTreeLossCached</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-196"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679120384"><span class="annot"><a href="#local-6989586621679120384"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span>
+</span><span id="line-197"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679120384"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span>
+</span><span id="line-198"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.CondVec.html#CondCache"><span class="hs-identifier hs-type">CondCache</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120384"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-199"></span><span id="computeTreeLossCached"><span class="annot"><span class="annottext">computeTreeLossCached :: forall a.
+Columnable a =&gt;
+CondCache -&gt; Text -&gt; DataFrame -&gt; Vector Int -&gt; Tree a -&gt; Double
+</span><a href="DataFrame.DecisionTree.Predict.html#computeTreeLossCached"><span class="hs-identifier hs-var hs-var">computeTreeLossCached</span></a></span></span><span> </span><span id="local-6989586621679120678"><span class="annot"><span class="annottext">CondCache
+</span><a href="#local-6989586621679120678"><span class="hs-identifier hs-var">cache</span></a></span></span><span> </span><span id="local-6989586621679120679"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120679"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span id="local-6989586621679120680"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120680"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120681"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120681"><span class="hs-identifier hs-var">indices</span></a></span></span><span> </span><span id="local-6989586621679120682"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120682"><span class="hs-identifier hs-var">tree</span></a></span></span><span>
+</span><span id="line-200"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Bool
+forall a. Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">V.null</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120681"><span class="hs-identifier hs-var">indices</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-201"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-202"></span><span>        </span><span class="annot"><span class="annottext">Double -&gt; (Vector a -&gt; Double) -&gt; Maybe (Vector a) -&gt; Double
+forall b a. b -&gt; (a -&gt; b) -&gt; Maybe a -&gt; b
+</span><span class="hs-identifier hs-var">maybe</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">CondCache
+-&gt; Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a -&gt; Double
+forall a.
+Columnable a =&gt;
+CondCache
+-&gt; Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a -&gt; Double
+</span><a href="DataFrame.DecisionTree.Predict.html#treeLoss"><span class="hs-identifier hs-var">treeLoss</span></a></span><span> </span><span class="annot"><span class="annottext">CondCache
+</span><a href="#local-6989586621679120678"><span class="hs-identifier hs-var">cache</span></a></span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120682"><span class="hs-identifier hs-var">tree</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120680"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120681"><span class="hs-identifier hs-var">indices</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Columnable a =&gt; DataFrame -&gt; Text -&gt; Maybe (Vector a)
+</span><a href="DataFrame.DecisionTree.Predict.html#interpretLabelCol"><span class="hs-identifier hs-var">interpretLabelCol</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679120384"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120680"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679120679"><span class="hs-identifier hs-var">target</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-203"></span><span>
+</span><span id="line-204"></span><span id="local-6989586621679120388"><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#treeLoss"><span class="hs-identifier hs-type">treeLoss</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-205"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679120388"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span>
+</span><span id="line-206"></span><span>    </span><span class="annot"><a href="DataFrame.DecisionTree.CondVec.html#CondCache"><span class="hs-identifier hs-type">CondCache</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DecisionTree.Types.html#Tree"><span class="hs-identifier hs-type">Tree</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679120388"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120388"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span></span><span>
+</span><span id="line-207"></span><span id="treeLoss"><span class="annot"><span class="annottext">treeLoss :: forall a.
+Columnable a =&gt;
+CondCache
+-&gt; Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a -&gt; Double
+</span><a href="DataFrame.DecisionTree.Predict.html#treeLoss"><span class="hs-identifier hs-var hs-var">treeLoss</span></a></span></span><span> </span><span id="local-6989586621679120706"><span class="annot"><span class="annottext">CondCache
+</span><a href="#local-6989586621679120706"><span class="hs-identifier hs-var">cache</span></a></span></span><span> </span><span id="local-6989586621679120707"><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120707"><span class="hs-identifier hs-var">tree</span></a></span></span><span> </span><span id="local-6989586621679120708"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120708"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679120709"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120709"><span class="hs-identifier hs-var">indices</span></a></span></span><span> </span><span id="local-6989586621679120710"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120710"><span class="hs-identifier hs-var">targetVals</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-208"></span><span>    </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector a -&gt; Vector Int -&gt; Vector a -&gt; Int
+forall a. Eq a =&gt; Vector a -&gt; Vector Int -&gt; Vector a -&gt; Int
+</span><a href="DataFrame.DecisionTree.Predict.html#countMismatches"><span class="hs-identifier hs-var">countMismatches</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120710"><span class="hs-identifier hs-var">targetVals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120709"><span class="hs-identifier hs-var">indices</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120712"><span class="hs-identifier hs-var">preds</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-209"></span><span>        </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120709"><span class="hs-identifier hs-var">indices</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-210"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-211"></span><span>    </span><span id="local-6989586621679120712"><span class="annot"><span class="annottext">preds :: Vector a
+</span><a href="#local-6989586621679120712"><span class="hs-identifier hs-var hs-var">preds</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">CondCache -&gt; Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a
+forall a.
+Columnable a =&gt;
+CondCache -&gt; Tree a -&gt; DataFrame -&gt; Vector Int -&gt; Vector a
+</span><a href="DataFrame.DecisionTree.Predict.html#predictManyWithTreeCached"><span class="hs-identifier hs-var">predictManyWithTreeCached</span></a></span><span> </span><span class="annot"><span class="annottext">CondCache
+</span><a href="#local-6989586621679120706"><span class="hs-identifier hs-var">cache</span></a></span><span> </span><span class="annot"><span class="annottext">Tree a
+</span><a href="#local-6989586621679120707"><span class="hs-identifier hs-var">tree</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679120708"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120709"><span class="hs-identifier hs-var">indices</span></a></span><span>
+</span><span id="line-212"></span><span>
+</span><span id="line-213"></span><span id="local-6989586621679120392"><span class="annot"><a href="DataFrame.DecisionTree.Predict.html#countMismatches"><span class="hs-identifier hs-type">countMismatches</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Eq</span></span><span> </span><span class="annot"><a href="#local-6989586621679120392"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120392"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679120392"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span></span><span>
+</span><span id="line-214"></span><span id="countMismatches"><span class="annot"><span class="annottext">countMismatches :: forall a. Eq a =&gt; Vector a -&gt; Vector Int -&gt; Vector a -&gt; Int
+</span><a href="DataFrame.DecisionTree.Predict.html#countMismatches"><span class="hs-identifier hs-var hs-var">countMismatches</span></a></span></span><span> </span><span id="local-6989586621679120729"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120729"><span class="hs-identifier hs-var">targetVals</span></a></span></span><span> </span><span id="local-6989586621679120730"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120730"><span class="hs-identifier hs-var">indices</span></a></span></span><span> </span><span id="local-6989586621679120731"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120731"><span class="hs-identifier hs-var">preds</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-215"></span><span>    </span><span class="annot"><span class="annottext">Vector a -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span>
+</span><span id="line-216"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Int -&gt; a -&gt; Bool) -&gt; Vector a -&gt; Vector a
+forall a. (Int -&gt; a -&gt; Bool) -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.ifilter</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679120733"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120733"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="annot"><span class="annottext">a
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120729"><span class="hs-identifier hs-var">targetVals</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int -&gt; a
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679120730"><span class="hs-identifier hs-var">indices</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120733"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120731"><span class="hs-identifier hs-var">preds</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int -&gt; a
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679120733"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679120731"><span class="hs-identifier hs-var">preds</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-217"></span></pre></body></html>

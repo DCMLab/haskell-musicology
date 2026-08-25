@@ -1,0 +1,486 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE CPP #-}</span><span>
+</span><span id="line-3"></span><span>
+</span><span id="line-4"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html"><span class="hs-identifier">DataFrame.IO.Parquet.Encoding</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-5"></span><span>    </span><span class="hs-comment">-- Kept from the original Encoding module (used by Levels)</span><span>
+</span><span id="line-6"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#ceilLog2"><span class="hs-identifier">ceilLog2</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-7"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#bitWidthForMaxLevel"><span class="hs-identifier">bitWidthForMaxLevel</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-8"></span><span>    </span><span class="hs-comment">-- Vector-based RLE/bit-packed decoder (from new parser)</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#decodeRLEBitPackedHybrid"><span class="hs-identifier">decodeRLEBitPackedHybrid</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#extractBitsInto"><span class="hs-identifier">extractBitsInto</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#fillRun"><span class="hs-identifier">fillRun</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#decodeDictIndices"><span class="hs-identifier">decodeDictIndices</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-14"></span><span>
+</span><span id="line-15"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.ST</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">ST</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">runST</span></span><span class="hs-special">)</span><span>
+</span><span id="line-16"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Bits</span></span><span>
+</span><span id="line-17"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.ByteString</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">BS</span></span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.ByteString.Unsafe</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">BSU</span></span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VUM</span></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Word</span></span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Binary.html"><span class="hs-identifier">DataFrame.IO.Parquet.Binary</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Binary.html#readUVarInt"><span class="hs-identifier">readUVarInt</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Binary</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">littleEndianWord32</span></span><span class="hs-special">)</span><span>
+</span><span id="line-24"></span><span>
+</span><span id="line-25"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-26"></span><span class="hs-comment">-- Level-width helpers (used by Levels.hs)</span><span>
+</span><span id="line-27"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-28"></span><span>
+</span><span id="line-29"></span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#ceilLog2"><span class="hs-identifier hs-type">ceilLog2</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-30"></span><span id="ceilLog2"><span class="annot"><span class="annottext">ceilLog2 :: Int -&gt; Int
+</span><a href="DataFrame.IO.Parquet.Encoding.html#ceilLog2"><span class="hs-identifier hs-var hs-var">ceilLog2</span></a></span></span><span> </span><span id="local-6989586621679144114"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144114"><span class="hs-identifier hs-var">x</span></a></span></span><span>
+</span><span id="line-31"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144114"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-32"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int
+</span><a href="DataFrame.IO.Parquet.Encoding.html#ceilLog2"><span class="hs-identifier hs-var">ceilLog2</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144114"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Integral a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">`div`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span>
+</span><span id="line-34"></span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#bitWidthForMaxLevel"><span class="hs-identifier hs-type">bitWidthForMaxLevel</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-35"></span><span id="bitWidthForMaxLevel"><span class="annot"><span class="annottext">bitWidthForMaxLevel :: Int -&gt; Int
+</span><a href="DataFrame.IO.Parquet.Encoding.html#bitWidthForMaxLevel"><span class="hs-identifier hs-var hs-var">bitWidthForMaxLevel</span></a></span></span><span> </span><span id="local-6989586621679144118"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144118"><span class="hs-identifier hs-var">maxLevel</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int
+</span><a href="DataFrame.IO.Parquet.Encoding.html#ceilLog2"><span class="hs-identifier hs-var">ceilLog2</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144118"><span class="hs-identifier hs-var">maxLevel</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-36"></span><span>
+</span><span id="line-37"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-38"></span><span class="hs-comment">-- Vector-based RLE / bit-packed hybrid decoder</span><span>
+</span><span id="line-39"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-40"></span><span>
+</span><span id="line-41"></span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#decodeRLEBitPackedHybrid"><span class="hs-identifier hs-type">decodeRLEBitPackedHybrid</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-42"></span><span>    </span><span class="annot"><span class="hs-comment">-- | Bit width per value (0 = all zeros, use 'VU.replicate')</span></span><span>
+</span><span id="line-43"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-44"></span><span>    </span><span class="annot"><span class="hs-comment">-- | Exact number of values to decode</span></span><span>
+</span><span id="line-45"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-46"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-47"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word32</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span class="hs-special">)</span><span>
+</span><span id="line-48"></span><span id="decodeRLEBitPackedHybrid"><span class="annot"><span class="annottext">decodeRLEBitPackedHybrid :: Int -&gt; Int -&gt; ByteString -&gt; (Vector Word32, ByteString)
+</span><a href="DataFrame.IO.Parquet.Encoding.html#decodeRLEBitPackedHybrid"><span class="hs-identifier hs-var hs-var">decodeRLEBitPackedHybrid</span></a></span></span><span> </span><span id="local-6989586621679144120"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144120"><span class="hs-identifier hs-var">bw</span></a></span></span><span> </span><span id="local-6989586621679144121"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144121"><span class="hs-identifier hs-var">need</span></a></span></span><span> </span><span id="local-6989586621679144122"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144122"><span class="hs-identifier hs-var">bs</span></a></span></span><span>
+</span><span id="line-49"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144120"><span class="hs-identifier hs-var">bw</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Word32 -&gt; Vector Word32
+forall a. Unbox a =&gt; Int -&gt; a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.replicate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144121"><span class="hs-identifier hs-var">need</span></a></span><span> </span><span class="annot"><span class="annottext">Word32
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144122"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-50"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s (Vector Word32, ByteString))
+-&gt; (Vector Word32, ByteString)
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s (Vector Word32, ByteString))
+ -&gt; (Vector Word32, ByteString))
+-&gt; (forall s. ST s (Vector Word32, ByteString))
+-&gt; (Vector Word32, ByteString)
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-51"></span><span>        </span><span id="local-6989586621679144133"><span class="annot"><a href="#local-6989586621679144133"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ST s (MVector (PrimState (ST s)) Word32)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.new</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144121"><span class="hs-identifier hs-var">need</span></a></span><span>
+</span><span id="line-52"></span><span>        </span><span id="local-6989586621679144135"><span class="annot"><a href="#local-6989586621679144135"><span class="hs-identifier hs-var">rest</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679144136"><span class="hs-identifier hs-type">go</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679144133"><span class="hs-identifier hs-type">mv</span></a></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><a href="#local-6989586621679144122"><span class="hs-identifier hs-type">bs</span></a></span><span>
+</span><span id="line-53"></span><span>        </span><span id="local-6989586621679144137"><span class="annot"><a href="#local-6989586621679144137"><span class="hs-identifier hs-var">dat</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.unsafeFreeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679144133"><span class="hs-identifier hs-type">mv</span></a></span><span>
+</span><span id="line-54"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679144137"><span class="hs-identifier hs-type">dat</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679144135"><span class="hs-identifier hs-type">rest</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-55"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-56"></span><span>    </span><span class="hs-glyph">!</span><span id="local-6989586621679144148"><span class="annot"><span class="annottext">mask :: Word32
+</span><a href="#local-6989586621679144148"><span class="hs-identifier hs-var hs-var">mask</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144120"><span class="hs-identifier hs-var">bw</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">32</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word32
+forall a. Bounded a =&gt; a
+</span><span class="hs-identifier hs-var">maxBound</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word32
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Word32 -&gt; Int -&gt; Word32
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144120"><span class="hs-identifier hs-var">bw</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word32 -&gt; Word32 -&gt; Word32
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Word32
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word32</span></span><span>
+</span><span id="line-57"></span><span>    </span><span id="local-6989586621679144046"><span class="annot"><a href="#local-6989586621679144136"><span class="hs-identifier hs-type">go</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.STVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679144046"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word32</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">ST</span></span><span> </span><span class="annot"><a href="#local-6989586621679144046"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span></span><span>
+</span><span id="line-58"></span><span>    </span><span id="local-6989586621679144136"><span class="annot"><span class="annottext">go :: forall s. STVector s Word32 -&gt; Int -&gt; ByteString -&gt; ST s ByteString
+</span><a href="#local-6989586621679144136"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span id="local-6989586621679144159"><span class="annot"><span class="annottext">STVector s Word32
+</span><a href="#local-6989586621679144159"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679144160"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144160"><span class="hs-identifier hs-var">filled</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679144161"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144161"><span class="hs-identifier hs-var">buf</span></a></span></span><span>
+</span><span id="line-59"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144160"><span class="hs-identifier hs-var">filled</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144121"><span class="hs-identifier hs-var">need</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; ST s ByteString
+forall a. a -&gt; ST s a
+forall (m :: * -&gt; *) a. Monad m =&gt; a -&gt; m a
+</span><span class="hs-identifier hs-var">return</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144161"><span class="hs-identifier hs-var">buf</span></a></span><span>
+</span><span id="line-60"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Bool
+</span><span class="hs-identifier hs-var">BS.null</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144161"><span class="hs-identifier hs-var">buf</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; ST s ByteString
+forall a. a -&gt; ST s a
+forall (m :: * -&gt; *) a. Monad m =&gt; a -&gt; m a
+</span><span class="hs-identifier hs-var">return</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144161"><span class="hs-identifier hs-var">buf</span></a></span><span>
+</span><span id="line-61"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-62"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679144163"><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679144163"><span class="hs-identifier hs-var">hdr64</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679144164"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144164"><span class="hs-identifier hs-var">afterHdr</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; (Word64, ByteString)
+</span><a href="DataFrame.IO.Parquet.Binary.html#readUVarInt"><span class="hs-identifier hs-var">readUVarInt</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144161"><span class="hs-identifier hs-var">buf</span></a></span><span>
+</span><span id="line-63"></span><span>                </span><span id="local-6989586621679144172"><span class="annot"><span class="annottext">isPacked :: Bool
+</span><a href="#local-6989586621679144172"><span class="hs-identifier hs-var hs-var">isPacked</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679144163"><span class="hs-identifier hs-var">hdr64</span></a></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Word64 -&gt; Word64
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Word64
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Word64 -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Word64
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-64"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679144172"><span class="hs-identifier hs-var">isPacked</span></a></span><span>
+</span><span id="line-65"></span><span>                    </span><span class="hs-keyword">then</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-66"></span><span>                        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679144178"><span class="annot"><span class="annottext">groups :: Int
+</span><a href="#local-6989586621679144178"><span class="hs-identifier hs-var hs-var hs-var">groups</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Int
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679144163"><span class="hs-identifier hs-var">hdr64</span></a></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Int -&gt; Word64
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-67"></span><span>                            </span><span id="local-6989586621679144182"><span class="annot"><span class="annottext">totalVals :: Int
+</span><a href="#local-6989586621679144182"><span class="hs-identifier hs-var hs-var hs-var">totalVals</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144178"><span class="hs-identifier hs-var">groups</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8</span></span><span>
+</span><span id="line-68"></span><span>                            </span><span id="local-6989586621679144186"><span class="annot"><span class="annottext">takeN :: Int
+</span><a href="#local-6989586621679144186"><span class="hs-identifier hs-var hs-var hs-var">takeN</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144121"><span class="hs-identifier hs-var">need</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144160"><span class="hs-identifier hs-var">filled</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144182"><span class="hs-identifier hs-var">totalVals</span></a></span><span>
+</span><span id="line-69"></span><span>                            </span><span class="hs-comment">-- Consume all the bytes for this group even if we</span><span>
+</span><span id="line-70"></span><span>                            </span><span class="hs-comment">-- only need a subset of the values.</span><span>
+</span><span id="line-71"></span><span>                            </span><span id="local-6989586621679144193"><span class="annot"><span class="annottext">bytesN :: Int
+</span><a href="#local-6989586621679144193"><span class="hs-identifier hs-var hs-var hs-var">bytesN</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144120"><span class="hs-identifier hs-var">bw</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144182"><span class="hs-identifier hs-var">totalVals</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Integral a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">`div`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8</span></span><span>
+</span><span id="line-72"></span><span>                            </span><span class="hs-special">(</span><span id="local-6989586621679144194"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144194"><span class="hs-identifier hs-var hs-var">chunk</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679144195"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144195"><span class="hs-identifier hs-var hs-var">rest</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ByteString -&gt; (ByteString, ByteString)
+</span><span class="hs-identifier hs-var">BS.splitAt</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144193"><span class="hs-identifier hs-var">bytesN</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144164"><span class="hs-identifier hs-var">afterHdr</span></a></span><span>
+</span><span id="line-73"></span><span>                        </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; ByteString -&gt; STVector s Word32 -&gt; Int -&gt; ST s ()
+forall s.
+Int -&gt; Int -&gt; ByteString -&gt; STVector s Word32 -&gt; Int -&gt; ST s ()
+</span><a href="DataFrame.IO.Parquet.Encoding.html#extractBitsInto"><span class="hs-identifier hs-var">extractBitsInto</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144120"><span class="hs-identifier hs-var">bw</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144186"><span class="hs-identifier hs-var">takeN</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144194"><span class="hs-identifier hs-var">chunk</span></a></span><span> </span><span class="annot"><span class="annottext">STVector s Word32
+</span><a href="#local-6989586621679144159"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144160"><span class="hs-identifier hs-var">filled</span></a></span><span>
+</span><span id="line-74"></span><span>                        </span><span class="annot"><span class="annottext">STVector s Word32 -&gt; Int -&gt; ByteString -&gt; ST s ByteString
+forall s. STVector s Word32 -&gt; Int -&gt; ByteString -&gt; ST s ByteString
+</span><a href="#local-6989586621679144136"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">STVector s Word32
+</span><a href="#local-6989586621679144159"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144160"><span class="hs-identifier hs-var">filled</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144186"><span class="hs-identifier hs-var">takeN</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144195"><span class="hs-identifier hs-var">rest</span></a></span><span>
+</span><span id="line-75"></span><span>                    </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-76"></span><span>                        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679144200"><span class="annot"><span class="annottext">runLen :: Int
+</span><a href="#local-6989586621679144200"><span class="hs-identifier hs-var hs-var hs-var">runLen</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Int
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679144163"><span class="hs-identifier hs-var">hdr64</span></a></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Int -&gt; Word64
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-77"></span><span>                            </span><span id="local-6989586621679144205"><span class="annot"><span class="annottext">nbytes :: Int
+</span><a href="#local-6989586621679144205"><span class="hs-identifier hs-var hs-var hs-var">nbytes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144120"><span class="hs-identifier hs-var">bw</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Integral a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">`div`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8</span></span><span>
+</span><span id="line-78"></span><span>                            </span><span id="local-6989586621679144207"><span class="annot"><span class="annottext">val :: Word32
+</span><a href="#local-6989586621679144207"><span class="hs-identifier hs-var hs-var hs-var">val</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Word32
+</span><span class="hs-identifier hs-var">littleEndianWord32</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; ByteString -&gt; ByteString
+</span><span class="hs-identifier hs-var">BS.take</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">4</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144164"><span class="hs-identifier hs-var">afterHdr</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word32 -&gt; Word32 -&gt; Word32
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Word32
+</span><a href="#local-6989586621679144148"><span class="hs-identifier hs-var">mask</span></a></span><span>
+</span><span id="line-79"></span><span>                            </span><span id="local-6989586621679144211"><span class="annot"><span class="annottext">takeN :: Int
+</span><a href="#local-6989586621679144211"><span class="hs-identifier hs-var hs-var hs-var">takeN</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144121"><span class="hs-identifier hs-var">need</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144160"><span class="hs-identifier hs-var">filled</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144200"><span class="hs-identifier hs-var">runLen</span></a></span><span>
+</span><span id="line-80"></span><span>                        </span><span class="hs-comment">-- Fill the run directly &#8212; no list, no reverse.</span><span>
+</span><span id="line-81"></span><span>                        </span><span class="annot"><span class="annottext">STVector s Word32 -&gt; Int -&gt; Int -&gt; Word32 -&gt; ST s ()
+forall s. STVector s Word32 -&gt; Int -&gt; Int -&gt; Word32 -&gt; ST s ()
+</span><a href="DataFrame.IO.Parquet.Encoding.html#fillRun"><span class="hs-identifier hs-var">fillRun</span></a></span><span> </span><span class="annot"><span class="annottext">STVector s Word32
+</span><a href="#local-6989586621679144159"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144160"><span class="hs-identifier hs-var">filled</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144160"><span class="hs-identifier hs-var">filled</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144211"><span class="hs-identifier hs-var">takeN</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word32
+</span><a href="#local-6989586621679144207"><span class="hs-identifier hs-var">val</span></a></span><span>
+</span><span id="line-82"></span><span>                        </span><span class="annot"><span class="annottext">STVector s Word32 -&gt; Int -&gt; ByteString -&gt; ST s ByteString
+forall s. STVector s Word32 -&gt; Int -&gt; ByteString -&gt; ST s ByteString
+</span><a href="#local-6989586621679144136"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">STVector s Word32
+</span><a href="#local-6989586621679144159"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144160"><span class="hs-identifier hs-var">filled</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144211"><span class="hs-identifier hs-var">takeN</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; ByteString -&gt; ByteString
+</span><span class="hs-identifier hs-var">BS.drop</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144205"><span class="hs-identifier hs-var">nbytes</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144164"><span class="hs-identifier hs-var">afterHdr</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-83"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#decodeRLEBitPackedHybrid"><span class="hs-pragma hs-type">decodeRLEBitPackedHybrid</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-84"></span><span>
+</span><span id="line-85"></span><span class="annot"><span class="hs-comment">-- | Fill @mv[start..end-1]@ with @val@ using a bulk @memset@-style write.</span></span><span>
+</span><span id="line-86"></span><span id="local-6989586621679144058"><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#fillRun"><span class="hs-identifier hs-type">fillRun</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.STVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679144058"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word32</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word32</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">ST</span></span><span> </span><span class="annot"><a href="#local-6989586621679144058"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span></span><span>
+</span><span id="line-87"></span><span id="fillRun"><span class="annot"><span class="annottext">fillRun :: forall s. STVector s Word32 -&gt; Int -&gt; Int -&gt; Word32 -&gt; ST s ()
+</span><a href="DataFrame.IO.Parquet.Encoding.html#fillRun"><span class="hs-identifier hs-var hs-var">fillRun</span></a></span></span><span> </span><span id="local-6989586621679144217"><span class="annot"><span class="annottext">STVector s Word32
+</span><a href="#local-6989586621679144217"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span id="local-6989586621679144218"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144218"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679144219"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144219"><span class="hs-identifier hs-var">end</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Word32 -&gt; Word32 -&gt; ST s ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.set</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; STVector s Word32 -&gt; STVector s Word32
+forall a s. Unbox a =&gt; Int -&gt; Int -&gt; MVector s a -&gt; MVector s a
+</span><span class="hs-identifier hs-var">VUM.unsafeSlice</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144218"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144219"><span class="hs-identifier hs-var">end</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144218"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">STVector s Word32
+</span><a href="#local-6989586621679144217"><span class="hs-identifier hs-var">mv</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-88"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#fillRun"><span class="hs-pragma hs-type">fillRun</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-89"></span><span>
+</span><span id="line-90"></span><span class="annot"><span class="hs-comment">{- | Write @count@ bit-width-@bw@ values from @bs@ into @mv@ starting at
+@offset@, reading the byte buffer with a single-pass LSB-first accumulator.
+No intermediate list or ByteString allocation.
+-}</span></span><span>
+</span><span id="line-94"></span><span id="local-6989586621679144057"><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#extractBitsInto"><span class="hs-identifier hs-type">extractBitsInto</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-95"></span><span>    </span><span class="annot"><span class="hs-comment">-- | Bit width</span></span><span>
+</span><span id="line-96"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-97"></span><span>    </span><span class="annot"><span class="hs-comment">-- | Number of values to extract</span></span><span>
+</span><span id="line-98"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-99"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-100"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VUM.STVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679144057"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word32</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-101"></span><span>    </span><span class="annot"><span class="hs-comment">-- | Write offset into @mv@</span></span><span>
+</span><span id="line-102"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-103"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">ST</span></span><span> </span><span class="annot"><a href="#local-6989586621679144057"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span></span><span>
+</span><span id="line-104"></span><span id="extractBitsInto"><span class="annot"><span class="annottext">extractBitsInto :: forall s.
+Int -&gt; Int -&gt; ByteString -&gt; STVector s Word32 -&gt; Int -&gt; ST s ()
+</span><a href="DataFrame.IO.Parquet.Encoding.html#extractBitsInto"><span class="hs-identifier hs-var hs-var">extractBitsInto</span></a></span></span><span> </span><span id="local-6989586621679144226"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144226"><span class="hs-identifier hs-var">bw</span></a></span></span><span> </span><span id="local-6989586621679144227"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144227"><span class="hs-identifier hs-var">count</span></a></span></span><span> </span><span id="local-6989586621679144228"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144228"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span id="local-6989586621679144229"><span class="annot"><span class="annottext">STVector s Word32
+</span><a href="#local-6989586621679144229"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span id="local-6989586621679144230"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144230"><span class="hs-identifier hs-var">off</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Word64 -&gt; Int -&gt; Int -&gt; ST s ()
+forall {m :: * -&gt; *}.
+(PrimState m ~ s, PrimMonad m) =&gt;
+Int -&gt; Word64 -&gt; Int -&gt; Int -&gt; m ()
+</span><a href="#local-6989586621679144231"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word64</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-105"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-106"></span><span>    </span><span class="hs-glyph">!</span><span id="local-6989586621679144240"><span class="annot"><span class="annottext">mask :: Word64
+</span><a href="#local-6989586621679144240"><span class="hs-identifier hs-var hs-var">mask</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144226"><span class="hs-identifier hs-var">bw</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">32</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word64
+forall a. Bounded a =&gt; a
+</span><span class="hs-identifier hs-var">maxBound</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Int -&gt; Word64
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`unsafeShiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144226"><span class="hs-identifier hs-var">bw</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Word64 -&gt; Word64
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Word64
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word64</span></span><span>
+</span><span id="line-107"></span><span>    </span><span class="hs-glyph">!</span><span id="local-6989586621679144242"><span class="annot"><span class="annottext">len :: Int
+</span><a href="#local-6989586621679144242"><span class="hs-identifier hs-var hs-var">len</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144228"><span class="hs-identifier hs-var">bs</span></a></span><span>
+</span><span id="line-108"></span><span>    </span><span id="local-6989586621679144231"><span class="annot"><span class="annottext">go :: Int -&gt; Word64 -&gt; Int -&gt; Int -&gt; m ()
+</span><a href="#local-6989586621679144231"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679144280"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144280"><span class="hs-identifier hs-var">byteIdx</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679144281"><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679144281"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679144282"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144282"><span class="hs-identifier hs-var">accBits</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679144283"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144283"><span class="hs-identifier hs-var">done</span></a></span></span><span>
+</span><span id="line-109"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144283"><span class="hs-identifier hs-var">done</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144227"><span class="hs-identifier hs-var">count</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">() -&gt; m ()
+forall a. a -&gt; m a
+forall (m :: * -&gt; *) a. Monad m =&gt; a -&gt; m a
+</span><span class="hs-identifier hs-var">return</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-110"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144282"><span class="hs-identifier hs-var">accBits</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144226"><span class="hs-identifier hs-var">bw</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-111"></span><span>            </span><span class="annot"><span class="annottext">MVector (PrimState m) Word32 -&gt; Int -&gt; Word32 -&gt; m ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">STVector s Word32
+MVector (PrimState m) Word32
+</span><a href="#local-6989586621679144229"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144230"><span class="hs-identifier hs-var">off</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144283"><span class="hs-identifier hs-var">done</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64 -&gt; Word32
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679144281"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Word64 -&gt; Word64
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679144240"><span class="hs-identifier hs-var">mask</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-112"></span><span>            </span><span class="annot"><span class="annottext">Int -&gt; Word64 -&gt; Int -&gt; Int -&gt; m ()
+</span><a href="#local-6989586621679144231"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144280"><span class="hs-identifier hs-var">byteIdx</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679144281"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Int -&gt; Word64
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`unsafeShiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144226"><span class="hs-identifier hs-var">bw</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144282"><span class="hs-identifier hs-var">accBits</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144226"><span class="hs-identifier hs-var">bw</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144283"><span class="hs-identifier hs-var">done</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-113"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144280"><span class="hs-identifier hs-var">byteIdx</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144242"><span class="hs-identifier hs-var">len</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">() -&gt; m ()
+forall a. a -&gt; m a
+forall (m :: * -&gt; *) a. Monad m =&gt; a -&gt; m a
+</span><span class="hs-identifier hs-var">return</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-114"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-115"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679144289"><span class="annot"><span class="annottext">b :: Word64
+</span><a href="#local-6989586621679144289"><span class="hs-identifier hs-var hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word64
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Word8
+</span><span class="hs-identifier hs-var">BSU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144228"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144280"><span class="hs-identifier hs-var">byteIdx</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word64</span></span><span>
+</span><span id="line-116"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Word64 -&gt; Int -&gt; Int -&gt; m ()
+</span><a href="#local-6989586621679144231"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144280"><span class="hs-identifier hs-var">byteIdx</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679144281"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Word64 -&gt; Word64
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.|.</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word64
+</span><a href="#local-6989586621679144289"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Word64 -&gt; Int -&gt; Word64
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`unsafeShiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144282"><span class="hs-identifier hs-var">accBits</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144282"><span class="hs-identifier hs-var">accBits</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144283"><span class="hs-identifier hs-var">done</span></a></span><span>
+</span><span id="line-117"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#extractBitsInto"><span class="hs-pragma hs-type">extractBitsInto</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-118"></span><span>
+</span><span id="line-119"></span><span class="annot"><span class="hs-comment">{- | Decode @need@ dictionary indices from a DATA_PAGE bit-width-prefixed
+stream (the first byte encodes the bit-width of all subsequent RLE\/bitpacked
+values).
+
+Returns the index vector (as 'Int') and the unconsumed bytes.
+-}</span></span><span>
+</span><span id="line-125"></span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#decodeDictIndices"><span class="hs-identifier hs-type">decodeDictIndices</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span class="hs-special">)</span><span>
+</span><span id="line-126"></span><span id="decodeDictIndices"><span class="annot"><span class="annottext">decodeDictIndices :: Int -&gt; ByteString -&gt; (Vector Int, ByteString)
+</span><a href="DataFrame.IO.Parquet.Encoding.html#decodeDictIndices"><span class="hs-identifier hs-var hs-var">decodeDictIndices</span></a></span></span><span> </span><span id="local-6989586621679144292"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144292"><span class="hs-identifier hs-var">need</span></a></span></span><span> </span><span id="local-6989586621679144293"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144293"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Maybe (Word8, ByteString)
+</span><span class="hs-identifier hs-var">BS.uncons</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144293"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-127"></span><span>    </span><span class="annot"><span class="annottext">Maybe (Word8, ByteString)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; (Vector Int, ByteString)
+forall a. HasCallStack =&gt; [Char] -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">[Char]
+</span><span class="hs-string">&quot;decodeDictIndices: empty stream&quot;</span></span><span>
+</span><span id="line-128"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679144296"><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679144296"><span class="hs-identifier hs-var">w0</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679144297"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144297"><span class="hs-identifier hs-var">rest0</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-129"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679144300"><span class="annot"><span class="annottext">bw :: Int
+</span><a href="#local-6989586621679144300"><span class="hs-identifier hs-var hs-var">bw</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679144296"><span class="hs-identifier hs-var">w0</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-130"></span><span>            </span><span class="hs-special">(</span><span id="local-6989586621679144301"><span class="annot"><span class="annottext">Vector Word32
+</span><a href="#local-6989586621679144301"><span class="hs-identifier hs-var">raw</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679144302"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144302"><span class="hs-identifier hs-var">rest1</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; ByteString -&gt; (Vector Word32, ByteString)
+</span><a href="DataFrame.IO.Parquet.Encoding.html#decodeRLEBitPackedHybrid"><span class="hs-identifier hs-var">decodeRLEBitPackedHybrid</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144300"><span class="hs-identifier hs-var">bw</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144292"><span class="hs-identifier hs-var">need</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144297"><span class="hs-identifier hs-var">rest0</span></a></span><span>
+</span><span id="line-131"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Word32 -&gt; Int) -&gt; Vector Word32 -&gt; Vector Int
+forall a b. (Unbox a, Unbox b) =&gt; (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">VU.map</span></span><span> </span><span class="annot"><span class="annottext">Word32 -&gt; Int
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Vector Word32
+</span><a href="#local-6989586621679144301"><span class="hs-identifier hs-var">raw</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144302"><span class="hs-identifier hs-var">rest1</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-132"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Encoding.html#decodeDictIndices"><span class="hs-pragma hs-type">decodeDictIndices</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-133"></span></pre></body></html>

@@ -1,0 +1,279 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span>
+</span><span id="line-3"></span><span class="annot"><span class="hs-comment">{- | Constant optimization for symbolic-regression candidates: finite-difference
+gradient descent with backtracking line search on the embedded constants. Pure
+and dependency-free; effective at the one-to-few constants a tree carries.
+-}</span></span><span>
+</span><span id="line-7"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Optimize.html"><span class="hs-identifier">DataFrame.SymbolicRegression.Optimize</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-8"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Optimize.html#optimizeConstants"><span class="hs-identifier">optimizeConstants</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Optimize.html#meanSquaredError"><span class="hs-identifier">meanSquaredError</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-10"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-11"></span><span>
+</span><span id="line-12"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-13"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-14"></span><span>
+</span><span id="line-15"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html"><span class="hs-identifier">DataFrame.SymbolicRegression.Expr</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier">SRExpr</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#constants"><span class="hs-identifier">constants</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#evalSR"><span class="hs-identifier">evalSR</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-19"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#setConstants"><span class="hs-identifier">setConstants</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-20"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-21"></span><span>
+</span><span id="line-22"></span><span class="annot"><span class="hs-comment">-- | Mean squared error of an expression's predictions against the target.</span></span><span>
+</span><span id="line-23"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Optimize.html#meanSquaredError"><span class="hs-identifier hs-type">meanSquaredError</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-24"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-25"></span><span id="meanSquaredError"><span class="annot"><span class="annottext">meanSquaredError :: Vector (Vector Double) -&gt; Int -&gt; Vector Double -&gt; SRExpr -&gt; Double
+</span><a href="DataFrame.SymbolicRegression.Optimize.html#meanSquaredError"><span class="hs-identifier hs-var hs-var">meanSquaredError</span></a></span></span><span> </span><span id="local-6989586621679125877"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679125877"><span class="hs-identifier hs-var">feats</span></a></span></span><span> </span><span id="local-6989586621679125878"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125878"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679125879"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679125879"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span id="local-6989586621679125880"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125880"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-26"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679125881"><span class="annot"><span class="annottext">pred :: Vector Double
+</span><a href="#local-6989586621679125881"><span class="hs-identifier hs-var hs-var">pred</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; SRExpr -&gt; Vector Double
+</span><a href="DataFrame.SymbolicRegression.Expr.html#evalSR"><span class="hs-identifier hs-var">evalSR</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679125877"><span class="hs-identifier hs-var">feats</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125878"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125880"><span class="hs-identifier hs-var">e</span></a></span><span>
+</span><span id="line-27"></span><span>        </span><span id="local-6989586621679125886"><span class="annot"><span class="annottext">diff :: Vector Double
+</span><a href="#local-6989586621679125886"><span class="hs-identifier hs-var hs-var">diff</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Double -&gt; Double)
+-&gt; Vector Double -&gt; Vector Double -&gt; Vector Double
+forall a b c.
+(Unbox a, Unbox b, Unbox c) =&gt;
+(a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.zipWith</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">-</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679125881"><span class="hs-identifier hs-var">pred</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679125879"><span class="hs-identifier hs-var">target</span></a></span><span>
+</span><span id="line-28"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Num a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Double) -&gt; Vector Double -&gt; Vector Double
+forall a b. (Unbox a, Unbox b) =&gt; (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">VU.map</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679125890"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125890"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125890"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125890"><span class="hs-identifier hs-var">x</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679125886"><span class="hs-identifier hs-var">diff</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125878"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-29"></span><span>
+</span><span id="line-30"></span><span class="annot"><span class="hs-comment">-- | Refine an expression's constants to reduce MSE (no-op when constant-free).</span></span><span>
+</span><span id="line-31"></span><span class="annot"><a href="DataFrame.SymbolicRegression.Optimize.html#optimizeConstants"><span class="hs-identifier hs-type">optimizeConstants</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-32"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-33"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-34"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-35"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-36"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-37"></span><span>    </span><span class="annot"><a href="DataFrame.SymbolicRegression.Expr.html#SRExpr"><span class="hs-identifier hs-type">SRExpr</span></a></span><span>
+</span><span id="line-38"></span><span id="optimizeConstants"><span class="annot"><span class="annottext">optimizeConstants :: Vector (Vector Double)
+-&gt; Int -&gt; Vector Double -&gt; Int -&gt; SRExpr -&gt; SRExpr
+</span><a href="DataFrame.SymbolicRegression.Optimize.html#optimizeConstants"><span class="hs-identifier hs-var hs-var">optimizeConstants</span></a></span></span><span> </span><span id="local-6989586621679125894"><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679125894"><span class="hs-identifier hs-var">feats</span></a></span></span><span> </span><span id="local-6989586621679125895"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125895"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679125896"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679125896"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span id="local-6989586621679125897"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125897"><span class="hs-identifier hs-var">iters</span></a></span></span><span> </span><span id="local-6989586621679125898"><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125898"><span class="hs-identifier hs-var">expr</span></a></span></span><span>
+</span><span id="line-39"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; Bool
+forall a. [a] -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">null</span></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125900"><span class="hs-identifier hs-var">theta0</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125898"><span class="hs-identifier hs-var">expr</span></a></span><span>
+</span><span id="line-40"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; SRExpr -&gt; SRExpr
+</span><a href="DataFrame.SymbolicRegression.Expr.html#setConstants"><span class="hs-identifier hs-var">setConstants</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; [Double] -&gt; [Double]
+forall {t}. (Eq t, Num t) =&gt; t -&gt; [Double] -&gt; [Double]
+</span><a href="#local-6989586621679125901"><span class="hs-identifier hs-var">descend</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125897"><span class="hs-identifier hs-var">iters</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125900"><span class="hs-identifier hs-var">theta0</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125898"><span class="hs-identifier hs-var">expr</span></a></span><span>
+</span><span id="line-41"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-42"></span><span>    </span><span id="local-6989586621679125900"><span class="annot"><span class="annottext">theta0 :: [Double]
+</span><a href="#local-6989586621679125900"><span class="hs-identifier hs-var hs-var">theta0</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SRExpr -&gt; [Double]
+</span><a href="DataFrame.SymbolicRegression.Expr.html#constants"><span class="hs-identifier hs-var">constants</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125898"><span class="hs-identifier hs-var">expr</span></a></span><span>
+</span><span id="line-43"></span><span>    </span><span id="local-6989586621679125904"><span class="annot"><span class="annottext">eps :: Double
+</span><a href="#local-6989586621679125904"><span class="hs-identifier hs-var hs-var">eps</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1e-6</span></span><span>
+</span><span id="line-44"></span><span>    </span><span id="local-6989586621679125905"><span class="annot"><span class="annottext">mseAt :: [Double] -&gt; Double
+</span><a href="#local-6989586621679125905"><span class="hs-identifier hs-var hs-var">mseAt</span></a></span></span><span> </span><span id="local-6989586621679125906"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125906"><span class="hs-identifier hs-var">theta</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double) -&gt; Int -&gt; Vector Double -&gt; SRExpr -&gt; Double
+</span><a href="DataFrame.SymbolicRegression.Optimize.html#meanSquaredError"><span class="hs-identifier hs-var">meanSquaredError</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Double)
+</span><a href="#local-6989586621679125894"><span class="hs-identifier hs-var">feats</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125895"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679125896"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; SRExpr -&gt; SRExpr
+</span><a href="DataFrame.SymbolicRegression.Expr.html#setConstants"><span class="hs-identifier hs-var">setConstants</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125906"><span class="hs-identifier hs-var">theta</span></a></span><span> </span><span class="annot"><span class="annottext">SRExpr
+</span><a href="#local-6989586621679125898"><span class="hs-identifier hs-var">expr</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-45"></span><span>    </span><span id="local-6989586621679125901"><span class="annot"><span class="annottext">descend :: t -&gt; [Double] -&gt; [Double]
+</span><a href="#local-6989586621679125901"><span class="hs-identifier hs-var hs-var">descend</span></a></span></span><span> </span><span class="annot"><span class="annottext">t
+</span><span class="hs-number">0</span></span><span> </span><span id="local-6989586621679125920"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125920"><span class="hs-identifier hs-var">theta</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125920"><span class="hs-identifier hs-var">theta</span></a></span><span>
+</span><span id="line-46"></span><span>    </span><span class="annot"><a href="#local-6989586621679125901"><span class="hs-identifier hs-var">descend</span></a></span><span> </span><span id="local-6989586621679125921"><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679125921"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679125922"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125922"><span class="hs-identifier hs-var">theta</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-47"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679125923"><span class="annot"><span class="annottext">f0 :: Double
+</span><a href="#local-6989586621679125923"><span class="hs-identifier hs-var hs-var">f0</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; Double
+</span><a href="#local-6989586621679125905"><span class="hs-identifier hs-var">mseAt</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125922"><span class="hs-identifier hs-var">theta</span></a></span><span>
+</span><span id="line-48"></span><span>            </span><span id="local-6989586621679125924"><span class="annot"><span class="annottext">g :: [Double]
+</span><a href="#local-6989586621679125924"><span class="hs-identifier hs-var hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; [Double]
+</span><a href="#local-6989586621679125925"><span class="hs-identifier hs-var">numGrad</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125922"><span class="hs-identifier hs-var">theta</span></a></span><span>
+</span><span id="line-49"></span><span>            </span><span id="local-6989586621679125931"><span class="annot"><span class="annottext">gn :: Double
+</span><a href="#local-6989586621679125931"><span class="hs-identifier hs-var hs-var">gn</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; Double
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Double) -&gt; [Double] -&gt; [Double]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679125934"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125934"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125934"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125934"><span class="hs-identifier hs-var">x</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125924"><span class="hs-identifier hs-var">g</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-50"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125931"><span class="hs-identifier hs-var">gn</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1e-10</span></span><span>
+</span><span id="line-51"></span><span>                </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125922"><span class="hs-identifier hs-var">theta</span></a></span><span>
+</span><span id="line-52"></span><span>                </span><span class="hs-keyword">else</span><span>
+</span><span id="line-53"></span><span>                    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679125936"><span class="annot"><span class="annottext">theta' :: [Double]
+</span><a href="#local-6989586621679125936"><span class="hs-identifier hs-var hs-var">theta'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; [Double] -&gt; Double -&gt; [Double]
+</span><a href="#local-6989586621679125937"><span class="hs-identifier hs-var">lineSearch</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125922"><span class="hs-identifier hs-var">theta</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125924"><span class="hs-identifier hs-var">g</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125923"><span class="hs-identifier hs-var">f0</span></a></span><span>
+</span><span id="line-54"></span><span>                     </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125936"><span class="hs-identifier hs-var">theta'</span></a></span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; [Double] -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125922"><span class="hs-identifier hs-var">theta</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125922"><span class="hs-identifier hs-var">theta</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">t -&gt; [Double] -&gt; [Double]
+</span><a href="#local-6989586621679125901"><span class="hs-identifier hs-var">descend</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679125921"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">t -&gt; t -&gt; t
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">t
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125936"><span class="hs-identifier hs-var">theta'</span></a></span><span>
+</span><span id="line-55"></span><span>    </span><span id="local-6989586621679125925"><span class="annot"><span class="annottext">numGrad :: [Double] -&gt; [Double]
+</span><a href="#local-6989586621679125925"><span class="hs-identifier hs-var hs-var">numGrad</span></a></span></span><span> </span><span id="local-6989586621679125957"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125957"><span class="hs-identifier hs-var">theta</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-56"></span><span>        </span><span class="hs-special">[</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; Double
+</span><a href="#local-6989586621679125905"><span class="hs-identifier hs-var">mseAt</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Double -&gt; [Double] -&gt; [Double]
+forall {a} {a}.
+(Enum a, Eq a, Num a, Num a) =&gt;
+a -&gt; a -&gt; [a] -&gt; [a]
+</span><a href="#local-6989586621679125958"><span class="hs-identifier hs-var">bump</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125959"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125904"><span class="hs-identifier hs-var">eps</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125957"><span class="hs-identifier hs-var">theta</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; Double
+</span><a href="#local-6989586621679125905"><span class="hs-identifier hs-var">mseAt</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Double -&gt; [Double] -&gt; [Double]
+forall {a} {a}.
+(Enum a, Eq a, Num a, Num a) =&gt;
+a -&gt; a -&gt; [a] -&gt; [a]
+</span><a href="#local-6989586621679125958"><span class="hs-identifier hs-var">bump</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125959"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">negate</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125904"><span class="hs-identifier hs-var">eps</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125957"><span class="hs-identifier hs-var">theta</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125904"><span class="hs-identifier hs-var">eps</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-57"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679125959"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679125959"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; Int
+forall a. [a] -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125957"><span class="hs-identifier hs-var">theta</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span>
+</span><span id="line-58"></span><span>        </span><span class="hs-special">]</span><span>
+</span><span id="line-59"></span><span>    </span><span id="local-6989586621679125958"><span class="annot"><span class="annottext">bump :: a -&gt; a -&gt; [a] -&gt; [a]
+</span><a href="#local-6989586621679125958"><span class="hs-identifier hs-var hs-var">bump</span></a></span></span><span> </span><span id="local-6989586621679125969"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679125969"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679125970"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679125970"><span class="hs-identifier hs-var">delta</span></a></span></span><span> </span><span id="local-6989586621679125971"><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679125971"><span class="hs-identifier hs-var">theta</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-60"></span><span>        </span><span class="hs-special">[</span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679125972"><span class="hs-identifier hs-var">j</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679125969"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679125973"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679125970"><span class="hs-identifier hs-var">delta</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679125973"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679125972"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679125972"><span class="hs-identifier hs-var">j</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679125973"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679125973"><span class="hs-identifier hs-var">t</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[a] -&gt; [a] -&gt; [(a, a)]
+forall a b. [a] -&gt; [b] -&gt; [(a, b)]
+</span><span class="hs-identifier hs-var">zip</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679125971"><span class="hs-identifier hs-var">theta</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-61"></span><span>    </span><span id="local-6989586621679125937"><span class="annot"><span class="annottext">lineSearch :: [Double] -&gt; [Double] -&gt; Double -&gt; [Double]
+</span><a href="#local-6989586621679125937"><span class="hs-identifier hs-var hs-var">lineSearch</span></a></span></span><span> </span><span id="local-6989586621679125975"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125975"><span class="hs-identifier hs-var">theta</span></a></span></span><span> </span><span id="local-6989586621679125976"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125976"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span id="local-6989586621679125977"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125977"><span class="hs-identifier hs-var">f0</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; [Double]
+</span><a href="#local-6989586621679125978"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.0</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span>
+</span><span id="line-62"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-63"></span><span>        </span><span id="local-6989586621679125978"><span class="annot"><span class="annottext">go :: Double -&gt; [Double]
+</span><a href="#local-6989586621679125978"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679125984"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125984"><span class="hs-identifier hs-var">step</span></a></span></span><span>
+</span><span id="line-64"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125984"><span class="hs-identifier hs-var">step</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1e-8</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125975"><span class="hs-identifier hs-var">theta</span></a></span><span>
+</span><span id="line-65"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-66"></span><span>                </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679125987"><span class="annot"><span class="annottext">theta' :: [Double]
+</span><a href="#local-6989586621679125987"><span class="hs-identifier hs-var hs-var">theta'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Double -&gt; Double) -&gt; [Double] -&gt; [Double] -&gt; [Double]
+forall a b c. (a -&gt; b -&gt; c) -&gt; [a] -&gt; [b] -&gt; [c]
+</span><span class="hs-identifier hs-var">zipWith</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679125989"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125989"><span class="hs-identifier hs-var">t</span></a></span></span><span> </span><span id="local-6989586621679125990"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125990"><span class="hs-identifier hs-var">gi</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125989"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125984"><span class="hs-identifier hs-var">step</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125990"><span class="hs-identifier hs-var">gi</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125975"><span class="hs-identifier hs-var">theta</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125976"><span class="hs-identifier hs-var">g</span></a></span><span>
+</span><span id="line-67"></span><span>                 </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; Double
+</span><a href="#local-6989586621679125905"><span class="hs-identifier hs-var">mseAt</span></a></span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125987"><span class="hs-identifier hs-var">theta'</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125977"><span class="hs-identifier hs-var">f0</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679125987"><span class="hs-identifier hs-var">theta'</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Double -&gt; [Double]
+</span><a href="#local-6989586621679125978"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679125984"><span class="hs-identifier hs-var">step</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span class="hs-special">)</span><span>
+</span><span id="line-68"></span></pre></body></html>

@@ -1,0 +1,193 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE MagicHash #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE UnboxedTuples #-}</span><span>
+</span><span id="line-3"></span><span>
+</span><span id="line-4"></span><span class="annot"><span class="hs-comment">{- | Fast, non-backtracking field parsers for CSV ingest. Each is a pure
+function over a @(buf, start, end)@ byte slice, bit-exact with the reference
+parsers in &quot;DataFrame.Internal.Parsing&quot;. Unboxed @#@ variants avoid boxing.
+-}</span></span><span>
+</span><span id="line-8"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html"><span class="hs-identifier">DataFrame.Internal.Parsing.Fast</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Int fields</span></span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseIntField"><span class="hs-identifier">parseIntField</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseIntFieldSlice"><span class="hs-identifier">parseIntFieldSlice</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Int.html#parseIntField%23"><span class="hs-identifier">parseIntField#</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Double fields</span></span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseDoubleField"><span class="hs-identifier">parseDoubleField</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseDoubleFieldSlice"><span class="hs-identifier">parseDoubleFieldSlice</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Double.html#parseDoubleField%23"><span class="hs-identifier">parseDoubleField#</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span>
+</span><span id="line-19"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Bool fields</span></span><span>
+</span><span id="line-20"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseBoolField"><span class="hs-identifier">parseBoolField</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-21"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseBoolFieldSlice"><span class="hs-identifier">parseBoolFieldSlice</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-22"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Token.html#parseBoolField%23"><span class="hs-identifier">parseBoolField#</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-23"></span><span>
+</span><span id="line-24"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Date fields (default @%Y-%m-%d@ format)</span></span><span>
+</span><span id="line-25"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseDateField"><span class="hs-identifier">parseDateField</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-26"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Token.html#parseDateFieldSlice"><span class="hs-identifier">parseDateFieldSlice</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-27"></span><span>
+</span><span id="line-28"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Missing-token test</span></span><span>
+</span><span id="line-29"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#isMissingField"><span class="hs-identifier">isMissingField</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-30"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Token.html#isMissingFieldSlice"><span class="hs-identifier">isMissingFieldSlice</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-31"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Token.html#isMissingFieldIn"><span class="hs-identifier">isMissingFieldIn</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-32"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-33"></span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.ByteString</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">BS</span></span><span>
+</span><span id="line-35"></span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Time</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Day</span></span><span class="hs-special">)</span><span>
+</span><span id="line-37"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">GHC.Exts</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Double</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">Int</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-38"></span><span>
+</span><span id="line-39"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Double.html"><span class="hs-identifier">DataFrame.Internal.Parsing.Fast.Double</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Double.html#parseDoubleField%23"><span class="hs-identifier">parseDoubleField#</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-40"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Int.html"><span class="hs-identifier">DataFrame.Internal.Parsing.Fast.Int</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Int.html#parseIntField%23"><span class="hs-identifier">parseIntField#</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-41"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Token.html"><span class="hs-identifier">DataFrame.Internal.Parsing.Fast.Token</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-42"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Token.html#isMissingFieldIn"><span class="hs-identifier">isMissingFieldIn</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-43"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Token.html#isMissingFieldSlice"><span class="hs-identifier">isMissingFieldSlice</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-44"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Token.html#parseBoolField%23"><span class="hs-identifier">parseBoolField#</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-45"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.Token.html#parseDateFieldSlice"><span class="hs-identifier">parseDateFieldSlice</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-46"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-47"></span><span>
+</span><span id="line-48"></span><span class="annot"><span class="hs-comment">{- | Strip-tolerant @Int@ parse of a whole field; rejects overflow,
+matching @readByteStringInt@ exactly.
+-}</span></span><span>
+</span><span id="line-51"></span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseIntField"><span class="hs-identifier hs-type">parseIntField</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-52"></span><span id="parseIntField"><span class="annot"><span class="annottext">parseIntField :: ByteString -&gt; Maybe Int
+</span><a href="DataFrame.Internal.Parsing.Fast.html#parseIntField"><span class="hs-identifier hs-var hs-var">parseIntField</span></a></span></span><span> </span><span id="local-6989586621679078850"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078850"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Int
+</span><a href="DataFrame.Internal.Parsing.Fast.html#parseIntFieldSlice"><span class="hs-identifier hs-var">parseIntFieldSlice</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078850"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078850"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-53"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseIntField"><span class="hs-pragma hs-type">parseIntField</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-54"></span><span>
+</span><span id="line-55"></span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseIntFieldSlice"><span class="hs-identifier hs-type">parseIntFieldSlice</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-56"></span><span id="parseIntFieldSlice"><span class="annot"><span class="annottext">parseIntFieldSlice :: ByteString -&gt; Int -&gt; Int -&gt; Maybe Int
+</span><a href="DataFrame.Internal.Parsing.Fast.html#parseIntFieldSlice"><span class="hs-identifier hs-var hs-var">parseIntFieldSlice</span></a></span></span><span> </span><span id="local-6989586621679078852"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078852"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span id="local-6989586621679078853"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078853"><span class="hs-identifier hs-var">start</span></a></span></span><span> </span><span id="local-6989586621679078854"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078854"><span class="hs-identifier hs-var">end</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-57"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; (# Int#, Int# #)
+</span><a href="DataFrame.Internal.Parsing.Fast.Int.html#parseIntField%23"><span class="hs-identifier hs-var">parseIntField#</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078852"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078853"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078854"><span class="hs-identifier hs-var">end</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-58"></span><span>        </span><span class="hs-special">(#</span><span> </span><span class="annot"><span class="annottext">Int#
+</span><span class="hs-number">0#</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int#
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-special">#)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe Int
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-59"></span><span>        </span><span class="hs-special">(#</span><span> </span><span class="annot"><span class="annottext">Int#
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078855"><span class="annot"><span class="annottext">Int#
+</span><a href="#local-6989586621679078855"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-special">#)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Maybe Int
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int# -&gt; Int
+</span><span class="hs-identifier hs-var">I#</span></span><span> </span><span class="annot"><span class="annottext">Int#
+</span><a href="#local-6989586621679078855"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-60"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseIntFieldSlice"><span class="hs-pragma hs-type">parseIntFieldSlice</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-61"></span><span>
+</span><span id="line-62"></span><span class="annot"><span class="hs-comment">{- | Strip-tolerant @Double@ parse of a whole field; bit-exact with
+@readByteStringDouble@ (falls back to it outside the fast window).
+-}</span></span><span>
+</span><span id="line-65"></span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseDoubleField"><span class="hs-identifier hs-type">parseDoubleField</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-66"></span><span id="parseDoubleField"><span class="annot"><span class="annottext">parseDoubleField :: ByteString -&gt; Maybe Double
+</span><a href="DataFrame.Internal.Parsing.Fast.html#parseDoubleField"><span class="hs-identifier hs-var hs-var">parseDoubleField</span></a></span></span><span> </span><span id="local-6989586621679078856"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078856"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Double
+</span><a href="DataFrame.Internal.Parsing.Fast.html#parseDoubleFieldSlice"><span class="hs-identifier hs-var">parseDoubleFieldSlice</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078856"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078856"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-67"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseDoubleField"><span class="hs-pragma hs-type">parseDoubleField</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-68"></span><span>
+</span><span id="line-69"></span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseDoubleFieldSlice"><span class="hs-identifier hs-type">parseDoubleFieldSlice</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-70"></span><span id="parseDoubleFieldSlice"><span class="annot"><span class="annottext">parseDoubleFieldSlice :: ByteString -&gt; Int -&gt; Int -&gt; Maybe Double
+</span><a href="DataFrame.Internal.Parsing.Fast.html#parseDoubleFieldSlice"><span class="hs-identifier hs-var hs-var">parseDoubleFieldSlice</span></a></span></span><span> </span><span id="local-6989586621679078857"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078857"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span id="local-6989586621679078858"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078858"><span class="hs-identifier hs-var">start</span></a></span></span><span> </span><span id="local-6989586621679078859"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078859"><span class="hs-identifier hs-var">end</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-71"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; (# Int#, Double# #)
+</span><a href="DataFrame.Internal.Parsing.Fast.Double.html#parseDoubleField%23"><span class="hs-identifier hs-var">parseDoubleField#</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078857"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078858"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078859"><span class="hs-identifier hs-var">end</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-72"></span><span>        </span><span class="hs-special">(#</span><span> </span><span class="annot"><span class="annottext">Int#
+</span><span class="hs-number">0#</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double#
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-special">#)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe Double
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-73"></span><span>        </span><span class="hs-special">(#</span><span> </span><span class="annot"><span class="annottext">Int#
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078860"><span class="annot"><span class="annottext">Double#
+</span><a href="#local-6989586621679078860"><span class="hs-identifier hs-var">d</span></a></span></span><span> </span><span class="hs-special">#)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Maybe Double
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double# -&gt; Double
+</span><span class="hs-identifier hs-var">D#</span></span><span> </span><span class="annot"><span class="annottext">Double#
+</span><a href="#local-6989586621679078860"><span class="hs-identifier hs-var">d</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-74"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseDoubleFieldSlice"><span class="hs-pragma hs-type">parseDoubleFieldSlice</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-75"></span><span>
+</span><span id="line-76"></span><span class="annot"><span class="hs-comment">-- | Exact-match Bool parse (@True|true|TRUE|False|false|FALSE@, no strip).</span></span><span>
+</span><span id="line-77"></span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseBoolField"><span class="hs-identifier hs-type">parseBoolField</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-78"></span><span id="parseBoolField"><span class="annot"><span class="annottext">parseBoolField :: ByteString -&gt; Maybe Bool
+</span><a href="DataFrame.Internal.Parsing.Fast.html#parseBoolField"><span class="hs-identifier hs-var hs-var">parseBoolField</span></a></span></span><span> </span><span id="local-6989586621679078861"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078861"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Bool
+</span><a href="DataFrame.Internal.Parsing.Fast.html#parseBoolFieldSlice"><span class="hs-identifier hs-var">parseBoolFieldSlice</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078861"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078861"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-79"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseBoolField"><span class="hs-pragma hs-type">parseBoolField</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-80"></span><span>
+</span><span id="line-81"></span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseBoolFieldSlice"><span class="hs-identifier hs-type">parseBoolFieldSlice</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-82"></span><span id="parseBoolFieldSlice"><span class="annot"><span class="annottext">parseBoolFieldSlice :: ByteString -&gt; Int -&gt; Int -&gt; Maybe Bool
+</span><a href="DataFrame.Internal.Parsing.Fast.html#parseBoolFieldSlice"><span class="hs-identifier hs-var hs-var">parseBoolFieldSlice</span></a></span></span><span> </span><span id="local-6989586621679078862"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078862"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span id="local-6989586621679078863"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078863"><span class="hs-identifier hs-var">start</span></a></span></span><span> </span><span id="local-6989586621679078864"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078864"><span class="hs-identifier hs-var">end</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-83"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; (# Int#, Int# #)
+</span><a href="DataFrame.Internal.Parsing.Fast.Token.html#parseBoolField%23"><span class="hs-identifier hs-var">parseBoolField#</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078862"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078863"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679078864"><span class="hs-identifier hs-var">end</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-84"></span><span>        </span><span class="hs-special">(#</span><span> </span><span class="annot"><span class="annottext">Int#
+</span><span class="hs-number">0#</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int#
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-special">#)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe Bool
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-85"></span><span>        </span><span class="hs-special">(#</span><span> </span><span class="annot"><span class="annottext">Int#
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078865"><span class="annot"><span class="annottext">Int#
+</span><a href="#local-6989586621679078865"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-special">#)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Maybe Bool
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int# -&gt; Int
+</span><span class="hs-identifier hs-var">I#</span></span><span> </span><span class="annot"><span class="annottext">Int#
+</span><a href="#local-6989586621679078865"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span>
+</span><span id="line-86"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseBoolFieldSlice"><span class="hs-pragma hs-type">parseBoolFieldSlice</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-87"></span><span>
+</span><span id="line-88"></span><span class="annot"><span class="hs-comment">{- | @%Y-%m-%d@ date parse: byte-level fast path for the padded
+10-byte shape, 'Data.Time.parseTimeM' fallback for everything else.
+-}</span></span><span>
+</span><span id="line-91"></span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseDateField"><span class="hs-identifier hs-type">parseDateField</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Day</span></span><span>
+</span><span id="line-92"></span><span id="parseDateField"><span class="annot"><span class="annottext">parseDateField :: ByteString -&gt; Maybe Day
+</span><a href="DataFrame.Internal.Parsing.Fast.html#parseDateField"><span class="hs-identifier hs-var hs-var">parseDateField</span></a></span></span><span> </span><span id="local-6989586621679078867"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078867"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Day
+</span><a href="DataFrame.Internal.Parsing.Fast.Token.html#parseDateFieldSlice"><span class="hs-identifier hs-var">parseDateFieldSlice</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078867"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078867"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-93"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#parseDateField"><span class="hs-pragma hs-type">parseDateField</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-94"></span><span>
+</span><span id="line-95"></span><span class="annot"><span class="hs-comment">{- | Byte-level test against the canonical missing-token list
+(@Nothing NULL \&quot;\&quot; \&quot; \&quot; nan null N\/A NaN NAN NA@), no Text decode.
+-}</span></span><span>
+</span><span id="line-98"></span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#isMissingField"><span class="hs-identifier hs-type">isMissingField</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-99"></span><span id="isMissingField"><span class="annot"><span class="annottext">isMissingField :: ByteString -&gt; Bool
+</span><a href="DataFrame.Internal.Parsing.Fast.html#isMissingField"><span class="hs-identifier hs-var hs-var">isMissingField</span></a></span></span><span> </span><span id="local-6989586621679078868"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078868"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Parsing.Fast.Token.html#isMissingFieldSlice"><span class="hs-identifier hs-var">isMissingFieldSlice</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078868"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679078868"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-100"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Parsing.Fast.html#isMissingField"><span class="hs-pragma hs-type">isMissingField</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-101"></span></pre></body></html>

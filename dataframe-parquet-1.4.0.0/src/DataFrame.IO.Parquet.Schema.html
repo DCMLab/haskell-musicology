@@ -1,0 +1,222 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE LambdaCase #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE OverloadedRecordDot #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE OverloadedStrings #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE TypeApplications #-}</span><span>
+</span><span id="line-5"></span><span>
+</span><span id="line-6"></span><span class="annot"><span class="hs-comment">{- |
+Module      : DataFrame.IO.Parquet.Schema
+License     : MIT
+
+Helpers for converting a parquet schema (a list of 'SchemaElement') into an
+empty 'DataFrame' whose columns have the right types but no rows. Used by
+'DataFrame.TH.declareColumnsFromParquetFile' and by any tooling that wants
+to inspect a parquet schema as a 'DataFrame'.
+-}</span></span><span>
+</span><span id="line-15"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Schema.html"><span class="hs-identifier">DataFrame.IO.Parquet.Schema</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Schema.html#schemaToEmptyDataFrame"><span class="hs-identifier">schemaToEmptyDataFrame</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Schema.html#schemaElemToColumn"><span class="hs-identifier">schemaElemToColumn</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Schema.html#emptyColumnForType"><span class="hs-identifier">emptyColumnForType</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-19"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Schema.html#emptyNullableColumnForType"><span class="hs-identifier">emptyNullableColumnForType</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-20"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-21"></span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Int</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Int32</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">Int64</span></span><span class="hs-special">)</span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Maybe</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">Maybe</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Set</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">S</span></span><span>
+</span><span id="line-25"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-26"></span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html"><span class="hs-identifier">DataFrame.IO.Parquet.Thrift</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-28"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#SchemaElement"><span class="hs-identifier">SchemaElement</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-29"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#ThriftType"><span class="hs-identifier">ThriftType</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-30"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#name"><span class="hs-identifier">name</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-31"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#num_children"><span class="hs-identifier">num_children</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-32"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#schematype"><span class="hs-identifier">schematype</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-33"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#unField"><span class="hs-identifier">unField</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-34"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Column</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Column</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">fromList</span></span><span class="hs-special">)</span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">DataFrame</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">fromNamedColumns</span></span><span class="hs-special">)</span><span>
+</span><span id="line-37"></span><span>
+</span><span id="line-38"></span><span class="annot"><span class="hs-comment">{- | Build an empty 'DataFrame' from a flat list of parquet 'SchemaElement's.
+Only leaf elements (those with no children) become columns. Columns whose
+name is in @nullableCols@ are typed as @Maybe a@; the rest are typed as @a@.
+-}</span></span><span>
+</span><span id="line-42"></span><span class="annot"><a href="DataFrame.IO.Parquet.Schema.html#schemaToEmptyDataFrame"><span class="hs-identifier hs-type">schemaToEmptyDataFrame</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">S.Set</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#SchemaElement"><span class="hs-identifier hs-type">SchemaElement</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span>
+</span><span id="line-43"></span><span id="schemaToEmptyDataFrame"><span class="annot"><span class="annottext">schemaToEmptyDataFrame :: Set Text -&gt; [SchemaElement] -&gt; DataFrame
+</span><a href="DataFrame.IO.Parquet.Schema.html#schemaToEmptyDataFrame"><span class="hs-identifier hs-var hs-var">schemaToEmptyDataFrame</span></a></span></span><span> </span><span id="local-6989586621679151338"><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679151338"><span class="hs-identifier hs-var">nullableCols</span></a></span></span><span> </span><span id="local-6989586621679151339"><span class="annot"><span class="annottext">[SchemaElement]
+</span><a href="#local-6989586621679151339"><span class="hs-identifier hs-var">elems</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-44"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679151346"><span class="annot"><span class="annottext">leafElems :: [SchemaElement]
+</span><a href="#local-6989586621679151346"><span class="hs-identifier hs-var hs-var">leafElems</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-45"></span><span>            </span><span class="annot"><span class="annottext">(SchemaElement -&gt; Bool) -&gt; [SchemaElement] -&gt; [SchemaElement]
+forall a. (a -&gt; Bool) -&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">filter</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679151347"><span class="annot"><span class="annottext">SchemaElement
+</span><a href="#local-6989586621679151347"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int32 -&gt; Maybe Int32 -&gt; Int32
+forall a. a -&gt; Maybe a -&gt; a
+</span><span class="hs-identifier hs-var">Maybe.fromMaybe</span></span><span> </span><span class="annot"><span class="annottext">Int32
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Field 5 (Maybe Int32) -&gt; Maybe Int32
+forall (n :: Nat) a. KnownNat n =&gt; Field n a -&gt; a
+</span><a href="DataFrame.IO.Parquet.Thrift.html#unField"><span class="hs-identifier hs-var">unField</span></a></span><span> </span><span class="annot"><span class="annottext">SchemaElement
+</span><a href="#local-6989586621679151347"><span class="hs-identifier hs-var">e</span></a></span><span class="hs-operator">.</span><span class="hs-identifier">num_children</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int32 -&gt; Int32 -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int32
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[SchemaElement]
+</span><a href="#local-6989586621679151339"><span class="hs-identifier hs-var">elems</span></a></span><span>
+</span><span id="line-46"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">[(Text, Column)] -&gt; DataFrame
+</span><span class="hs-identifier hs-var">fromNamedColumns</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(SchemaElement -&gt; (Text, Column))
+-&gt; [SchemaElement] -&gt; [(Text, Column)]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; SchemaElement -&gt; (Text, Column)
+</span><a href="DataFrame.IO.Parquet.Schema.html#schemaElemToColumn"><span class="hs-identifier hs-var">schemaElemToColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679151338"><span class="hs-identifier hs-var">nullableCols</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[SchemaElement]
+</span><a href="#local-6989586621679151346"><span class="hs-identifier hs-var">leafElems</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-47"></span><span>
+</span><span id="line-48"></span><span class="annot"><span class="hs-comment">{- | Convert a single parquet 'SchemaElement' into a named empty 'Column',
+picking a nullable or non-nullable representation based on @nullableCols@.
+-}</span></span><span>
+</span><span id="line-51"></span><span class="annot"><a href="DataFrame.IO.Parquet.Schema.html#schemaElemToColumn"><span class="hs-identifier hs-type">schemaElemToColumn</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">S.Set</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#SchemaElement"><span class="hs-identifier hs-type">SchemaElement</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span class="hs-special">)</span><span>
+</span><span id="line-52"></span><span id="schemaElemToColumn"><span class="annot"><span class="annottext">schemaElemToColumn :: Set Text -&gt; SchemaElement -&gt; (Text, Column)
+</span><a href="DataFrame.IO.Parquet.Schema.html#schemaElemToColumn"><span class="hs-identifier hs-var hs-var">schemaElemToColumn</span></a></span></span><span> </span><span id="local-6989586621679151349"><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679151349"><span class="hs-identifier hs-var">nullableCols</span></a></span></span><span> </span><span id="local-6989586621679151350"><span class="annot"><span class="annottext">SchemaElement
+</span><a href="#local-6989586621679151350"><span class="hs-identifier hs-var">element</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-53"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679151353"><span class="annot"><span class="annottext">colName :: Text
+</span><a href="#local-6989586621679151353"><span class="hs-identifier hs-var hs-var">colName</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Field 4 Text -&gt; Text
+forall (n :: Nat) a. KnownNat n =&gt; Field n a -&gt; a
+</span><a href="DataFrame.IO.Parquet.Thrift.html#unField"><span class="hs-identifier hs-var">unField</span></a></span><span> </span><span class="annot"><span class="annottext">SchemaElement
+</span><a href="#local-6989586621679151350"><span class="hs-identifier hs-var">element</span></a></span><span class="hs-operator">.</span><span class="hs-identifier">name</span><span>
+</span><span id="line-54"></span><span>        </span><span id="local-6989586621679151356"><span class="annot"><span class="annottext">isNull :: Bool
+</span><a href="#local-6989586621679151356"><span class="hs-identifier hs-var hs-var">isNull</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679151353"><span class="hs-identifier hs-var">colName</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Set Text -&gt; Bool
+forall a. Ord a =&gt; a -&gt; Set a -&gt; Bool
+</span><span class="hs-operator hs-var">`S.member`</span></span><span> </span><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679151349"><span class="hs-identifier hs-var">nullableCols</span></a></span><span>
+</span><span id="line-55"></span><span>        </span><span id="local-6989586621679151362"><span class="annot"><span class="annottext">column :: Column
+</span><a href="#local-6989586621679151362"><span class="hs-identifier hs-var hs-var">column</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-56"></span><span>            </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679151356"><span class="hs-identifier hs-var">isNull</span></a></span><span>
+</span><span id="line-57"></span><span>                </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Maybe ThriftType -&gt; Column
+</span><a href="DataFrame.IO.Parquet.Schema.html#emptyNullableColumnForType"><span class="hs-identifier hs-var">emptyNullableColumnForType</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Field 1 (Maybe ThriftType) -&gt; Maybe ThriftType
+forall (n :: Nat) a. KnownNat n =&gt; Field n a -&gt; a
+</span><a href="DataFrame.IO.Parquet.Thrift.html#unField"><span class="hs-identifier hs-var">unField</span></a></span><span> </span><span class="annot"><span class="annottext">SchemaElement
+</span><a href="#local-6989586621679151350"><span class="hs-identifier hs-var">element</span></a></span><span class="hs-operator">.</span><span class="hs-identifier">schematype</span><span class="hs-special">)</span><span>
+</span><span id="line-58"></span><span>                </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Maybe ThriftType -&gt; Column
+</span><a href="DataFrame.IO.Parquet.Schema.html#emptyColumnForType"><span class="hs-identifier hs-var">emptyColumnForType</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Field 1 (Maybe ThriftType) -&gt; Maybe ThriftType
+forall (n :: Nat) a. KnownNat n =&gt; Field n a -&gt; a
+</span><a href="DataFrame.IO.Parquet.Thrift.html#unField"><span class="hs-identifier hs-var">unField</span></a></span><span> </span><span class="annot"><span class="annottext">SchemaElement
+</span><a href="#local-6989586621679151350"><span class="hs-identifier hs-var">element</span></a></span><span class="hs-operator">.</span><span class="hs-identifier">schematype</span><span class="hs-special">)</span><span>
+</span><span id="line-59"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679151353"><span class="hs-identifier hs-var">colName</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679151362"><span class="hs-identifier hs-var">column</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-60"></span><span>
+</span><span id="line-61"></span><span class="annot"><span class="hs-comment">-- | An empty 'Column' of the given parquet physical type.</span></span><span>
+</span><span id="line-62"></span><span class="annot"><a href="DataFrame.IO.Parquet.Schema.html#emptyColumnForType"><span class="hs-identifier hs-type">emptyColumnForType</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#ThriftType"><span class="hs-identifier hs-type">ThriftType</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span>
+</span><span id="line-63"></span><span id="emptyColumnForType"><span class="annot"><span class="annottext">emptyColumnForType :: Maybe ThriftType -&gt; Column
+</span><a href="DataFrame.IO.Parquet.Schema.html#emptyColumnForType"><span class="hs-identifier hs-var hs-var">emptyColumnForType</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-glyph">\</span><span class="hs-glyph">case</span><span>
+</span><span id="line-64"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#BOOLEAN"><span class="hs-identifier hs-type">BOOLEAN</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 0
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-65"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#INT32"><span class="hs-identifier hs-type">INT32</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 1
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Int32</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-66"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#INT64"><span class="hs-identifier hs-type">INT64</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 2
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Int64</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-67"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#INT96"><span class="hs-identifier hs-type">INT96</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 3
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Int64</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-68"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#FLOAT"><span class="hs-identifier hs-type">FLOAT</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 4
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Float</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-69"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#DOUBLE"><span class="hs-identifier hs-type">DOUBLE</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 5
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-70"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#BYTE_ARRAY"><span class="hs-identifier hs-type">BYTE_ARRAY</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 6
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-71"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#FIXED_LEN_BYTE_ARRAY"><span class="hs-identifier hs-type">FIXED_LEN_BYTE_ARRAY</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 7
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-72"></span><span>    </span><span id="local-6989586621679151371"><span class="annot"><span class="annottext">Maybe ThriftType
+</span><a href="#local-6989586621679151371"><span class="hs-identifier hs-var">other</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; Column
+forall a. HasCallStack =&gt; [Char] -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">([Char] -&gt; Column) -&gt; [Char] -&gt; Column
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">[Char]
+</span><span class="hs-string">&quot;Unsupported parquet type for column: &quot;</span></span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; [Char] -&gt; [Char]
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Maybe ThriftType -&gt; [Char]
+forall a. Show a =&gt; a -&gt; [Char]
+</span><span class="hs-identifier hs-var">show</span></span><span> </span><span class="annot"><span class="annottext">Maybe ThriftType
+</span><a href="#local-6989586621679151371"><span class="hs-identifier hs-var">other</span></a></span><span>
+</span><span id="line-73"></span><span>
+</span><span id="line-74"></span><span class="annot"><span class="hs-comment">-- | Like 'emptyColumnForType' but produces a nullable @Maybe a@ column.</span></span><span>
+</span><span id="line-75"></span><span class="annot"><a href="DataFrame.IO.Parquet.Schema.html#emptyNullableColumnForType"><span class="hs-identifier hs-type">emptyNullableColumnForType</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#ThriftType"><span class="hs-identifier hs-type">ThriftType</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Column</span></span><span>
+</span><span id="line-76"></span><span id="emptyNullableColumnForType"><span class="annot"><span class="annottext">emptyNullableColumnForType :: Maybe ThriftType -&gt; Column
+</span><a href="DataFrame.IO.Parquet.Schema.html#emptyNullableColumnForType"><span class="hs-identifier hs-var hs-var">emptyNullableColumnForType</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-glyph">\</span><span class="hs-glyph">case</span><span>
+</span><span id="line-77"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#BOOLEAN"><span class="hs-identifier hs-type">BOOLEAN</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 0
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-78"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#INT32"><span class="hs-identifier hs-type">INT32</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 1
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int32</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-79"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#INT64"><span class="hs-identifier hs-type">INT64</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 2
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int64</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-80"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#INT96"><span class="hs-identifier hs-type">INT96</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 3
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int64</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-81"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#FLOAT"><span class="hs-identifier hs-type">FLOAT</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 4
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Float</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-82"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#DOUBLE"><span class="hs-identifier hs-type">DOUBLE</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 5
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-83"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#BYTE_ARRAY"><span class="hs-identifier hs-type">BYTE_ARRAY</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 6
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-84"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Thrift.html#FIXED_LEN_BYTE_ARRAY"><span class="hs-identifier hs-type">FIXED_LEN_BYTE_ARRAY</span></a></span><span> </span><span class="annot"><span class="annottext">Enumeration 7
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">fromList</span></span><span> </span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-85"></span><span>    </span><span id="local-6989586621679151374"><span class="annot"><span class="annottext">Maybe ThriftType
+</span><a href="#local-6989586621679151374"><span class="hs-identifier hs-var">other</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; Column
+forall a. HasCallStack =&gt; [Char] -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">([Char] -&gt; Column) -&gt; [Char] -&gt; Column
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">[Char]
+</span><span class="hs-string">&quot;Unsupported parquet type for column: &quot;</span></span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; [Char] -&gt; [Char]
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Maybe ThriftType -&gt; [Char]
+forall a. Show a =&gt; a -&gt; [Char]
+</span><span class="hs-identifier hs-var">show</span></span><span> </span><span class="annot"><span class="annottext">Maybe ThriftType
+</span><a href="#local-6989586621679151374"><span class="hs-identifier hs-var">other</span></a></span><span>
+</span><span id="line-86"></span></pre></body></html>

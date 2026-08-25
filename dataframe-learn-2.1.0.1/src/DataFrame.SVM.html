@@ -1,0 +1,344 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE FlexibleInstances #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE MultiParamTypeClasses #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE TypeFamilies #-}</span><span>
+</span><span id="line-5"></span><span class="hs-pragma">{-# LANGUAGE UndecidableInstances #-}</span><span>
+</span><span id="line-6"></span><span>
+</span><span id="line-7"></span><span class="annot"><span class="hs-comment">{- | Linear support vector classification: L2-regularized squared hinge via
+FISTA (sklearn's LinearSVC default). 'fit' trains a one-vs-rest 'LinearSVCModel';
+'predict' is the arg-max class margin (no @predict_proba@, as in sklearn).
+-}</span></span><span>
+</span><span id="line-11"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.SVM.html"><span class="hs-identifier">DataFrame.SVM</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-12"></span><span>    </span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="DataFrame.SVM.html#LinearSVCModel"><span class="hs-identifier">LinearSVCModel</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.SVM.html#SVCConfig"><span class="hs-identifier">SVCConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.SVM.html#defaultSVCConfig"><span class="hs-identifier">defaultSVCConfig</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.SVM.html#svcMarginExprs"><span class="hs-identifier">svcMarginExprs</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><span class="hs-comment">-- | Surfaced by @LinearSVCModel.svcModels@.</span></span><span>
+</span><span id="line-18"></span><span>    </span><span class="annot"><span class="hs-identifier">LinearModel</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-19"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-20"></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.List</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">sort</span></span><span class="hs-special">)</span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Map.Strict</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">M</span></span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-25"></span><span>
+</span><span id="line-26"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Featurize.Internal</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-27"></span><span>    </span><span class="annot"><span class="hs-identifier">affineExpr</span></span><span class="hs-special">,</span><span>
+</span><span id="line-28"></span><span>    </span><span class="annot"><span class="hs-identifier">argMaxExpr</span></span><span class="hs-special">,</span><span>
+</span><span id="line-29"></span><span>    </span><span class="annot"><span class="hs-identifier">featureNames</span></span><span class="hs-special">,</span><span>
+</span><span id="line-30"></span><span>    </span><span class="annot"><span class="hs-identifier">numericMatrix</span></span><span class="hs-special">,</span><span>
+</span><span id="line-31"></span><span>    </span><span class="annot"><span class="hs-identifier">targetValues</span></span><span class="hs-special">,</span><span>
+</span><span id="line-32"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Column</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Columnable</span></span><span class="hs-special">)</span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">DataFrame</span></span><span class="hs-special">)</span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span class="hs-special">)</span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearSolver</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">LinearModel</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">SolverConfig</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">fitProx</span></span><span class="hs-special">)</span><span>
+</span><span id="line-37"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearSolver.Loss</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">sqHingeLoss</span></span><span class="hs-special">)</span><span>
+</span><span id="line-38"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span>
+</span><span id="line-39"></span><span>
+</span><span id="line-40"></span><span class="annot"><span class="hs-comment">-- | Hyper-parameters. @svcC@ is the inverse regularization strength (sklearn @C@).</span></span><span>
+</span><span id="line-41"></span><span class="hs-keyword">data</span><span> </span><span id="SVCConfig"><span class="annot"><a href="DataFrame.SVM.html#SVCConfig"><span class="hs-identifier hs-var">SVCConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="SVCConfig"><span class="annot"><a href="DataFrame.SVM.html#SVCConfig"><span class="hs-identifier hs-var">SVCConfig</span></a></span></span><span>
+</span><span id="line-42"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="svcC"><span class="annot"><span class="annottext">SVCConfig -&gt; Double
+</span><a href="DataFrame.SVM.html#svcC"><span class="hs-identifier hs-var hs-var">svcC</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-43"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="svcMaxIter"><span class="annot"><span class="annottext">SVCConfig -&gt; Int
+</span><a href="DataFrame.SVM.html#svcMaxIter"><span class="hs-identifier hs-var hs-var">svcMaxIter</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-44"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="svcTol"><span class="annot"><span class="annottext">SVCConfig -&gt; Double
+</span><a href="DataFrame.SVM.html#svcTol"><span class="hs-identifier hs-var hs-var">svcTol</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-45"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-46"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679133512"><span id="local-6989586621679133519"><span class="annot"><span class="annottext">SVCConfig -&gt; SVCConfig -&gt; Bool
+(SVCConfig -&gt; SVCConfig -&gt; Bool)
+-&gt; (SVCConfig -&gt; SVCConfig -&gt; Bool) -&gt; Eq SVCConfig
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: SVCConfig -&gt; SVCConfig -&gt; Bool
+== :: SVCConfig -&gt; SVCConfig -&gt; Bool
+$c/= :: SVCConfig -&gt; SVCConfig -&gt; Bool
+/= :: SVCConfig -&gt; SVCConfig -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679133524"><span id="local-6989586621679133533"><span id="local-6989586621679133537"><span class="annot"><span class="annottext">Int -&gt; SVCConfig -&gt; ShowS
+[SVCConfig] -&gt; ShowS
+SVCConfig -&gt; String
+(Int -&gt; SVCConfig -&gt; ShowS)
+-&gt; (SVCConfig -&gt; String)
+-&gt; ([SVCConfig] -&gt; ShowS)
+-&gt; Show SVCConfig
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; SVCConfig -&gt; ShowS
+showsPrec :: Int -&gt; SVCConfig -&gt; ShowS
+$cshow :: SVCConfig -&gt; String
+show :: SVCConfig -&gt; String
+$cshowList :: [SVCConfig] -&gt; ShowS
+showList :: [SVCConfig] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-47"></span><span>
+</span><span id="line-48"></span><span class="annot"><a href="DataFrame.SVM.html#defaultSVCConfig"><span class="hs-identifier hs-type">defaultSVCConfig</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.SVM.html#SVCConfig"><span class="hs-identifier hs-type">SVCConfig</span></a></span><span>
+</span><span id="line-49"></span><span id="defaultSVCConfig"><span class="annot"><span class="annottext">defaultSVCConfig :: SVCConfig
+</span><a href="DataFrame.SVM.html#defaultSVCConfig"><span class="hs-identifier hs-var hs-var">defaultSVCConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="DataFrame.SVM.html#SVCConfig"><span class="hs-identifier hs-type">SVCConfig</span></a></span><span class="hs-special">{</span><span class="annot"><span class="annottext">svcC :: Double
+</span><a href="DataFrame.SVM.html#svcC"><span class="hs-identifier hs-var">svcC</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">svcMaxIter :: Int
+</span><a href="DataFrame.SVM.html#svcMaxIter"><span class="hs-identifier hs-var">svcMaxIter</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1000</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">svcTol :: Double
+</span><a href="DataFrame.SVM.html#svcTol"><span class="hs-identifier hs-var">svcTol</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.0e-4</span></span><span class="hs-special">}</span><span>
+</span><span id="line-50"></span><span>
+</span><span id="line-51"></span><span class="annot"><span class="hs-comment">-- | A fitted one-vs-rest linear SVC: class labels and their margin sub-models.</span></span><span>
+</span><span id="line-52"></span><span class="hs-keyword">data</span><span> </span><span id="LinearSVCModel"><span class="annot"><a href="DataFrame.SVM.html#LinearSVCModel"><span class="hs-identifier hs-var">LinearSVCModel</span></a></span></span><span> </span><span id="local-6989586621679133416"><span class="annot"><a href="#local-6989586621679133416"><span class="hs-identifier hs-type">a</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="LinearSVCModel"><span class="annot"><a href="DataFrame.SVM.html#LinearSVCModel"><span class="hs-identifier hs-var">LinearSVCModel</span></a></span></span><span>
+</span><span id="line-53"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="svcClasses"><span class="annot"><span class="annottext">forall a. LinearSVCModel a -&gt; Vector a
+</span><a href="DataFrame.SVM.html#svcClasses"><span class="hs-identifier hs-var hs-var">svcClasses</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679133416"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-54"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="svcModels"><span class="annot"><span class="annottext">forall a. LinearSVCModel a -&gt; Vector LinearModel
+</span><a href="DataFrame.SVM.html#svcModels"><span class="hs-identifier hs-var hs-var">svcModels</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">LinearModel</span></span><span class="hs-special">)</span><span>
+</span><span id="line-55"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-56"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679133545"><span id="local-6989586621679133551"><span class="annot"><span class="annottext">LinearSVCModel a -&gt; LinearSVCModel a -&gt; Bool
+(LinearSVCModel a -&gt; LinearSVCModel a -&gt; Bool)
+-&gt; (LinearSVCModel a -&gt; LinearSVCModel a -&gt; Bool)
+-&gt; Eq (LinearSVCModel a)
+forall a. Eq a =&gt; LinearSVCModel a -&gt; LinearSVCModel a -&gt; Bool
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: forall a. Eq a =&gt; LinearSVCModel a -&gt; LinearSVCModel a -&gt; Bool
+== :: LinearSVCModel a -&gt; LinearSVCModel a -&gt; Bool
+$c/= :: forall a. Eq a =&gt; LinearSVCModel a -&gt; LinearSVCModel a -&gt; Bool
+/= :: LinearSVCModel a -&gt; LinearSVCModel a -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679133557"><span id="local-6989586621679133564"><span id="local-6989586621679133568"><span class="annot"><span class="annottext">Int -&gt; LinearSVCModel a -&gt; ShowS
+[LinearSVCModel a] -&gt; ShowS
+LinearSVCModel a -&gt; String
+(Int -&gt; LinearSVCModel a -&gt; ShowS)
+-&gt; (LinearSVCModel a -&gt; String)
+-&gt; ([LinearSVCModel a] -&gt; ShowS)
+-&gt; Show (LinearSVCModel a)
+forall a. Show a =&gt; Int -&gt; LinearSVCModel a -&gt; ShowS
+forall a. Show a =&gt; [LinearSVCModel a] -&gt; ShowS
+forall a. Show a =&gt; LinearSVCModel a -&gt; String
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: forall a. Show a =&gt; Int -&gt; LinearSVCModel a -&gt; ShowS
+showsPrec :: Int -&gt; LinearSVCModel a -&gt; ShowS
+$cshow :: forall a. Show a =&gt; LinearSVCModel a -&gt; String
+show :: LinearSVCModel a -&gt; String
+$cshowList :: forall a. Show a =&gt; [LinearSVCModel a] -&gt; ShowS
+showList :: [LinearSVCModel a] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-57"></span><span>
+</span><span id="line-58"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679133439"><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679133439"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679133439"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Model.html#Fit"><span class="hs-identifier hs-type">Fit</span></a></span><span> </span><span class="annot"><a href="DataFrame.SVM.html#SVCConfig"><span class="hs-identifier hs-type">SVCConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679133439"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-59"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="ModelOf"><span class="annot"><a href="DataFrame.Model.html#ModelOf"><span class="hs-identifier hs-var">ModelOf</span></a></span></span><span> </span><span class="annot"><a href="DataFrame.SVM.html#SVCConfig"><span class="hs-identifier hs-type">SVCConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679133439"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SVM.html#LinearSVCModel"><span class="hs-identifier hs-type">LinearSVCModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679133439"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-60"></span><span>    </span><span id="local-6989586621679133579"><span class="annot"><span class="annottext">fit :: CheckFrame (FrameReq SVCConfig (Expr a)) (FrameFor (Expr a)) =&gt;
+SVCConfig
+-&gt; Expr a
+-&gt; FrameFor (Expr a)
+-&gt; FitResult (FrameFor (Expr a)) (ModelOf SVCConfig (Expr a))
+</span><a href="DataFrame.Model.html#fit"><span class="hs-identifier hs-var hs-var hs-var">fit</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SVCConfig -&gt; Expr a -&gt; DataFrame -&gt; LinearSVCModel a
+SVCConfig
+-&gt; Expr a
+-&gt; FrameFor (Expr a)
+-&gt; FitResult (FrameFor (Expr a)) (ModelOf SVCConfig (Expr a))
+forall a.
+(Columnable a, Ord a) =&gt;
+SVCConfig -&gt; Expr a -&gt; DataFrame -&gt; LinearSVCModel a
+</span><a href="DataFrame.SVM.html#fitLinearSVC"><span class="hs-identifier hs-var">fitLinearSVC</span></a></span><span>
+</span><span id="line-61"></span><span>
+</span><span id="line-62"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679133446"><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679133446"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679133446"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Model.html#Predict"><span class="hs-identifier hs-type">Predict</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SVM.html#LinearSVCModel"><span class="hs-identifier hs-type">LinearSVCModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679133446"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-63"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="Prediction"><span class="annot"><a href="DataFrame.Model.html#Prediction"><span class="hs-identifier hs-var">Prediction</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.SVM.html#LinearSVCModel"><span class="hs-identifier hs-type">LinearSVCModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679133446"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679133446"><span class="hs-identifier hs-type">a</span></a></span><span>
+</span><span id="line-64"></span><span>    </span><span id="local-6989586621679133587"><span class="annot"><span class="annottext">predict :: LinearSVCModel a -&gt; Prediction (LinearSVCModel a)
+</span><a href="DataFrame.Model.html#predict"><span class="hs-identifier hs-var hs-var hs-var">predict</span></a></span></span><span> </span><span id="local-6989586621679133588"><span class="annot"><span class="annottext">LinearSVCModel a
+</span><a href="#local-6989586621679133588"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(a, Expr Double)] -&gt; Expr a
+forall a. Columnable a =&gt; [(a, Expr Double)] -&gt; Expr a
+</span><span class="hs-identifier hs-var">argMaxExpr</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearSVCModel a -&gt; [(a, Expr Double)]
+forall a. LinearSVCModel a -&gt; [(a, Expr Double)]
+</span><a href="DataFrame.SVM.html#labelledMargins"><span class="hs-identifier hs-var">labelledMargins</span></a></span><span> </span><span class="annot"><span class="annottext">LinearSVCModel a
+</span><a href="#local-6989586621679133588"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-65"></span><span>
+</span><span id="line-66"></span><span class="annot"><span class="hs-comment">-- | Fit a one-vs-rest linear SVC.</span></span><span>
+</span><span id="line-67"></span><span id="local-6989586621679133441"><span class="annot"><a href="DataFrame.SVM.html#fitLinearSVC"><span class="hs-identifier hs-type">fitLinearSVC</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-68"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679133441"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679133441"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span>
+</span><span id="line-69"></span><span>    </span><span class="annot"><a href="DataFrame.SVM.html#SVCConfig"><span class="hs-identifier hs-type">SVCConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679133441"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.SVM.html#LinearSVCModel"><span class="hs-identifier hs-type">LinearSVCModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679133441"><span class="hs-identifier hs-type">a</span></a></span></span><span>
+</span><span id="line-70"></span><span id="fitLinearSVC"><span class="annot"><span class="annottext">fitLinearSVC :: forall a.
+(Columnable a, Ord a) =&gt;
+SVCConfig -&gt; Expr a -&gt; DataFrame -&gt; LinearSVCModel a
+</span><a href="DataFrame.SVM.html#fitLinearSVC"><span class="hs-identifier hs-var hs-var">fitLinearSVC</span></a></span></span><span> </span><span id="local-6989586621679133608"><span class="annot"><span class="annottext">SVCConfig
+</span><a href="#local-6989586621679133608"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679133609"><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679133609"><span class="hs-identifier hs-var">target</span></a></span></span><span> </span><span id="local-6989586621679133610"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133610"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-71"></span><span>    </span><span class="annot"><span class="annottext">Vector a -&gt; Vector LinearModel -&gt; LinearSVCModel a
+forall a. Vector a -&gt; Vector LinearModel -&gt; LinearSVCModel a
+</span><a href="DataFrame.SVM.html#LinearSVCModel"><span class="hs-identifier hs-var">LinearSVCModel</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[a] -&gt; Vector a
+forall a. [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.fromList</span></span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679133612"><span class="hs-identifier hs-var">classes</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[LinearModel] -&gt; Vector LinearModel
+forall a. [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(a -&gt; LinearModel) -&gt; [a] -&gt; [LinearModel]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; LinearModel
+</span><a href="#local-6989586621679133613"><span class="hs-identifier hs-var">fitOne</span></a></span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679133612"><span class="hs-identifier hs-var">classes</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-72"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-73"></span><span>    </span><span id="local-6989586621679133614"><span class="annot"><span class="annottext">names :: [Text]
+</span><a href="#local-6989586621679133614"><span class="hs-identifier hs-var hs-var">names</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr a -&gt; DataFrame -&gt; [Text]
+forall a. Expr a -&gt; DataFrame -&gt; [Text]
+</span><span class="hs-identifier hs-var">featureNames</span></span><span> </span><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679133609"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133610"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-74"></span><span>    </span><span class="hs-special">(</span><span id="local-6989586621679133615"><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679133615"><span class="hs-identifier hs-var">nameVec</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679133616"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679133616"><span class="hs-identifier hs-var">mat</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; DataFrame -&gt; (Vector Text, Matrix)
+</span><span class="hs-identifier hs-var">numericMatrix</span></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679133614"><span class="hs-identifier hs-var">names</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133610"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-75"></span><span>    </span><span id="local-6989586621679133617"><span class="annot"><span class="annottext">ys :: Vector a
+</span><a href="#local-6989586621679133617"><span class="hs-identifier hs-var hs-var">ys</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr a -&gt; DataFrame -&gt; Vector a
+forall a. Columnable a =&gt; Expr a -&gt; DataFrame -&gt; Vector a
+</span><span class="hs-identifier hs-var">targetValues</span></span><span> </span><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679133609"><span class="hs-identifier hs-var">target</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679133610"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-76"></span><span>    </span><span id="local-6989586621679133612"><span class="annot"><span class="annottext">classes :: [a]
+</span><a href="#local-6989586621679133612"><span class="hs-identifier hs-var hs-var">classes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[a] -&gt; [a]
+forall a. Ord a =&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">sort</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(a -&gt; [a] -&gt; [a]) -&gt; [a] -&gt; [a] -&gt; [a]
+forall a b. (a -&gt; b -&gt; b) -&gt; b -&gt; [a] -&gt; b
+forall (t :: * -&gt; *) a b.
+Foldable t =&gt;
+(a -&gt; b -&gt; b) -&gt; b -&gt; t a -&gt; b
+</span><span class="hs-identifier hs-var">foldr</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; [a] -&gt; [a]
+forall {a}. Eq a =&gt; a -&gt; [a] -&gt; [a]
+</span><a href="#local-6989586621679133619"><span class="hs-identifier hs-var">dedup</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector a -&gt; [a]
+forall a. Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">V.toList</span></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679133617"><span class="hs-identifier hs-var">ys</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-77"></span><span>    </span><span id="local-6989586621679133619"><span class="annot"><span class="annottext">dedup :: a -&gt; [a] -&gt; [a]
+</span><a href="#local-6989586621679133619"><span class="hs-identifier hs-var hs-var">dedup</span></a></span></span><span> </span><span id="local-6989586621679133624"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679133624"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span id="local-6989586621679133625"><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679133625"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679133624"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; [a] -&gt; Bool
+forall a. Eq a =&gt; a -&gt; [a] -&gt; Bool
+forall (t :: * -&gt; *) a. (Foldable t, Eq a) =&gt; a -&gt; t a -&gt; Bool
+</span><span class="hs-operator hs-var">`elem`</span></span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679133625"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679133625"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679133624"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; [a] -&gt; [a]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">[a]
+</span><a href="#local-6989586621679133625"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-78"></span><span>    </span><span id="local-6989586621679133627"><span class="annot"><span class="annottext">solverCfg :: SolverConfig
+</span><a href="#local-6989586621679133627"><span class="hs-identifier hs-var hs-var">solverCfg</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-79"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">SolverConfig</span></span><span>
+</span><span id="line-80"></span><span>            </span><span class="hs-special">{</span><span> </span><span class="annot"><span class="annottext">scL1Lambda :: Double
+</span><span class="hs-identifier hs-var">scL1Lambda</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-81"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scL2Lambda :: Double
+</span><span class="hs-identifier hs-var">scL2Lambda</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">SVCConfig -&gt; Double
+</span><a href="DataFrame.SVM.html#svcC"><span class="hs-identifier hs-var">svcC</span></a></span><span> </span><span class="annot"><span class="annottext">SVCConfig
+</span><a href="#local-6989586621679133608"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-82"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scMaxIter :: Int
+</span><span class="hs-identifier hs-var">scMaxIter</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SVCConfig -&gt; Int
+</span><a href="DataFrame.SVM.html#svcMaxIter"><span class="hs-identifier hs-var">svcMaxIter</span></a></span><span> </span><span class="annot"><span class="annottext">SVCConfig
+</span><a href="#local-6989586621679133608"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-83"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scTol :: Double
+</span><span class="hs-identifier hs-var">scTol</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SVCConfig -&gt; Double
+</span><a href="DataFrame.SVM.html#svcTol"><span class="hs-identifier hs-var">svcTol</span></a></span><span> </span><span class="annot"><span class="annottext">SVCConfig
+</span><a href="#local-6989586621679133608"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-84"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">scSampleWeights :: Maybe (Vector Double)
+</span><span class="hs-identifier hs-var">scSampleWeights</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Vector Double)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-85"></span><span>            </span><span class="hs-special">}</span><span>
+</span><span id="line-86"></span><span>    </span><span id="local-6989586621679133613"><span class="annot"><span class="annottext">fitOne :: a -&gt; LinearModel
+</span><a href="#local-6989586621679133613"><span class="hs-identifier hs-var hs-var">fitOne</span></a></span></span><span> </span><span id="local-6989586621679133635"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679133635"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-87"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679133636"><span class="annot"><span class="annottext">labels :: Vector Double
+</span><a href="#local-6989586621679133636"><span class="hs-identifier hs-var hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-88"></span><span>                </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Double) -&gt; Vector Double
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector a -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679133617"><span class="hs-identifier hs-var">ys</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679133639"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133639"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679133617"><span class="hs-identifier hs-var">ys</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int -&gt; a
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133639"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679133635"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="hs-glyph">-</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-89"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">SmoothLoss
+-&gt; SolverConfig
+-&gt; Matrix
+-&gt; Vector Double
+-&gt; Vector Text
+-&gt; LinearModel
+</span><span class="hs-identifier hs-var">fitProx</span></span><span> </span><span class="annot"><span class="annottext">SmoothLoss
+</span><span class="hs-identifier hs-var">sqHingeLoss</span></span><span> </span><span class="annot"><span class="annottext">SolverConfig
+</span><a href="#local-6989586621679133627"><span class="hs-identifier hs-var">solverCfg</span></a></span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679133616"><span class="hs-identifier hs-var">mat</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679133636"><span class="hs-identifier hs-var">labels</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Text
+</span><a href="#local-6989586621679133615"><span class="hs-identifier hs-var">nameVec</span></a></span><span>
+</span><span id="line-90"></span><span>
+</span><span id="line-91"></span><span class="annot"><span class="hs-comment">-- | The raw margin expression for each class.</span></span><span>
+</span><span id="line-92"></span><span id="local-6989586621679133482"><span class="annot"><a href="DataFrame.SVM.html#svcMarginExprs"><span class="hs-identifier hs-type">svcMarginExprs</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-93"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679133482"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679133482"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.SVM.html#LinearSVCModel"><span class="hs-identifier hs-type">LinearSVCModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679133482"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.Map</span></span><span> </span><span class="annot"><a href="#local-6989586621679133482"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span></span><span>
+</span><span id="line-94"></span><span id="svcMarginExprs"><span class="annot"><span class="annottext">svcMarginExprs :: forall a.
+(Columnable a, Ord a) =&gt;
+LinearSVCModel a -&gt; Map a (Expr Double)
+</span><a href="DataFrame.SVM.html#svcMarginExprs"><span class="hs-identifier hs-var hs-var">svcMarginExprs</span></a></span></span><span> </span><span id="local-6989586621679133644"><span class="annot"><span class="annottext">LinearSVCModel a
+</span><a href="#local-6989586621679133644"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(a, Expr Double)] -&gt; Map a (Expr Double)
+forall k a. Ord k =&gt; [(k, a)] -&gt; Map k a
+</span><span class="hs-identifier hs-var">M.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearSVCModel a -&gt; [(a, Expr Double)]
+forall a. LinearSVCModel a -&gt; [(a, Expr Double)]
+</span><a href="DataFrame.SVM.html#labelledMargins"><span class="hs-identifier hs-var">labelledMargins</span></a></span><span> </span><span class="annot"><span class="annottext">LinearSVCModel a
+</span><a href="#local-6989586621679133644"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-95"></span><span>
+</span><span id="line-96"></span><span id="local-6989586621679133448"><span class="annot"><a href="DataFrame.SVM.html#labelledMargins"><span class="hs-identifier hs-type">labelledMargins</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.SVM.html#LinearSVCModel"><span class="hs-identifier hs-type">LinearSVCModel</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679133448"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679133448"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">]</span></span><span>
+</span><span id="line-97"></span><span id="labelledMargins"><span class="annot"><span class="annottext">labelledMargins :: forall a. LinearSVCModel a -&gt; [(a, Expr Double)]
+</span><a href="DataFrame.SVM.html#labelledMargins"><span class="hs-identifier hs-var hs-var">labelledMargins</span></a></span></span><span> </span><span id="local-6989586621679133652"><span class="annot"><span class="annottext">LinearSVCModel a
+</span><a href="#local-6989586621679133652"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-98"></span><span>    </span><span class="hs-special">[</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearSVCModel a -&gt; Vector a
+forall a. LinearSVCModel a -&gt; Vector a
+</span><a href="DataFrame.SVM.html#svcClasses"><span class="hs-identifier hs-var">svcClasses</span></a></span><span> </span><span class="annot"><span class="annottext">LinearSVCModel a
+</span><a href="#local-6989586621679133652"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int -&gt; a
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133653"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">LinearModel -&gt; Expr Double
+</span><a href="DataFrame.SVM.html#marginOf"><span class="hs-identifier hs-var">marginOf</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearSVCModel a -&gt; Vector LinearModel
+forall a. LinearSVCModel a -&gt; Vector LinearModel
+</span><a href="DataFrame.SVM.html#svcModels"><span class="hs-identifier hs-var">svcModels</span></a></span><span> </span><span class="annot"><span class="annottext">LinearSVCModel a
+</span><a href="#local-6989586621679133652"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="annot"><span class="annottext">Vector LinearModel -&gt; Int -&gt; LinearModel
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133653"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-99"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679133653"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679133653"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">V.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearSVCModel a -&gt; Vector a
+forall a. LinearSVCModel a -&gt; Vector a
+</span><a href="DataFrame.SVM.html#svcClasses"><span class="hs-identifier hs-var">svcClasses</span></a></span><span> </span><span class="annot"><span class="annottext">LinearSVCModel a
+</span><a href="#local-6989586621679133652"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span>
+</span><span id="line-100"></span><span>    </span><span class="hs-special">]</span><span>
+</span><span id="line-101"></span><span>
+</span><span id="line-102"></span><span class="annot"><a href="DataFrame.SVM.html#marginOf"><span class="hs-identifier hs-type">marginOf</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">LinearModel</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-103"></span><span id="marginOf"><span class="annot"><span class="annottext">marginOf :: LinearModel -&gt; Expr Double
+</span><a href="DataFrame.SVM.html#marginOf"><span class="hs-identifier hs-var hs-var">marginOf</span></a></span></span><span> </span><span id="local-6989586621679133655"><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679133655"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-104"></span><span>    </span><span class="annot"><span class="annottext">Double -&gt; [(Double, Text)] -&gt; Expr Double
+</span><span class="hs-identifier hs-var">affineExpr</span></span><span>
+</span><span id="line-105"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Double
+</span><span class="hs-identifier hs-var">lmIntercept</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679133655"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-106"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; [Text] -&gt; [(Double, Text)]
+forall a b. [a] -&gt; [b] -&gt; [(a, b)]
+</span><span class="hs-identifier hs-var">zip</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; [Double]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Vector Double
+</span><span class="hs-identifier hs-var">lmWeights</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679133655"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Text -&gt; [Text]
+forall a. Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">V.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LinearModel -&gt; Vector Text
+</span><span class="hs-identifier hs-var">lmFeatureNames</span></span><span> </span><span class="annot"><span class="annottext">LinearModel
+</span><a href="#local-6989586621679133655"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-107"></span></pre></body></html>

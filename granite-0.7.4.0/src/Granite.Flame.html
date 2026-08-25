@@ -1,0 +1,785 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE OverloadedStrings #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE Strict #-}</span><span>
+</span><span id="line-3"></span><span>
+</span><span id="line-4"></span><span class="annot"><span class="hs-comment">{- |
+Module      : Granite.Flame
+Copyright   : (c) 2025
+License     : MIT
+Maintainer  : mschavinda@gmail.com
+
+Differential flame\/icicle graphs. A 'FlameNode' tree carries, per frame, the
+summed positive delta ('fnPos', an increase) and the magnitude of the summed
+negative delta ('fnNeg', a decrease, kept non-negative). 'flameDiff' lays the
+tree out top&#8594;down by depth and emits a standalone @\&lt;svg\&gt;@ document.
+
+A frame's width is its /churn/ (@fnPos + fnNeg@) relative to the root churn.
+Within a frame a red part (the increase) and a blue part (the decrease) are
+drawn side by side, so a relocation &#8212; equal @+x@\/@-x@ &#8212; reads as half-red\/
+half-blue rather than as a net regression.
+-}</span></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="Granite.Flame.html"><span class="hs-identifier">Granite.Flame</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-21"></span><span>    </span><span class="annot"><a href="Granite.Flame.html#FlameNode"><span class="hs-identifier">FlameNode</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-22"></span><span>    </span><span class="annot"><a href="Granite.Flame.html#FlameOpts"><span class="hs-identifier">FlameOpts</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-23"></span><span>    </span><span class="annot"><a href="Granite.Flame.html#defFlameOpts"><span class="hs-identifier">defFlameOpts</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-24"></span><span>    </span><span class="annot"><a href="Granite.Flame.html#flameDiff"><span class="hs-identifier">flameDiff</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-25"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-26"></span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.List</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">sortOn</span></span><span class="hs-special">)</span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Ord</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Down</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-29"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Text</span></span><span class="hs-special">)</span><span>
+</span><span id="line-30"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-31"></span><span>
+</span><span id="line-32"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Granite.Color.html"><span class="hs-identifier">Granite.Color</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Granite.Color.html#Color"><span class="hs-identifier">Color</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Granite.Color.html#colorHex"><span class="hs-identifier">colorHex</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Granite.Internal.Util.html"><span class="hs-identifier">Granite.Internal.Util</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Granite.Internal.Util.html#escXml"><span class="hs-identifier">escXml</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier">showD</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Granite.Internal.Util.html#truncatePx"><span class="hs-identifier">truncatePx</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Granite.Render.Svg.html"><span class="hs-identifier">Granite.Render.Svg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier">attr</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Granite.Render.Svg.html#svgDoc"><span class="hs-identifier">svgDoc</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-35"></span><span>
+</span><span id="line-36"></span><span class="hs-keyword">data</span><span> </span><span id="FlameNode"><span class="annot"><a href="Granite.Flame.html#FlameNode"><span class="hs-identifier hs-var">FlameNode</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="FlameNode"><span class="annot"><a href="Granite.Flame.html#FlameNode"><span class="hs-identifier hs-var">FlameNode</span></a></span></span><span>
+</span><span id="line-37"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="fnLabel"><span class="annot"><span class="annottext">FlameNode -&gt; Text
+</span><a href="Granite.Flame.html#fnLabel"><span class="hs-identifier hs-var hs-var">fnLabel</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Text</span></span><span>
+</span><span id="line-38"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Frame name.</span></span><span>
+</span><span id="line-39"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="fnPos"><span class="annot"><span class="annottext">FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#fnPos"><span class="hs-identifier hs-var hs-var">fnPos</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-40"></span><span>    </span><span class="annot"><span class="hs-comment">{- ^ Summed positive self-delta in this subtree (an increase), in bytes
+    (tooltips format it as MB).
+    -}</span></span><span>
+</span><span id="line-43"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="fnNeg"><span class="annot"><span class="annottext">FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#fnNeg"><span class="hs-identifier hs-var hs-var">fnNeg</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-44"></span><span>    </span><span class="annot"><span class="hs-comment">{- ^ Summed negative magnitude in this subtree (a decrease, @&gt;= 0@), in bytes
+    (tooltips format it as MB).
+    -}</span></span><span>
+</span><span id="line-47"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="fnChildren"><span class="annot"><span class="annottext">FlameNode -&gt; [FlameNode]
+</span><a href="Granite.Flame.html#fnChildren"><span class="hs-identifier hs-var hs-var">fnChildren</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Granite.Flame.html#FlameNode"><span class="hs-identifier hs-type">FlameNode</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-48"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-49"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679126300"><span id="local-6989586621679126310"><span class="annot"><span class="annottext">FlameNode -&gt; FlameNode -&gt; Bool
+(FlameNode -&gt; FlameNode -&gt; Bool)
+-&gt; (FlameNode -&gt; FlameNode -&gt; Bool) -&gt; Eq FlameNode
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: FlameNode -&gt; FlameNode -&gt; Bool
+== :: FlameNode -&gt; FlameNode -&gt; Bool
+$c/= :: FlameNode -&gt; FlameNode -&gt; Bool
+/= :: FlameNode -&gt; FlameNode -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679126315"><span id="local-6989586621679126326"><span id="local-6989586621679126330"><span class="annot"><span class="annottext">Int -&gt; FlameNode -&gt; ShowS
+[FlameNode] -&gt; ShowS
+FlameNode -&gt; String
+(Int -&gt; FlameNode -&gt; ShowS)
+-&gt; (FlameNode -&gt; String)
+-&gt; ([FlameNode] -&gt; ShowS)
+-&gt; Show FlameNode
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; FlameNode -&gt; ShowS
+showsPrec :: Int -&gt; FlameNode -&gt; ShowS
+$cshow :: FlameNode -&gt; String
+show :: FlameNode -&gt; String
+$cshowList :: [FlameNode] -&gt; ShowS
+showList :: [FlameNode] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-50"></span><span>
+</span><span id="line-51"></span><span class="hs-keyword">data</span><span> </span><span id="FlameOpts"><span class="annot"><a href="Granite.Flame.html#FlameOpts"><span class="hs-identifier hs-var">FlameOpts</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="FlameOpts"><span class="annot"><a href="Granite.Flame.html#FlameOpts"><span class="hs-identifier hs-var">FlameOpts</span></a></span></span><span>
+</span><span id="line-52"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="foWidth"><span class="annot"><span class="annottext">FlameOpts -&gt; Double
+</span><a href="Granite.Flame.html#foWidth"><span class="hs-identifier hs-var hs-var">foWidth</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-53"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Total SVG width in px.</span></span><span>
+</span><span id="line-54"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="foRowH"><span class="annot"><span class="annottext">FlameOpts -&gt; Double
+</span><a href="Granite.Flame.html#foRowH"><span class="hs-identifier hs-var hs-var">foRowH</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-55"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Height of one depth row in px.</span></span><span>
+</span><span id="line-56"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="foMaxDepth"><span class="annot"><span class="annottext">FlameOpts -&gt; Int
+</span><a href="Granite.Flame.html#foMaxDepth"><span class="hs-identifier hs-var hs-var">foMaxDepth</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-57"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Deepest depth drawn (root is depth 0).</span></span><span>
+</span><span id="line-58"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="foTitle"><span class="annot"><span class="annottext">FlameOpts -&gt; Text
+</span><a href="Granite.Flame.html#foTitle"><span class="hs-identifier hs-var hs-var">foTitle</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Text</span></span><span>
+</span><span id="line-59"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Heading drawn above the chart.</span></span><span>
+</span><span id="line-60"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="foMinPx"><span class="annot"><span class="annottext">FlameOpts -&gt; Double
+</span><a href="Granite.Flame.html#foMinPx"><span class="hs-identifier hs-var hs-var">foMinPx</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-61"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Frames narrower than this (in px) are dropped.</span></span><span>
+</span><span id="line-62"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-63"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679126341"><span id="local-6989586621679126349"><span class="annot"><span class="annottext">FlameOpts -&gt; FlameOpts -&gt; Bool
+(FlameOpts -&gt; FlameOpts -&gt; Bool)
+-&gt; (FlameOpts -&gt; FlameOpts -&gt; Bool) -&gt; Eq FlameOpts
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: FlameOpts -&gt; FlameOpts -&gt; Bool
+== :: FlameOpts -&gt; FlameOpts -&gt; Bool
+$c/= :: FlameOpts -&gt; FlameOpts -&gt; Bool
+/= :: FlameOpts -&gt; FlameOpts -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679126353"><span id="local-6989586621679126362"><span id="local-6989586621679126366"><span class="annot"><span class="annottext">Int -&gt; FlameOpts -&gt; ShowS
+[FlameOpts] -&gt; ShowS
+FlameOpts -&gt; String
+(Int -&gt; FlameOpts -&gt; ShowS)
+-&gt; (FlameOpts -&gt; String)
+-&gt; ([FlameOpts] -&gt; ShowS)
+-&gt; Show FlameOpts
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; FlameOpts -&gt; ShowS
+showsPrec :: Int -&gt; FlameOpts -&gt; ShowS
+$cshow :: FlameOpts -&gt; String
+show :: FlameOpts -&gt; String
+$cshowList :: [FlameOpts] -&gt; ShowS
+showList :: [FlameOpts] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-64"></span><span>
+</span><span id="line-65"></span><span class="annot"><a href="Granite.Flame.html#defFlameOpts"><span class="hs-identifier hs-type">defFlameOpts</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Flame.html#FlameOpts"><span class="hs-identifier hs-type">FlameOpts</span></a></span><span>
+</span><span id="line-66"></span><span id="defFlameOpts"><span class="annot"><span class="annottext">defFlameOpts :: FlameOpts
+</span><a href="Granite.Flame.html#defFlameOpts"><span class="hs-identifier hs-var hs-var">defFlameOpts</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-67"></span><span>    </span><span class="annot"><a href="Granite.Flame.html#FlameOpts"><span class="hs-identifier hs-type">FlameOpts</span></a></span><span>
+</span><span id="line-68"></span><span>        </span><span class="hs-special">{</span><span> </span><span class="annot"><span class="annottext">foWidth :: Double
+</span><a href="Granite.Flame.html#foWidth"><span class="hs-identifier hs-var">foWidth</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1200</span></span><span>
+</span><span id="line-69"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">foRowH :: Double
+</span><a href="Granite.Flame.html#foRowH"><span class="hs-identifier hs-var">foRowH</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">18</span></span><span>
+</span><span id="line-70"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">foMaxDepth :: Int
+</span><a href="Granite.Flame.html#foMaxDepth"><span class="hs-identifier hs-var">foMaxDepth</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">24</span></span><span>
+</span><span id="line-71"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">foTitle :: Text
+</span><a href="Granite.Flame.html#foTitle"><span class="hs-identifier hs-var">foTitle</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;Differential flame graph&quot;</span></span><span>
+</span><span id="line-72"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">foMinPx :: Double
+</span><a href="Granite.Flame.html#foMinPx"><span class="hs-identifier hs-var">foMinPx</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1.5</span></span><span>
+</span><span id="line-73"></span><span>        </span><span class="hs-special">}</span><span>
+</span><span id="line-74"></span><span>
+</span><span id="line-75"></span><span class="annot"><a href="Granite.Flame.html#flameRed"><span class="hs-identifier hs-type">flameRed</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Color.html#Color"><span class="hs-identifier hs-type">Color</span></a></span><span>
+</span><span id="line-76"></span><span id="flameRed"><span class="annot"><span class="annottext">flameRed :: Color
+</span><a href="Granite.Flame.html#flameRed"><span class="hs-identifier hs-var hs-var">flameRed</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8 -&gt; Color
+</span><a href="Granite.Color.html#Color"><span class="hs-identifier hs-var">Color</span></a></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">206</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">80</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">80</span></span><span>
+</span><span id="line-77"></span><span>
+</span><span id="line-78"></span><span class="annot"><a href="Granite.Flame.html#flameBlue"><span class="hs-identifier hs-type">flameBlue</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Color.html#Color"><span class="hs-identifier hs-type">Color</span></a></span><span>
+</span><span id="line-79"></span><span id="flameBlue"><span class="annot"><span class="annottext">flameBlue :: Color
+</span><a href="Granite.Flame.html#flameBlue"><span class="hs-identifier hs-var hs-var">flameBlue</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8 -&gt; Color
+</span><a href="Granite.Color.html#Color"><span class="hs-identifier hs-var">Color</span></a></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">80</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">100</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">206</span></span><span>
+</span><span id="line-80"></span><span>
+</span><span id="line-81"></span><span class="annot"><span class="hs-comment">-- | The churn (rendered width unit) of a frame: its red + blue magnitude.</span></span><span>
+</span><span id="line-82"></span><span class="annot"><a href="Granite.Flame.html#churn"><span class="hs-identifier hs-type">churn</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Flame.html#FlameNode"><span class="hs-identifier hs-type">FlameNode</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-83"></span><span id="churn"><span class="annot"><span class="annottext">churn :: FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#churn"><span class="hs-identifier hs-var hs-var">churn</span></a></span></span><span> </span><span id="local-6989586621679126372"><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126372"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#fnPos"><span class="hs-identifier hs-var">fnPos</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126372"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#fnNeg"><span class="hs-identifier hs-var">fnNeg</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126372"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-84"></span><span>
+</span><span id="line-85"></span><span class="annot"><span class="hs-comment">{- | Render a differential flame graph as a full standalone @\&lt;svg\&gt;@ document.
+Rows go top&#8594;down by depth; a frame's width is proportional to its churn over the
+root churn; children are laid left&#8594;right sorted by descending churn; frames
+narrower than 'foMinPx' are dropped and recursion stops past 'foMaxDepth'.
+-}</span></span><span>
+</span><span id="line-90"></span><span class="annot"><a href="Granite.Flame.html#flameDiff"><span class="hs-identifier hs-type">flameDiff</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Flame.html#FlameNode"><span class="hs-identifier hs-type">FlameNode</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Flame.html#FlameOpts"><span class="hs-identifier hs-type">FlameOpts</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Text</span></span><span>
+</span><span id="line-91"></span><span id="flameDiff"><span class="annot"><span class="annottext">flameDiff :: FlameNode -&gt; FlameOpts -&gt; Text
+</span><a href="Granite.Flame.html#flameDiff"><span class="hs-identifier hs-var hs-var">flameDiff</span></a></span></span><span> </span><span id="local-6989586621679126374"><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126374"><span class="hs-identifier hs-var">root</span></a></span></span><span> </span><span id="local-6989586621679126375"><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126375"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-92"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679126378"><span class="annot"><span class="annottext">titleH :: Double
+</span><a href="#local-6989586621679126378"><span class="hs-identifier hs-var hs-var">titleH</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Bool
+</span><span class="hs-identifier hs-var">T.null</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameOpts -&gt; Text
+</span><a href="Granite.Flame.html#foTitle"><span class="hs-identifier hs-var">foTitle</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126375"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">24</span></span><span>
+</span><span id="line-93"></span><span>        </span><span id="local-6989586621679126380"><span class="annot"><span class="annottext">body :: Text
+</span><a href="#local-6989586621679126380"><span class="hs-identifier hs-var hs-var">body</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">FlameOpts -&gt; FlameNode -&gt; Int -&gt; Double -&gt; Double -&gt; Double -&gt; Text
+</span><a href="Granite.Flame.html#layout"><span class="hs-identifier hs-var">layout</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126375"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126374"><span class="hs-identifier hs-var">root</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameOpts -&gt; Double
+</span><a href="Granite.Flame.html#foWidth"><span class="hs-identifier hs-var">foWidth</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126375"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126378"><span class="hs-identifier hs-var">titleH</span></a></span><span>
+</span><span id="line-94"></span><span>        </span><span id="local-6989586621679126382"><span class="annot"><span class="annottext">depthUsed :: Int
+</span><a href="#local-6989586621679126382"><span class="hs-identifier hs-var hs-var">depthUsed</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">FlameOpts -&gt; FlameNode -&gt; Int -&gt; Double -&gt; Int
+</span><a href="Granite.Flame.html#maxDepthDrawn"><span class="hs-identifier hs-var">maxDepthDrawn</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126375"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126374"><span class="hs-identifier hs-var">root</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameOpts -&gt; Double
+</span><a href="Granite.Flame.html#foWidth"><span class="hs-identifier hs-var">foWidth</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126375"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-95"></span><span>        </span><span id="local-6989586621679126393"><span class="annot"><span class="annottext">svgH :: Double
+</span><a href="#local-6989586621679126393"><span class="hs-identifier hs-var hs-var">svgH</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126378"><span class="hs-identifier hs-var">titleH</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126382"><span class="hs-identifier hs-var">depthUsed</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">FlameOpts -&gt; Double
+</span><a href="Granite.Flame.html#foRowH"><span class="hs-identifier hs-var">foRowH</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126375"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">4</span></span><span>
+</span><span id="line-96"></span><span>        </span><span id="local-6989586621679126414"><span class="annot"><span class="annottext">heading :: Text
+</span><a href="#local-6989586621679126414"><span class="hs-identifier hs-var hs-var">heading</span></a></span></span><span>
+</span><span id="line-97"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Bool
+</span><span class="hs-identifier hs-var">T.null</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameOpts -&gt; Text
+</span><a href="Granite.Flame.html#foTitle"><span class="hs-identifier hs-var">foTitle</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126375"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&quot;</span></span><span>
+</span><span id="line-98"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-99"></span><span>                </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&lt;text&quot;</span></span><span>
+</span><span id="line-100"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;x&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">8</span></span><span class="hs-special">)</span><span>
+</span><span id="line-101"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;y&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">16</span></span><span class="hs-special">)</span><span>
+</span><span id="line-102"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;font-size&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">13</span></span><span class="hs-special">)</span><span>
+</span><span id="line-103"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;font-weight&quot;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;600&quot;</span></span><span>
+</span><span id="line-104"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;fill&quot;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;#222&quot;</span></span><span>
+</span><span id="line-105"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&gt;&quot;</span></span><span>
+</span><span id="line-106"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text
+</span><a href="Granite.Internal.Util.html#escXml"><span class="hs-identifier hs-var">escXml</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameOpts -&gt; Text
+</span><a href="Granite.Flame.html#foTitle"><span class="hs-identifier hs-var">foTitle</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126375"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-107"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&lt;/text&gt;\n&quot;</span></span><span>
+</span><span id="line-108"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#svgDoc"><span class="hs-identifier hs-var">svgDoc</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameOpts -&gt; Double
+</span><a href="Granite.Flame.html#foWidth"><span class="hs-identifier hs-var">foWidth</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126375"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126393"><span class="hs-identifier hs-var">svgH</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679126414"><span class="hs-identifier hs-var">heading</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679126380"><span class="hs-identifier hs-var">body</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-109"></span><span>
+</span><span id="line-110"></span><span class="annot"><span class="hs-comment">{- | Children paired with their pixel width given the parent's width @w@,
+left&#8594;right in draw order (descending churn). Shared by 'layout' and
+'maxDepthDrawn' so the height estimate uses the same widths that are drawn.
+-}</span></span><span>
+</span><span id="line-114"></span><span class="annot"><a href="Granite.Flame.html#childWidths"><span class="hs-identifier hs-type">childWidths</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Flame.html#FlameNode"><span class="hs-identifier hs-type">FlameNode</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><a href="Granite.Flame.html#FlameNode"><span class="hs-identifier hs-type">FlameNode</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span class="hs-special">]</span><span>
+</span><span id="line-115"></span><span id="childWidths"><span class="annot"><span class="annottext">childWidths :: FlameNode -&gt; Double -&gt; [(FlameNode, Double)]
+</span><a href="Granite.Flame.html#childWidths"><span class="hs-identifier hs-var hs-var">childWidths</span></a></span></span><span> </span><span id="local-6989586621679126416"><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126416"><span class="hs-identifier hs-var">node</span></a></span></span><span> </span><span id="local-6989586621679126417"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126417"><span class="hs-identifier hs-var">w</span></a></span></span><span>
+</span><span id="line-116"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126418"><span class="hs-identifier hs-var">total</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-117"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-118"></span><span>        </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126420"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#churn"><span class="hs-identifier hs-var">churn</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126420"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126418"><span class="hs-identifier hs-var">total</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126417"><span class="hs-identifier hs-var">w</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679126420"><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126420"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">(FlameNode -&gt; Down Double) -&gt; [FlameNode] -&gt; [FlameNode]
+forall b a. Ord b =&gt; (a -&gt; b) -&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">sortOn</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Down Double
+forall a. a -&gt; Down a
+</span><span class="hs-identifier hs-var">Down</span></span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Down Double)
+-&gt; (FlameNode -&gt; Double) -&gt; FlameNode -&gt; Down Double
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#churn"><span class="hs-identifier hs-var">churn</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameNode -&gt; [FlameNode]
+</span><a href="Granite.Flame.html#fnChildren"><span class="hs-identifier hs-var">fnChildren</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126416"><span class="hs-identifier hs-var">node</span></a></span><span class="hs-special">)</span><span class="hs-special">]</span><span>
+</span><span id="line-119"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-120"></span><span>    </span><span id="local-6989586621679126418"><span class="annot"><span class="annottext">total :: Double
+</span><a href="#local-6989586621679126418"><span class="hs-identifier hs-var hs-var">total</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#churn"><span class="hs-identifier hs-var">churn</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126416"><span class="hs-identifier hs-var">node</span></a></span><span>
+</span><span id="line-121"></span><span>
+</span><span id="line-122"></span><span class="annot"><span class="hs-comment">{- | The deepest depth that will actually be drawn, so the SVG height fits the
+visible frames rather than 'foMaxDepth'. Measures child widths against the
+parent's narrowed width (via 'childWidths'), matching 'layout'.
+-}</span></span><span>
+</span><span id="line-126"></span><span class="annot"><a href="Granite.Flame.html#maxDepthDrawn"><span class="hs-identifier hs-type">maxDepthDrawn</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Flame.html#FlameOpts"><span class="hs-identifier hs-type">FlameOpts</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Flame.html#FlameNode"><span class="hs-identifier hs-type">FlameNode</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-127"></span><span id="maxDepthDrawn"><span class="annot"><span class="annottext">maxDepthDrawn :: FlameOpts -&gt; FlameNode -&gt; Int -&gt; Double -&gt; Int
+</span><a href="Granite.Flame.html#maxDepthDrawn"><span class="hs-identifier hs-var hs-var">maxDepthDrawn</span></a></span></span><span> </span><span id="local-6989586621679126424"><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126424"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span id="local-6989586621679126425"><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126425"><span class="hs-identifier hs-var">node</span></a></span></span><span> </span><span id="local-6989586621679126426"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126426"><span class="hs-identifier hs-var">depth</span></a></span></span><span> </span><span id="local-6989586621679126427"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126427"><span class="hs-identifier hs-var">w</span></a></span></span><span>
+</span><span id="line-128"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126426"><span class="hs-identifier hs-var">depth</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">FlameOpts -&gt; Int
+</span><a href="Granite.Flame.html#foMaxDepth"><span class="hs-identifier hs-var">foMaxDepth</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126424"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126426"><span class="hs-identifier hs-var">depth</span></a></span><span>
+</span><span id="line-129"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">[(FlameNode, Double)]
+</span><a href="#local-6989586621679126428"><span class="hs-identifier hs-var">visible</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-130"></span><span>        </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126426"><span class="hs-identifier hs-var">depth</span></a></span><span>
+</span><span id="line-131"></span><span>        </span><span id="local-6989586621679126429"><span class="annot"><span class="annottext">[(FlameNode, Double)]
+</span><a href="#local-6989586621679126429"><span class="hs-identifier hs-var">kids</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Int
+forall a. Ord a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Ord a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">maximum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126426"><span class="hs-identifier hs-var">depth</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; [Int] -&gt; [Int]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">FlameOpts -&gt; FlameNode -&gt; Int -&gt; Double -&gt; Int
+</span><a href="Granite.Flame.html#maxDepthDrawn"><span class="hs-identifier hs-var">maxDepthDrawn</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126424"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126431"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126426"><span class="hs-identifier hs-var">depth</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126432"><span class="hs-identifier hs-var">kw</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679126431"><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126431"><span class="hs-identifier hs-var">k</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679126432"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126432"><span class="hs-identifier hs-var">kw</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(FlameNode, Double)]
+</span><a href="#local-6989586621679126429"><span class="hs-identifier hs-var">kids</span></a></span><span class="hs-special">]</span><span class="hs-special">)</span><span>
+</span><span id="line-132"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-133"></span><span>    </span><span id="local-6989586621679126428"><span class="annot"><span class="annottext">visible :: [(FlameNode, Double)]
+</span><a href="#local-6989586621679126428"><span class="hs-identifier hs-var hs-var">visible</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126434"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126435"><span class="hs-identifier hs-var">kw</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679126434"><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126434"><span class="hs-identifier hs-var">k</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679126435"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126435"><span class="hs-identifier hs-var">kw</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">FlameNode -&gt; Double -&gt; [(FlameNode, Double)]
+</span><a href="Granite.Flame.html#childWidths"><span class="hs-identifier hs-var">childWidths</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126425"><span class="hs-identifier hs-var">node</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126427"><span class="hs-identifier hs-var">w</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126435"><span class="hs-identifier hs-var">kw</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">FlameOpts -&gt; Double
+</span><a href="Granite.Flame.html#foMinPx"><span class="hs-identifier hs-var">foMinPx</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126424"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-134"></span><span>
+</span><span id="line-135"></span><span class="annot"><span class="hs-comment">{- | Emit a frame and its children. @x0@ is the frame's left edge in px, @w@ its
+width in px; children share the parent's width split by churn proportion.
+-}</span></span><span>
+</span><span id="line-138"></span><span class="annot"><a href="Granite.Flame.html#layout"><span class="hs-identifier hs-type">layout</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Flame.html#FlameOpts"><span class="hs-identifier hs-type">FlameOpts</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Flame.html#FlameNode"><span class="hs-identifier hs-type">FlameNode</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Text</span></span><span>
+</span><span id="line-139"></span><span id="layout"><span class="annot"><span class="annottext">layout :: FlameOpts -&gt; FlameNode -&gt; Int -&gt; Double -&gt; Double -&gt; Double -&gt; Text
+</span><a href="Granite.Flame.html#layout"><span class="hs-identifier hs-var hs-var">layout</span></a></span></span><span> </span><span id="local-6989586621679126436"><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126436"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span id="local-6989586621679126437"><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126437"><span class="hs-identifier hs-var">node</span></a></span></span><span> </span><span id="local-6989586621679126438"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126438"><span class="hs-identifier hs-var">depth</span></a></span></span><span> </span><span id="local-6989586621679126439"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126439"><span class="hs-identifier hs-var">x0</span></a></span></span><span> </span><span id="local-6989586621679126440"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126440"><span class="hs-identifier hs-var">w</span></a></span></span><span> </span><span id="local-6989586621679126441"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126441"><span class="hs-identifier hs-var">yOff</span></a></span></span><span>
+</span><span id="line-140"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126438"><span class="hs-identifier hs-var">depth</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">FlameOpts -&gt; Int
+</span><a href="Granite.Flame.html#foMaxDepth"><span class="hs-identifier hs-var">foMaxDepth</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126436"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&quot;</span></span><span>
+</span><span id="line-141"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126440"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">FlameOpts -&gt; Double
+</span><a href="Granite.Flame.html#foMinPx"><span class="hs-identifier hs-var">foMinPx</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126436"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&quot;</span></span><span>
+</span><span id="line-142"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679126444"><span class="hs-identifier hs-var">frame</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679126445"><span class="hs-identifier hs-var">childMarks</span></a></span><span>
+</span><span id="line-143"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-144"></span><span>    </span><span id="local-6989586621679126450"><span class="annot"><span class="annottext">y :: Double
+</span><a href="#local-6989586621679126450"><span class="hs-identifier hs-var hs-var">y</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126441"><span class="hs-identifier hs-var">yOff</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126438"><span class="hs-identifier hs-var">depth</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">FlameOpts -&gt; Double
+</span><a href="Granite.Flame.html#foRowH"><span class="hs-identifier hs-var">foRowH</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126436"><span class="hs-identifier hs-var">opts</span></a></span><span>
+</span><span id="line-145"></span><span>    </span><span id="local-6989586621679126444"><span class="annot"><span class="annottext">frame :: Text
+</span><a href="#local-6989586621679126444"><span class="hs-identifier hs-var hs-var">frame</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">FlameOpts -&gt; FlameNode -&gt; Double -&gt; Double -&gt; Double -&gt; Text
+</span><a href="Granite.Flame.html#drawFrame"><span class="hs-identifier hs-var">drawFrame</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126436"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126437"><span class="hs-identifier hs-var">node</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126439"><span class="hs-identifier hs-var">x0</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126450"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126440"><span class="hs-identifier hs-var">w</span></a></span><span>
+</span><span id="line-146"></span><span>    </span><span id="local-6989586621679126445"><span class="annot"><span class="annottext">childMarks :: Text
+</span><a href="#local-6989586621679126445"><span class="hs-identifier hs-var hs-var">childMarks</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; Text
+</span><span class="hs-identifier hs-var">T.concat</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; [(FlameNode, Double)] -&gt; [Text]
+</span><a href="#local-6989586621679126453"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126439"><span class="hs-identifier hs-var">x0</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameNode -&gt; Double -&gt; [(FlameNode, Double)]
+</span><a href="Granite.Flame.html#childWidths"><span class="hs-identifier hs-var">childWidths</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126437"><span class="hs-identifier hs-var">node</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126440"><span class="hs-identifier hs-var">w</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-147"></span><span>    </span><span id="local-6989586621679126453"><span class="annot"><span class="annottext">go :: Double -&gt; [(FlameNode, Double)] -&gt; [Text]
+</span><a href="#local-6989586621679126453"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-148"></span><span>    </span><span class="annot"><a href="#local-6989586621679126453"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679126457"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126457"><span class="hs-identifier hs-var">cx</span></a></span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span id="local-6989586621679126458"><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126458"><span class="hs-identifier hs-var">k</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679126459"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126459"><span class="hs-identifier hs-var">kw</span></a></span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-glyph hs-type">:</span></span><span> </span><span id="local-6989586621679126460"><span class="annot"><span class="annottext">[(FlameNode, Double)]
+</span><a href="#local-6989586621679126460"><span class="hs-identifier hs-var">ks</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-149"></span><span>        </span><span class="annot"><span class="annottext">FlameOpts -&gt; FlameNode -&gt; Int -&gt; Double -&gt; Double -&gt; Double -&gt; Text
+</span><a href="Granite.Flame.html#layout"><span class="hs-identifier hs-var">layout</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126436"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126458"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126438"><span class="hs-identifier hs-var">depth</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126457"><span class="hs-identifier hs-var">cx</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126459"><span class="hs-identifier hs-var">kw</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126441"><span class="hs-identifier hs-var">yOff</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; [Text] -&gt; [Text]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; [(FlameNode, Double)] -&gt; [Text]
+</span><a href="#local-6989586621679126453"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126457"><span class="hs-identifier hs-var">cx</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126459"><span class="hs-identifier hs-var">kw</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(FlameNode, Double)]
+</span><a href="#local-6989586621679126460"><span class="hs-identifier hs-var">ks</span></a></span><span>
+</span><span id="line-150"></span><span>
+</span><span id="line-151"></span><span class="annot"><span class="hs-comment">{- | One frame: a red rect (width &#8733; 'fnPos') then a blue rect (width &#8733; 'fnNeg')
+side by side, a thin white stroke, a clipped label when wide enough, and a
+@\&lt;title\&gt;@ tooltip carrying the full label plus the pos\/neg in MB.
+-}</span></span><span>
+</span><span id="line-155"></span><span class="annot"><a href="Granite.Flame.html#drawFrame"><span class="hs-identifier hs-type">drawFrame</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Granite.Flame.html#FlameOpts"><span class="hs-identifier hs-type">FlameOpts</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Flame.html#FlameNode"><span class="hs-identifier hs-type">FlameNode</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Text</span></span><span>
+</span><span id="line-156"></span><span id="drawFrame"><span class="annot"><span class="annottext">drawFrame :: FlameOpts -&gt; FlameNode -&gt; Double -&gt; Double -&gt; Double -&gt; Text
+</span><a href="Granite.Flame.html#drawFrame"><span class="hs-identifier hs-var hs-var">drawFrame</span></a></span></span><span> </span><span id="local-6989586621679126461"><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126461"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span id="local-6989586621679126462"><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126462"><span class="hs-identifier hs-var">node</span></a></span></span><span> </span><span id="local-6989586621679126463"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126463"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span id="local-6989586621679126464"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126464"><span class="hs-identifier hs-var">y</span></a></span></span><span> </span><span id="local-6989586621679126465"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126465"><span class="hs-identifier hs-var">w</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-157"></span><span>    </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&lt;g&gt;&quot;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679126466"><span class="hs-identifier hs-var">tooltip</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679126467"><span class="hs-identifier hs-var">redRect</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679126468"><span class="hs-identifier hs-var">blueRect</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679126469"><span class="hs-keyword hs-var">label</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&lt;/g&gt;\n&quot;</span></span><span>
+</span><span id="line-158"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-159"></span><span>    </span><span id="local-6989586621679126472"><span class="annot"><span class="annottext">h :: Double
+</span><a href="#local-6989586621679126472"><span class="hs-identifier hs-var hs-var">h</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">FlameOpts -&gt; Double
+</span><a href="Granite.Flame.html#foRowH"><span class="hs-identifier hs-var">foRowH</span></a></span><span> </span><span class="annot"><span class="annottext">FlameOpts
+</span><a href="#local-6989586621679126461"><span class="hs-identifier hs-var">opts</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-160"></span><span>    </span><span id="local-6989586621679126473"><span class="annot"><span class="annottext">total :: Double
+</span><a href="#local-6989586621679126473"><span class="hs-identifier hs-var hs-var">total</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#churn"><span class="hs-identifier hs-var">churn</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126462"><span class="hs-identifier hs-var">node</span></a></span><span>
+</span><span id="line-161"></span><span>    </span><span id="local-6989586621679126479"><span class="annot"><span class="annottext">posW :: Double
+</span><a href="#local-6989586621679126479"><span class="hs-identifier hs-var hs-var">posW</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126473"><span class="hs-identifier hs-var">total</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#fnPos"><span class="hs-identifier hs-var">fnPos</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126462"><span class="hs-identifier hs-var">node</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126473"><span class="hs-identifier hs-var">total</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126465"><span class="hs-identifier hs-var">w</span></a></span><span>
+</span><span id="line-162"></span><span>    </span><span id="local-6989586621679126481"><span class="annot"><span class="annottext">negW :: Double
+</span><a href="#local-6989586621679126481"><span class="hs-identifier hs-var hs-var">negW</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126465"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126479"><span class="hs-identifier hs-var">posW</span></a></span><span>
+</span><span id="line-163"></span><span>    </span><span id="local-6989586621679126467"><span class="annot"><span class="annottext">redRect :: Text
+</span><a href="#local-6989586621679126467"><span class="hs-identifier hs-var hs-var">redRect</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double -&gt; Double -&gt; Color -&gt; Text
+</span><a href="Granite.Flame.html#rectAt"><span class="hs-identifier hs-var">rectAt</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126463"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126464"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126479"><span class="hs-identifier hs-var">posW</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126472"><span class="hs-identifier hs-var">h</span></a></span><span> </span><span class="annot"><span class="annottext">Color
+</span><a href="Granite.Flame.html#flameRed"><span class="hs-identifier hs-var">flameRed</span></a></span><span>
+</span><span id="line-164"></span><span>    </span><span id="local-6989586621679126468"><span class="annot"><span class="annottext">blueRect :: Text
+</span><a href="#local-6989586621679126468"><span class="hs-identifier hs-var hs-var">blueRect</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double -&gt; Double -&gt; Color -&gt; Text
+</span><a href="Granite.Flame.html#rectAt"><span class="hs-identifier hs-var">rectAt</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126463"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126479"><span class="hs-identifier hs-var">posW</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126464"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126481"><span class="hs-identifier hs-var">negW</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126472"><span class="hs-identifier hs-var">h</span></a></span><span> </span><span class="annot"><span class="annottext">Color
+</span><a href="Granite.Flame.html#flameBlue"><span class="hs-identifier hs-var">flameBlue</span></a></span><span>
+</span><span id="line-165"></span><span>    </span><span id="local-6989586621679126466"><span class="annot"><span class="annottext">tooltip :: Text
+</span><a href="#local-6989586621679126466"><span class="hs-identifier hs-var hs-var">tooltip</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&lt;title&gt;&quot;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text
+</span><a href="Granite.Internal.Util.html#escXml"><span class="hs-identifier hs-var">escXml</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679126488"><span class="hs-identifier hs-var">titleTxt</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&lt;/title&gt;&quot;</span></span><span>
+</span><span id="line-166"></span><span>    </span><span id="local-6989586621679126488"><span class="annot"><span class="annottext">titleTxt :: Text
+</span><a href="#local-6989586621679126488"><span class="hs-identifier hs-var hs-var">titleTxt</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-167"></span><span>        </span><span class="annot"><span class="annottext">FlameNode -&gt; Text
+</span><a href="Granite.Flame.html#fnLabel"><span class="hs-identifier hs-var">fnLabel</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126462"><span class="hs-identifier hs-var">node</span></a></span><span>
+</span><span id="line-168"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot; (+&quot;</span></span><span>
+</span><span id="line-169"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Flame.html#mb"><span class="hs-identifier hs-var">mb</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#fnPos"><span class="hs-identifier hs-var">fnPos</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126462"><span class="hs-identifier hs-var">node</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-170"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot; / -&quot;</span></span><span>
+</span><span id="line-171"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Flame.html#mb"><span class="hs-identifier hs-var">mb</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameNode -&gt; Double
+</span><a href="Granite.Flame.html#fnNeg"><span class="hs-identifier hs-var">fnNeg</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126462"><span class="hs-identifier hs-var">node</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-172"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;)&quot;</span></span><span>
+</span><span id="line-173"></span><span>    </span><span id="local-6989586621679126469"><span class="annot"><span class="annottext">label :: Text
+</span><a href="#local-6989586621679126469"><span class="hs-keyword hs-var hs-var">label</span></a></span></span><span>
+</span><span id="line-174"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126465"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">24</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&quot;</span></span><span>
+</span><span id="line-175"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-176"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679126523"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679126523"><span class="hs-identifier hs-var">txt</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Maybe Text
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Text -&gt; (Text, Maybe Text)
+</span><a href="Granite.Internal.Util.html#truncatePx"><span class="hs-identifier hs-var">truncatePx</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">11</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126465"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">6</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FlameNode -&gt; Text
+</span><a href="Granite.Flame.html#fnLabel"><span class="hs-identifier hs-var">fnLabel</span></a></span><span> </span><span class="annot"><span class="annottext">FlameNode
+</span><a href="#local-6989586621679126462"><span class="hs-identifier hs-var">node</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-177"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&lt;text&quot;</span></span><span>
+</span><span id="line-178"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;x&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126463"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">3</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-179"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;y&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126464"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126472"><span class="hs-identifier hs-var">h</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">4</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-180"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;font-size&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">11</span></span><span class="hs-special">)</span><span>
+</span><span id="line-181"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;fill&quot;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;#fff&quot;</span></span><span>
+</span><span id="line-182"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&gt;&quot;</span></span><span>
+</span><span id="line-183"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text
+</span><a href="Granite.Internal.Util.html#escXml"><span class="hs-identifier hs-var">escXml</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679126523"><span class="hs-identifier hs-var">txt</span></a></span><span>
+</span><span id="line-184"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&lt;/text&gt;\n&quot;</span></span><span>
+</span><span id="line-185"></span><span>
+</span><span id="line-186"></span><span class="annot"><a href="Granite.Flame.html#rectAt"><span class="hs-identifier hs-type">rectAt</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Granite.Color.html#Color"><span class="hs-identifier hs-type">Color</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Text</span></span><span>
+</span><span id="line-187"></span><span id="rectAt"><span class="annot"><span class="annottext">rectAt :: Double -&gt; Double -&gt; Double -&gt; Double -&gt; Color -&gt; Text
+</span><a href="Granite.Flame.html#rectAt"><span class="hs-identifier hs-var hs-var">rectAt</span></a></span></span><span> </span><span id="local-6989586621679126524"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126524"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span id="local-6989586621679126525"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126525"><span class="hs-identifier hs-var">y</span></a></span></span><span> </span><span id="local-6989586621679126526"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126526"><span class="hs-identifier hs-var">w</span></a></span></span><span> </span><span id="local-6989586621679126527"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126527"><span class="hs-identifier hs-var">h</span></a></span></span><span> </span><span id="local-6989586621679126528"><span class="annot"><span class="annottext">Color
+</span><a href="#local-6989586621679126528"><span class="hs-identifier hs-var">fill</span></a></span></span><span>
+</span><span id="line-188"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126526"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&quot;</span></span><span>
+</span><span id="line-189"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-190"></span><span>        </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&lt;rect&quot;</span></span><span>
+</span><span id="line-191"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;x&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126524"><span class="hs-identifier hs-var">x</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-192"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;y&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126525"><span class="hs-identifier hs-var">y</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-193"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;width&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126526"><span class="hs-identifier hs-var">w</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-194"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;height&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126527"><span class="hs-identifier hs-var">h</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-195"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;fill&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Color -&gt; Text
+</span><a href="Granite.Color.html#colorHex"><span class="hs-identifier hs-var">colorHex</span></a></span><span> </span><span class="annot"><span class="annottext">Color
+</span><a href="#local-6989586621679126528"><span class="hs-identifier hs-var">fill</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-196"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;stroke&quot;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;#ffffff&quot;</span></span><span>
+</span><span id="line-197"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+</span><a href="Granite.Render.Svg.html#attr"><span class="hs-identifier hs-var">attr</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;stroke-width&quot;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0.5</span></span><span class="hs-special">)</span><span>
+</span><span id="line-198"></span><span>            </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;/&gt;\n&quot;</span></span><span>
+</span><span id="line-199"></span><span>
+</span><span id="line-200"></span><span class="annot"><span class="hs-comment">-- | Format a byte magnitude as megabytes to one decimal place (e.g. @9.4MB@).</span></span><span>
+</span><span id="line-201"></span><span class="annot"><a href="Granite.Flame.html#mb"><span class="hs-identifier hs-type">mb</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Text</span></span><span>
+</span><span id="line-202"></span><span id="mb"><span class="annot"><span class="annottext">mb :: Double -&gt; Text
+</span><a href="Granite.Flame.html#mb"><span class="hs-identifier hs-var hs-var">mb</span></a></span></span><span> </span><span id="local-6989586621679126529"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126529"><span class="hs-identifier hs-var">bytes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Text
+</span><a href="Granite.Internal.Util.html#showD"><span class="hs-identifier hs-var">showD</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Double -&gt; Double
+</span><a href="Granite.Flame.html#roundTo"><span class="hs-identifier hs-var">roundTo</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126529"><span class="hs-identifier hs-var">bytes</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1e6</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Text
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;MB&quot;</span></span><span>
+</span><span id="line-203"></span><span>
+</span><span id="line-204"></span><span class="annot"><span class="hs-comment">-- | Round to @n@ decimal places.</span></span><span>
+</span><span id="line-205"></span><span class="annot"><a href="Granite.Flame.html#roundTo"><span class="hs-identifier hs-type">roundTo</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-206"></span><span id="roundTo"><span class="annot"><span class="annottext">roundTo :: Int -&gt; Double -&gt; Double
+</span><a href="Granite.Flame.html#roundTo"><span class="hs-identifier hs-var hs-var">roundTo</span></a></span></span><span> </span><span id="local-6989586621679126531"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126531"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679126532"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126532"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Integer -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Integer
+forall b. Integral b =&gt; Double -&gt; b
+forall a b. (RealFrac a, Integral b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">round</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126532"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126534"><span class="hs-identifier hs-var">f</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Integer</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679126534"><span class="hs-identifier hs-var">f</span></a></span><span>
+</span><span id="line-207"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-208"></span><span>    </span><span id="local-6989586621679126534"><span class="annot"><span class="annottext">f :: Double
+</span><a href="#local-6989586621679126534"><span class="hs-identifier hs-var hs-var">f</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">10</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Int -&gt; Double
+forall a b. (Num a, Integral b) =&gt; a -&gt; b -&gt; a
+</span><span class="hs-operator hs-var">^</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679126531"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-209"></span></pre></body></html>

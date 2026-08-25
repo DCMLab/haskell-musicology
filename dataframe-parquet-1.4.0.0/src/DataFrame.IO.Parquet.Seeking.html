@@ -1,0 +1,280 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="annot"><span class="hs-comment">{- | This module contains low-level utilities around file seeking.
+
+later this module can be renamed / moved to an internal module.
+-}</span></span><span>
+</span><span id="line-5"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html"><span class="hs-identifier">DataFrame.IO.Parquet.Seeking</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-6"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#SeekableHandle"><span class="hs-identifier">SeekableHandle</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#getSeekableHandle"><span class="hs-identifier">getSeekableHandle</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-7"></span><span>    </span><span class="annot"><span class="hs-identifier">SeekMode</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-8"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBufferedOrSeekable"><span class="hs-identifier">FileBufferedOrSeekable</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#ForceNonSeekable"><span class="hs-identifier">ForceNonSeekable</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#mkFileBufferedOrSeekable"><span class="hs-identifier">mkFileBufferedOrSeekable</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#mkSeekableHandle"><span class="hs-identifier">mkSeekableHandle</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#readLastBytes"><span class="hs-identifier">readLastBytes</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#withFileBufferedOrSeekable"><span class="hs-identifier">withFileBufferedOrSeekable</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#fSeek"><span class="hs-identifier">fSeek</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#fGet"><span class="hs-identifier">fGet</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-17"></span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad</span></span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.ByteString</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">BS</span></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.ByteString.Unsafe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">unsafeDrop</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">unsafeTake</span></span><span class="hs-special">)</span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.IORef</span></span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Int</span></span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">System.IO</span></span><span>
+</span><span id="line-24"></span><span>
+</span><span id="line-25"></span><span class="annot"><span class="hs-comment">{- | This handle carries a proof that it must be seekable.
+Note: Handle and SeekableHandle are not thread safe, should not be
+shared across threads, beaware when running parallel/concurrent code.
+
+Not seekable:
+  - stdin / stdout
+  - pipes / FIFOs
+
+But regular files are always seekable. Parquet fundamentally wants random
+access, a non-seekable source will not support effecient access without
+buffering the entire file.
+-}</span></span><span>
+</span><span id="line-37"></span><span class="hs-keyword">newtype</span><span> </span><span id="SeekableHandle"><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#SeekableHandle"><span class="hs-identifier hs-var">SeekableHandle</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="SeekableHandle"><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#SeekableHandle"><span class="hs-identifier hs-var">SeekableHandle</span></a></span></span><span> </span><span class="hs-special">{</span><span id="getSeekableHandle"><span class="annot"><span class="annottext">SeekableHandle -&gt; Handle
+</span><a href="DataFrame.IO.Parquet.Seeking.html#getSeekableHandle"><span class="hs-identifier hs-var hs-var">getSeekableHandle</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Handle</span></span><span class="hs-special">}</span><span>
+</span><span id="line-38"></span><span>
+</span><span id="line-39"></span><span class="annot"><span class="hs-comment">{- | If we truely want to support non-seekable files, we need to also consider the case
+to buffer the entire file in memory.
+
+Not thread safe, contains mutable reference (as Handle already is).
+
+If we need concurrent / parallel parsing or something, we need to read into ByteString
+first, not sharing the same handle.
+-}</span></span><span>
+</span><span id="line-47"></span><span class="hs-keyword">data</span><span> </span><span id="FileBufferedOrSeekable"><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBufferedOrSeekable"><span class="hs-identifier hs-var">FileBufferedOrSeekable</span></a></span></span><span>
+</span><span id="line-48"></span><span>    </span><span class="hs-glyph">=</span><span> </span><span id="FileBuffered"><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBuffered"><span class="hs-identifier hs-var">FileBuffered</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">IORef</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int64</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span>
+</span><span id="line-49"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="FileSeekable"><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileSeekable"><span class="hs-identifier hs-var">FileSeekable</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#SeekableHandle"><span class="hs-identifier hs-type">SeekableHandle</span></a></span><span>
+</span><span id="line-50"></span><span>
+</span><span id="line-51"></span><span class="annot"><span class="hs-comment">-- | Smart constructor for SeekableHandle</span></span><span>
+</span><span id="line-52"></span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#mkSeekableHandle"><span class="hs-identifier hs-type">mkSeekableHandle</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Handle</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#SeekableHandle"><span class="hs-identifier hs-type">SeekableHandle</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-53"></span><span id="mkSeekableHandle"><span class="annot"><span class="annottext">mkSeekableHandle :: Handle -&gt; IO (Maybe SeekableHandle)
+</span><a href="DataFrame.IO.Parquet.Seeking.html#mkSeekableHandle"><span class="hs-identifier hs-var hs-var">mkSeekableHandle</span></a></span></span><span> </span><span id="local-6989586621679144746"><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144746"><span class="hs-identifier hs-var">h</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-54"></span><span>    </span><span id="local-6989586621679144747"><span class="annot"><a href="#local-6989586621679144747"><span class="hs-identifier hs-var">seekable</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Handle -&gt; IO Bool
+</span><span class="hs-identifier hs-var">hIsSeekable</span></span><span> </span><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144746"><span class="hs-identifier hs-var">h</span></a></span><span>
+</span><span id="line-55"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="#local-6989586621679144747"><span class="hs-identifier hs-type">seekable</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#SeekableHandle"><span class="hs-identifier hs-type">SeekableHandle</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679144746"><span class="hs-identifier hs-type">h</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Nothing</span></span><span>
+</span><span id="line-56"></span><span>
+</span><span id="line-57"></span><span class="annot"><span class="hs-comment">-- | For testing only</span></span><span>
+</span><span id="line-58"></span><span class="hs-keyword">type</span><span> </span><span id="ForceNonSeekable"><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#ForceNonSeekable"><span class="hs-identifier hs-var">ForceNonSeekable</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-59"></span><span>
+</span><span id="line-60"></span><span class="annot"><span class="hs-comment">{- | Smart constructor for FileBufferedOrSeekable, tries to keep in the seekable case
+if possible.
+-}</span></span><span>
+</span><span id="line-63"></span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#mkFileBufferedOrSeekable"><span class="hs-identifier hs-type">mkFileBufferedOrSeekable</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-64"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#ForceNonSeekable"><span class="hs-identifier hs-type">ForceNonSeekable</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Handle</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBufferedOrSeekable"><span class="hs-identifier hs-type">FileBufferedOrSeekable</span></a></span><span>
+</span><span id="line-65"></span><span id="mkFileBufferedOrSeekable"><span class="annot"><span class="annottext">mkFileBufferedOrSeekable :: ForceNonSeekable -&gt; Handle -&gt; IO FileBufferedOrSeekable
+</span><a href="DataFrame.IO.Parquet.Seeking.html#mkFileBufferedOrSeekable"><span class="hs-identifier hs-var hs-var">mkFileBufferedOrSeekable</span></a></span></span><span> </span><span id="local-6989586621679144749"><span class="annot"><span class="annottext">ForceNonSeekable
+</span><a href="#local-6989586621679144749"><span class="hs-identifier hs-var">forceNonSeek</span></a></span></span><span> </span><span id="local-6989586621679144750"><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144750"><span class="hs-identifier hs-var">h</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-66"></span><span>    </span><span id="local-6989586621679144751"><span class="annot"><a href="#local-6989586621679144751"><span class="hs-identifier hs-var">seekable</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Handle -&gt; IO Bool
+</span><span class="hs-identifier hs-var">hIsSeekable</span></span><span> </span><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144750"><span class="hs-identifier hs-var">h</span></a></span><span>
+</span><span id="line-67"></span><span>    </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="hs-identifier hs-type">not</span></span><span> </span><span class="annot"><a href="#local-6989586621679144751"><span class="hs-identifier hs-type">seekable</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">||</span></span><span> </span><span class="annot"><a href="#local-6989586621679144749"><span class="hs-identifier hs-type">forceNonSeek</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">==</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">True</span></span><span>
+</span><span id="line-68"></span><span>        </span><span class="hs-keyword">then</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBuffered"><span class="hs-identifier hs-type">FileBuffered</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;$&gt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">newIORef</span></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;*&gt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.hGetContents</span></span><span> </span><span class="annot"><a href="#local-6989586621679144750"><span class="hs-identifier hs-type">h</span></a></span><span>
+</span><span id="line-69"></span><span>        </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileSeekable"><span class="hs-identifier hs-type">FileSeekable</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#SeekableHandle"><span class="hs-identifier hs-type">SeekableHandle</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679144750"><span class="hs-identifier hs-type">h</span></a></span><span>
+</span><span id="line-70"></span><span>
+</span><span id="line-71"></span><span class="annot"><span class="hs-comment">{- | With / bracket pattern for FileBufferedOrSeekable
+
+Warning: do not return the FileBufferedOrSeekable outside the scope of the action as
+it will be closed.
+-}</span></span><span>
+</span><span id="line-76"></span><span id="local-6989586621679144650"><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#withFileBufferedOrSeekable"><span class="hs-identifier hs-type">withFileBufferedOrSeekable</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-77"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#ForceNonSeekable"><span class="hs-identifier hs-type">ForceNonSeekable</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-78"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">FilePath</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-79"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">IOMode</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-80"></span><span>    </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBufferedOrSeekable"><span class="hs-identifier hs-type">FileBufferedOrSeekable</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="annot"><a href="#local-6989586621679144650"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-81"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="annot"><a href="#local-6989586621679144650"><span class="hs-identifier hs-type">a</span></a></span></span><span>
+</span><span id="line-82"></span><span id="withFileBufferedOrSeekable"><span class="annot"><span class="annottext">withFileBufferedOrSeekable :: forall a.
+ForceNonSeekable
+-&gt; FilePath -&gt; IOMode -&gt; (FileBufferedOrSeekable -&gt; IO a) -&gt; IO a
+</span><a href="DataFrame.IO.Parquet.Seeking.html#withFileBufferedOrSeekable"><span class="hs-identifier hs-var hs-var">withFileBufferedOrSeekable</span></a></span></span><span> </span><span id="local-6989586621679144758"><span class="annot"><span class="annottext">ForceNonSeekable
+</span><a href="#local-6989586621679144758"><span class="hs-identifier hs-var">forceNonSeek</span></a></span></span><span> </span><span id="local-6989586621679144759"><span class="annot"><span class="annottext">FilePath
+</span><a href="#local-6989586621679144759"><span class="hs-identifier hs-var">path</span></a></span></span><span> </span><span id="local-6989586621679144760"><span class="annot"><span class="annottext">IOMode
+</span><a href="#local-6989586621679144760"><span class="hs-identifier hs-var">ioMode</span></a></span></span><span> </span><span id="local-6989586621679144761"><span class="annot"><span class="annottext">FileBufferedOrSeekable -&gt; IO a
+</span><a href="#local-6989586621679144761"><span class="hs-identifier hs-var">action</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">FilePath -&gt; IOMode -&gt; (Handle -&gt; IO a) -&gt; IO a
+forall r. FilePath -&gt; IOMode -&gt; (Handle -&gt; IO r) -&gt; IO r
+</span><span class="hs-identifier hs-var">withFile</span></span><span> </span><span class="annot"><span class="annottext">FilePath
+</span><a href="#local-6989586621679144759"><span class="hs-identifier hs-var">path</span></a></span><span> </span><span class="annot"><span class="annottext">IOMode
+</span><a href="#local-6989586621679144760"><span class="hs-identifier hs-var">ioMode</span></a></span><span> </span><span class="annot"><span class="annottext">((Handle -&gt; IO a) -&gt; IO a) -&gt; (Handle -&gt; IO a) -&gt; IO a
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679144763"><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144763"><span class="hs-identifier hs-var">h</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-83"></span><span>    </span><span id="local-6989586621679144764"><span class="annot"><a href="#local-6989586621679144764"><span class="hs-identifier hs-var">fbos</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">ForceNonSeekable -&gt; Handle -&gt; IO FileBufferedOrSeekable
+</span><a href="DataFrame.IO.Parquet.Seeking.html#mkFileBufferedOrSeekable"><span class="hs-identifier hs-var">mkFileBufferedOrSeekable</span></a></span><span> </span><span class="annot"><span class="annottext">ForceNonSeekable
+</span><a href="#local-6989586621679144758"><span class="hs-identifier hs-var">forceNonSeek</span></a></span><span> </span><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144763"><span class="hs-identifier hs-var">h</span></a></span><span>
+</span><span id="line-84"></span><span>    </span><span class="annot"><a href="#local-6989586621679144761"><span class="hs-identifier hs-type">action</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679144764"><span class="hs-identifier hs-type">fbos</span></a></span><span>
+</span><span id="line-85"></span><span>
+</span><span id="line-86"></span><span class="annot"><span class="hs-comment">{- | Read the last @n@ bytes, useful for reading metadata without loading the
+entire file. Uses 'BS.hGet' (not @hGetContents@) so the handle stays open for
+the subsequent column-chunk reads.
+-}</span></span><span>
+</span><span id="line-90"></span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#readLastBytes"><span class="hs-identifier hs-type">readLastBytes</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Integer</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBufferedOrSeekable"><span class="hs-identifier hs-type">FileBufferedOrSeekable</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span>
+</span><span id="line-91"></span><span id="readLastBytes"><span class="annot"><span class="annottext">readLastBytes :: Integer -&gt; FileBufferedOrSeekable -&gt; IO ByteString
+</span><a href="DataFrame.IO.Parquet.Seeking.html#readLastBytes"><span class="hs-identifier hs-var hs-var">readLastBytes</span></a></span></span><span> </span><span id="local-6989586621679144766"><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144766"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileSeekable"><span class="hs-identifier hs-type">FileSeekable</span></a></span><span> </span><span id="local-6989586621679144767"><span class="annot"><span class="annottext">SeekableHandle
+</span><a href="#local-6989586621679144767"><span class="hs-identifier hs-var">sh</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-92"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679144768"><span class="annot"><span class="annottext">h :: Handle
+</span><a href="#local-6989586621679144768"><span class="hs-identifier hs-var hs-var hs-var">h</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">SeekableHandle -&gt; Handle
+</span><a href="DataFrame.IO.Parquet.Seeking.html#getSeekableHandle"><span class="hs-identifier hs-var">getSeekableHandle</span></a></span><span> </span><span class="annot"><span class="annottext">SeekableHandle
+</span><a href="#local-6989586621679144767"><span class="hs-identifier hs-var">sh</span></a></span><span>
+</span><span id="line-93"></span><span>    </span><span class="annot"><span class="annottext">Handle -&gt; SeekMode -&gt; Integer -&gt; IO ()
+</span><span class="hs-identifier hs-var">hSeek</span></span><span> </span><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144768"><span class="hs-identifier hs-var">h</span></a></span><span> </span><span class="annot"><span class="annottext">SeekMode
+</span><span class="hs-identifier hs-var">SeekFromEnd</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Integer -&gt; Integer
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">negate</span></span><span> </span><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144766"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-94"></span><span>    </span><span class="annot"><span class="annottext">Handle -&gt; Int -&gt; IO ByteString
+</span><span class="hs-identifier hs-var">BS.hGet</span></span><span> </span><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144768"><span class="hs-identifier hs-var">h</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Integer -&gt; Int
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144766"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-95"></span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#readLastBytes"><span class="hs-identifier hs-var">readLastBytes</span></a></span><span> </span><span id="local-6989586621679144771"><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144771"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBuffered"><span class="hs-identifier hs-type">FileBuffered</span></a></span><span> </span><span id="local-6989586621679144772"><span class="annot"><span class="annottext">IORef Int64
+</span><a href="#local-6989586621679144772"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679144773"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144773"><span class="hs-identifier hs-var">bs</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-96"></span><span>    </span><span class="annot"><span class="annottext">IORef Int64 -&gt; Int64 -&gt; IO ()
+forall a. IORef a -&gt; a -&gt; IO ()
+</span><span class="hs-identifier hs-var">writeIORef</span></span><span> </span><span class="annot"><span class="annottext">IORef Int64
+</span><a href="#local-6989586621679144772"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int64
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Int64) -&gt; Int -&gt; Int64
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144773"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-97"></span><span>    </span><span class="annot"><span class="annottext">Bool -&gt; IO () -&gt; IO ()
+forall (f :: * -&gt; *). Applicative f =&gt; Bool -&gt; f () -&gt; f ()
+</span><span class="hs-identifier hs-var">when</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144771"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Integer -&gt; Integer -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Integer
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144773"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(IO () -&gt; IO ()) -&gt; IO () -&gt; IO ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">FilePath -&gt; IO ()
+forall a. HasCallStack =&gt; FilePath -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">FilePath
+</span><span class="hs-string">&quot;lastBytes: n &gt; length bs&quot;</span></span><span>
+</span><span id="line-98"></span><span>    </span><span class="annot"><span class="annottext">ByteString -&gt; IO ByteString
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">(ByteString -&gt; IO ByteString) -&gt; ByteString -&gt; IO ByteString
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; ByteString -&gt; ByteString
+</span><span class="hs-identifier hs-var">BS.drop</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144773"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Integer -&gt; Int
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144771"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144773"><span class="hs-identifier hs-var">bs</span></a></span><span>
+</span><span id="line-99"></span><span>
+</span><span id="line-100"></span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#fSeek"><span class="hs-identifier hs-type">fSeek</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBufferedOrSeekable"><span class="hs-identifier hs-type">FileBufferedOrSeekable</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">SeekMode</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Integer</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-101"></span><span id="fSeek"><span class="annot"><span class="annottext">fSeek :: FileBufferedOrSeekable -&gt; SeekMode -&gt; Integer -&gt; IO ()
+</span><a href="DataFrame.IO.Parquet.Seeking.html#fSeek"><span class="hs-identifier hs-var hs-var">fSeek</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileSeekable"><span class="hs-identifier hs-type">FileSeekable</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#SeekableHandle"><span class="hs-identifier hs-type">SeekableHandle</span></a></span><span> </span><span id="local-6989586621679144780"><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144780"><span class="hs-identifier hs-var">h</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span id="local-6989586621679144781"><span class="annot"><span class="annottext">SeekMode
+</span><a href="#local-6989586621679144781"><span class="hs-identifier hs-var">seekMode</span></a></span></span><span> </span><span id="local-6989586621679144782"><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144782"><span class="hs-identifier hs-var">seekTo</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Handle -&gt; SeekMode -&gt; Integer -&gt; IO ()
+</span><span class="hs-identifier hs-var">hSeek</span></span><span> </span><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144780"><span class="hs-identifier hs-var">h</span></a></span><span> </span><span class="annot"><span class="annottext">SeekMode
+</span><a href="#local-6989586621679144781"><span class="hs-identifier hs-var">seekMode</span></a></span><span> </span><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144782"><span class="hs-identifier hs-var">seekTo</span></a></span><span>
+</span><span id="line-102"></span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#fSeek"><span class="hs-identifier hs-var">fSeek</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBuffered"><span class="hs-identifier hs-type">FileBuffered</span></a></span><span> </span><span id="local-6989586621679144783"><span class="annot"><span class="annottext">IORef Int64
+</span><a href="#local-6989586621679144783"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679144784"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144784"><span class="hs-identifier hs-var">_bs</span></a></span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">SeekMode
+</span><span class="hs-identifier hs-var">AbsoluteSeek</span></span><span> </span><span id="local-6989586621679144786"><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144786"><span class="hs-identifier hs-var">seekTo</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IORef Int64 -&gt; Int64 -&gt; IO ()
+forall a. IORef a -&gt; a -&gt; IO ()
+</span><span class="hs-identifier hs-var">writeIORef</span></span><span> </span><span class="annot"><span class="annottext">IORef Int64
+</span><a href="#local-6989586621679144783"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Integer -&gt; Int64
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144786"><span class="hs-identifier hs-var">seekTo</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-103"></span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#fSeek"><span class="hs-identifier hs-var">fSeek</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBuffered"><span class="hs-identifier hs-type">FileBuffered</span></a></span><span> </span><span id="local-6989586621679144787"><span class="annot"><span class="annottext">IORef Int64
+</span><a href="#local-6989586621679144787"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679144788"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144788"><span class="hs-identifier hs-var">_bs</span></a></span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">SeekMode
+</span><span class="hs-identifier hs-var">RelativeSeek</span></span><span> </span><span id="local-6989586621679144790"><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144790"><span class="hs-identifier hs-var">seekTo</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IORef Int64 -&gt; (Int64 -&gt; Int64) -&gt; IO ()
+forall a. IORef a -&gt; (a -&gt; a) -&gt; IO ()
+</span><span class="hs-identifier hs-var">modifyIORef'</span></span><span> </span><span class="annot"><span class="annottext">IORef Int64
+</span><a href="#local-6989586621679144787"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int64 -&gt; Int64 -&gt; Int64
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Integer -&gt; Int64
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144790"><span class="hs-identifier hs-var">seekTo</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-104"></span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#fSeek"><span class="hs-identifier hs-var">fSeek</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBuffered"><span class="hs-identifier hs-type">FileBuffered</span></a></span><span> </span><span id="local-6989586621679144793"><span class="annot"><span class="annottext">IORef Int64
+</span><a href="#local-6989586621679144793"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679144794"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144794"><span class="hs-identifier hs-var">bs</span></a></span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">SeekMode
+</span><span class="hs-identifier hs-var">SeekFromEnd</span></span><span> </span><span id="local-6989586621679144795"><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144795"><span class="hs-identifier hs-var">seekTo</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IORef Int64 -&gt; Int64 -&gt; IO ()
+forall a. IORef a -&gt; a -&gt; IO ()
+</span><span class="hs-identifier hs-var">writeIORef</span></span><span> </span><span class="annot"><span class="annottext">IORef Int64
+</span><a href="#local-6989586621679144793"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int64
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Int64) -&gt; Int -&gt; Int64
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144794"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Integer -&gt; Int
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Integer
+</span><a href="#local-6989586621679144795"><span class="hs-identifier hs-var">seekTo</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-105"></span><span>
+</span><span id="line-106"></span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#fGet"><span class="hs-identifier hs-type">fGet</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBufferedOrSeekable"><span class="hs-identifier hs-type">FileBufferedOrSeekable</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span>
+</span><span id="line-107"></span><span id="fGet"><span class="annot"><span class="annottext">fGet :: FileBufferedOrSeekable -&gt; Int -&gt; IO ByteString
+</span><a href="DataFrame.IO.Parquet.Seeking.html#fGet"><span class="hs-identifier hs-var hs-var">fGet</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileSeekable"><span class="hs-identifier hs-type">FileSeekable</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#SeekableHandle"><span class="hs-identifier hs-type">SeekableHandle</span></a></span><span> </span><span id="local-6989586621679144796"><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144796"><span class="hs-identifier hs-var">h</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span id="local-6989586621679144797"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144797"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Handle -&gt; Int -&gt; IO ByteString
+</span><span class="hs-identifier hs-var">BS.hGet</span></span><span> </span><span class="annot"><span class="annottext">Handle
+</span><a href="#local-6989586621679144796"><span class="hs-identifier hs-var">h</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144797"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-108"></span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#fGet"><span class="hs-identifier hs-var">fGet</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.Seeking.html#FileBuffered"><span class="hs-identifier hs-type">FileBuffered</span></a></span><span> </span><span id="local-6989586621679144798"><span class="annot"><span class="annottext">IORef Int64
+</span><a href="#local-6989586621679144798"><span class="hs-identifier hs-var">iRef</span></a></span></span><span> </span><span id="local-6989586621679144799"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679144799"><span class="hs-identifier hs-var">bs</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679144800"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144800"><span class="hs-identifier hs-var">n</span></a></span></span><span>
+</span><span id="line-109"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144800"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; IO ByteString
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><span class="hs-identifier hs-var">BS.empty</span></span><span>
+</span><span id="line-110"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679144800"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-111"></span><span>        </span><span id="local-6989586621679144802"><span class="annot"><a href="#local-6989586621679144802"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int64 -&gt; Int
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">(Int64 -&gt; Int) -&gt; IO Int64 -&gt; IO Int
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-operator hs-var">&lt;$&gt;</span></span><span> </span><span class="annot"><span class="annottext">IORef Int64 -&gt; IO Int64
+forall a. IORef a -&gt; IO a
+</span><span class="hs-identifier hs-var">readIORef</span></span><span> </span><span class="annot"><span class="annottext">IORef Int64
+</span><a href="#local-6989586621679144798"><span class="hs-identifier hs-var">iRef</span></a></span><span>
+</span><span id="line-112"></span><span>        </span><span class="hs-keyword">if</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">BS.length</span></span><span> </span><span class="annot"><a href="#local-6989586621679144799"><span class="hs-identifier hs-type">bs</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><a href="#local-6989586621679144802"><span class="hs-identifier hs-type">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;</span></span><span> </span><span class="annot"><a href="#local-6989586621679144800"><span class="hs-identifier hs-type">n</span></a></span><span>
+</span><span id="line-113"></span><span>            </span><span class="hs-keyword">then</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="#local-6989586621679144802"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;=</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.length</span></span><span> </span><span class="annot"><a href="#local-6989586621679144799"><span class="hs-identifier hs-type">bs</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">unsafeDrop</span></span><span> </span><span class="annot"><a href="#local-6989586621679144802"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679144799"><span class="hs-identifier hs-type">bs</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.empty</span></span><span>
+</span><span id="line-114"></span><span>            </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">.</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">unsafeTake</span></span><span> </span><span class="annot"><a href="#local-6989586621679144800"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">.</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">unsafeDrop</span></span><span> </span><span class="annot"><a href="#local-6989586621679144802"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><a href="#local-6989586621679144799"><span class="hs-identifier hs-type">bs</span></a></span><span>
+</span><span id="line-115"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">FilePath -&gt; IO ByteString
+forall a. HasCallStack =&gt; FilePath -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">FilePath
+</span><span class="hs-string">&quot;Can't read a negative number of bytes&quot;</span></span><span>
+</span><span id="line-116"></span></pre></body></html>

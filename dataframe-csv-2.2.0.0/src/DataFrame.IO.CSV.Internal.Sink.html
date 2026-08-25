@@ -1,0 +1,704 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span>
+</span><span id="line-3"></span><span class="annot"><span class="hs-comment">{- | Per-column sinks for the default CSV reader. Typed columns (explicit
+schema) parse straight from the input slice into the WS-C builders;
+inferred and EitherRead columns record unboxed @(start, end)@ offsets
+into the input buffer (plus a cold side map for quote-unescaped cells)
+for the inference pass (&quot;DataFrame.IO.CSV.Internal.Infer&quot;).
+-}</span></span><span>
+</span><span id="line-9"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html"><span class="hs-identifier">DataFrame.IO.CSV.Internal.Sink</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Env"><span class="hs-identifier">Env</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#MissingMode"><span class="hs-identifier">MissingMode</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Sink"><span class="hs-identifier">Sink</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SliceCol"><span class="hs-identifier">SliceCol</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier">Cells</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#cellAt"><span class="hs-identifier">cellAt</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier">withCell</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#newSliceCol"><span class="hs-identifier">newSliceCol</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#feedSink"><span class="hs-identifier">feedSink</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-19"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#nullSink"><span class="hs-identifier">nullSink</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-20"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#freezeCells"><span class="hs-identifier">freezeCells</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-21"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#sliceBS"><span class="hs-identifier">sliceBS</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-22"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-23"></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.ByteString</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">BS</span></span><span>
+</span><span id="line-25"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.ByteString.Unsafe</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">BSU</span></span><span>
+</span><span id="line-26"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.IntMap.Strict</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">IM</span></span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text.Encoding</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">TE</span></span><span>
+</span><span id="line-29"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-30"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VUM</span></span><span>
+</span><span id="line-31"></span><span>
+</span><span id="line-32"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.ST</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">RealWorld</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">stToIO</span></span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.IORef</span></span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Word</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Word8</span></span><span class="hs-special">)</span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Scanner.html"><span class="hs-identifier">DataFrame.IO.CSV.Internal.Scanner</span></a></span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.ColumnBuilder</span></span><span>
+</span><span id="line-37"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Parsing.Fast</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-38"></span><span>    </span><span class="annot"><span class="hs-identifier">isMissingFieldSlice</span></span><span class="hs-special">,</span><span>
+</span><span id="line-39"></span><span>    </span><span class="annot"><span class="hs-identifier">parseDoubleFieldSlice</span></span><span class="hs-special">,</span><span>
+</span><span id="line-40"></span><span>    </span><span class="annot"><span class="hs-identifier">parseIntFieldSlice</span></span><span class="hs-special">,</span><span>
+</span><span id="line-41"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-42"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Foreign.Ptr</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Ptr</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">castPtr</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">plusPtr</span></span><span class="hs-special">)</span><span>
+</span><span id="line-43"></span><span>
+</span><span id="line-44"></span><span class="annot"><span class="hs-comment">{- | How missing tokens are detected (audit D2: canonical list goes
+through the WS-B memcmp fast path; custom lists decode and compare).
+-}</span></span><span>
+</span><span id="line-47"></span><span class="hs-keyword">data</span><span> </span><span id="MissingMode"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#MissingMode"><span class="hs-identifier hs-var">MissingMode</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="MissNone"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#MissNone"><span class="hs-identifier hs-var">MissNone</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="MissCanonical"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#MissCanonical"><span class="hs-identifier hs-var">MissCanonical</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="MissCustom"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#MissCustom"><span class="hs-identifier hs-var">MissCustom</span></a></span></span><span>
+</span><span id="line-48"></span><span>
+</span><span id="line-49"></span><span class="annot"><span class="hs-comment">-- | Read-time environment shared by every sink.</span></span><span>
+</span><span id="line-50"></span><span class="hs-keyword">data</span><span> </span><span id="Env"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Env"><span class="hs-identifier hs-var">Env</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="Env"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Env"><span class="hs-identifier hs-var">Env</span></a></span></span><span>
+</span><span id="line-51"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="envBS"><span class="annot"><span class="annottext">Env -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envBS"><span class="hs-identifier hs-var hs-var">envBS</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span>
+</span><span id="line-52"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Whole input (BOM-stripped when the caller stripped it).</span></span><span>
+</span><span id="line-53"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="envPtr"><span class="annot"><span class="annottext">Env -&gt; Ptr Word8
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envPtr"><span class="hs-identifier hs-var hs-var">envPtr</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Ptr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span class="hs-special">)</span><span>
+</span><span id="line-54"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Base pointer of 'envBS' (valid for the whole decode).</span></span><span>
+</span><span id="line-55"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="envMode"><span class="annot"><span class="annottext">Env -&gt; MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envMode"><span class="hs-identifier hs-var hs-var">envMode</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#MissingMode"><span class="hs-identifier hs-type">MissingMode</span></a></span><span>
+</span><span id="line-56"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="envTexts"><span class="annot"><span class="annottext">Env -&gt; [Text]
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envTexts"><span class="hs-identifier hs-var hs-var">envTexts</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">]</span><span>
+</span><span id="line-57"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ The effective missing-indicator list ('Data.Text' level).</span></span><span>
+</span><span id="line-58"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-59"></span><span>
+</span><span id="line-60"></span><span class="hs-keyword">data</span><span> </span><span id="Sink"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Sink"><span class="hs-identifier hs-var">Sink</span></a></span></span><span>
+</span><span id="line-61"></span><span>    </span><span class="hs-glyph">=</span><span> </span><span id="SinkInt"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkInt"><span class="hs-identifier hs-var">SinkInt</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">IntBuilder</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">RealWorld</span></span><span class="hs-special">)</span><span>
+</span><span id="line-62"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="SinkDouble"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkDouble"><span class="hs-identifier hs-var">SinkDouble</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">DoubleBuilder</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">RealWorld</span></span><span class="hs-special">)</span><span>
+</span><span id="line-63"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="SinkText"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkText"><span class="hs-identifier hs-var">SinkText</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">TextBuilder</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">RealWorld</span></span><span class="hs-special">)</span><span>
+</span><span id="line-64"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="SinkBS"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkBS"><span class="hs-identifier hs-var">SinkBS</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SliceCol"><span class="hs-identifier hs-type">SliceCol</span></a></span><span>
+</span><span id="line-65"></span><span>
+</span><span id="line-66"></span><span class="annot"><span class="hs-comment">{- | Growable cell store for inferred columns: per cell a @(start, end)@
+offset pair into the input (already Char8-stripped) and a 0\/1 validity
+byte. Quote-unescaped cells (cold) live in an 'IM.IntMap' keyed by row;
+their offset pair is @(-1, row)@.
+-}</span></span><span>
+</span><span id="line-71"></span><span class="hs-keyword">data</span><span> </span><span id="SliceCol"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SliceCol"><span class="hs-identifier hs-var">SliceCol</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="SliceCol"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SliceCol"><span class="hs-identifier hs-var">SliceCol</span></a></span></span><span>
+</span><span id="line-72"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="scOffs"><span class="annot"><span class="annottext">SliceCol -&gt; IORef (IOVector Int)
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#scOffs"><span class="hs-identifier hs-var hs-var">scOffs</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">IORef</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VUM.IOVector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-73"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="scValid"><span class="annot"><span class="annottext">SliceCol -&gt; IORef (IOVector Word8)
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#scValid"><span class="hs-identifier hs-var hs-var">scValid</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">IORef</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VUM.IOVector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-74"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="scEsc"><span class="annot"><span class="annottext">SliceCol -&gt; IORef (IntMap ByteString)
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#scEsc"><span class="hs-identifier hs-var hs-var">scEsc</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">IORef</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">IM.IntMap</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-75"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-76"></span><span>
+</span><span id="line-77"></span><span class="annot"><span class="hs-comment">-- | Frozen 'SliceCol' plus the buffer it points into.</span></span><span>
+</span><span id="line-78"></span><span class="hs-keyword">data</span><span> </span><span id="Cells"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-var">Cells</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="Cells"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-var">Cells</span></a></span></span><span>
+</span><span id="line-79"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="cBS"><span class="annot"><span class="annottext">Cells -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cBS"><span class="hs-identifier hs-var hs-var">cBS</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span>
+</span><span id="line-80"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="cOffs"><span class="annot"><span class="annottext">Cells -&gt; Vector Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cOffs"><span class="hs-identifier hs-var hs-var">cOffs</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-81"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="cEsc"><span class="annot"><span class="annottext">Cells -&gt; IntMap ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cEsc"><span class="hs-identifier hs-var hs-var">cEsc</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">IM.IntMap</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span class="hs-special">)</span><span>
+</span><span id="line-82"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="cValid"><span class="annot"><span class="annottext">Cells -&gt; Vector Word8
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cValid"><span class="hs-identifier hs-var hs-var">cValid</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span class="hs-special">)</span><span>
+</span><span id="line-83"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="cLen"><span class="annot"><span class="annottext">Cells -&gt; Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cLen"><span class="hs-identifier hs-var hs-var">cLen</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-84"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-85"></span><span>
+</span><span id="line-86"></span><span class="annot"><span class="hs-comment">{- | Resolve cell @i@ as a slice and continue (no 'BS.ByteString' header
+is allocated for the common in-buffer case).
+-}</span></span><span>
+</span><span id="line-89"></span><span id="local-6989586621679087300"><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier hs-type">withCell</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679087300"><span class="hs-identifier hs-type">r</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679087300"><span class="hs-identifier hs-type">r</span></a></span></span><span>
+</span><span id="line-90"></span><span id="withCell"><span class="annot"><span class="annottext">withCell :: forall r. Cells -&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier hs-var hs-var">withCell</span></a></span></span><span> </span><span id="local-6989586621679087546"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679087546"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087547"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087547"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679087548"><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; r
+</span><a href="#local-6989586621679087548"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-91"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679087552"><span class="annot"><span class="annottext">s :: Int
+</span><a href="#local-6989586621679087552"><span class="hs-identifier hs-var hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Vector Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cOffs"><span class="hs-identifier hs-var">cOffs</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679087546"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087547"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-92"></span><span>        </span><span id="local-6989586621679087560"><span class="annot"><span class="annottext">e :: Int
+</span><a href="#local-6989586621679087560"><span class="hs-identifier hs-var hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; Vector Int
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cOffs"><span class="hs-identifier hs-var">cOffs</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679087546"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087547"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-93"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087552"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-94"></span><span>            </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; r
+</span><a href="#local-6989586621679087548"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Cells -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cBS"><span class="hs-identifier hs-var">cBS</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679087546"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087552"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087560"><span class="hs-identifier hs-var">e</span></a></span><span>
+</span><span id="line-95"></span><span>            </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679087562"><span class="annot"><span class="annottext">cell :: ByteString
+</span><a href="#local-6989586621679087562"><span class="hs-identifier hs-var hs-var">cell</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Cells -&gt; IntMap ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cEsc"><span class="hs-identifier hs-var">cEsc</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679087546"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="annot"><span class="annottext">IntMap ByteString -&gt; Int -&gt; ByteString
+forall a. IntMap a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">IM.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087560"><span class="hs-identifier hs-var">e</span></a></span><span> </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; r
+</span><a href="#local-6989586621679087548"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087562"><span class="hs-identifier hs-var">cell</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087562"><span class="hs-identifier hs-var">cell</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-96"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-pragma hs-type">withCell</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-97"></span><span>
+</span><span id="line-98"></span><span class="annot"><span class="hs-comment">-- | Cell @i@ as a (zero-copy) 'BS.ByteString'.</span></span><span>
+</span><span id="line-99"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#cellAt"><span class="hs-identifier hs-type">cellAt</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span>
+</span><span id="line-100"></span><span id="cellAt"><span class="annot"><span class="annottext">cellAt :: Cells -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#cellAt"><span class="hs-identifier hs-var hs-var">cellAt</span></a></span></span><span> </span><span id="local-6989586621679087565"><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679087565"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span id="local-6989586621679087566"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087566"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Cells
+-&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; ByteString) -&gt; ByteString
+forall r. Cells -&gt; Int -&gt; (ByteString -&gt; Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#withCell"><span class="hs-identifier hs-var">withCell</span></a></span><span> </span><span class="annot"><span class="annottext">Cells
+</span><a href="#local-6989586621679087565"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087566"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#sliceBS"><span class="hs-identifier hs-var">sliceBS</span></a></span><span>
+</span><span id="line-101"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#cellAt"><span class="hs-pragma hs-type">cellAt</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-102"></span><span>
+</span><span id="line-103"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#newSliceCol"><span class="hs-identifier hs-type">newSliceCol</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SliceCol"><span class="hs-identifier hs-type">SliceCol</span></a></span><span>
+</span><span id="line-104"></span><span id="newSliceCol"><span class="annot"><span class="annottext">newSliceCol :: Int -&gt; IO SliceCol
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#newSliceCol"><span class="hs-identifier hs-var hs-var">newSliceCol</span></a></span></span><span> </span><span id="local-6989586621679087567"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087567"><span class="hs-identifier hs-var">hint</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-105"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679087570"><span class="annot"><span class="annottext">cap :: Int
+</span><a href="#local-6989586621679087570"><span class="hs-identifier hs-var hs-var hs-var">cap</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">16</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087567"><span class="hs-identifier hs-var">hint</span></a></span><span>
+</span><span id="line-106"></span><span>    </span><span id="local-6989586621679087572"><span class="annot"><a href="#local-6989586621679087572"><span class="hs-identifier hs-var">offs</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; IO (MVector (PrimState IO) Int)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.unsafeNew</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087570"><span class="hs-identifier hs-var">cap</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-107"></span><span>    </span><span id="local-6989586621679087574"><span class="annot"><a href="#local-6989586621679087574"><span class="hs-identifier hs-var">val</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeNew</span></span><span> </span><span class="annot"><a href="#local-6989586621679087570"><span class="hs-identifier hs-type">cap</span></a></span><span>
+</span><span id="line-108"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SliceCol"><span class="hs-identifier hs-type">SliceCol</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;$&gt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">newIORef</span></span><span> </span><span class="annot"><a href="#local-6989586621679087572"><span class="hs-identifier hs-type">offs</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;*&gt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">newIORef</span></span><span> </span><span class="annot"><a href="#local-6989586621679087574"><span class="hs-identifier hs-type">val</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;*&gt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">newIORef</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">IM.empty</span></span><span>
+</span><span id="line-109"></span><span>
+</span><span id="line-110"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#appendSliceCol"><span class="hs-identifier hs-type">appendSliceCol</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SliceCol"><span class="hs-identifier hs-type">SliceCol</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-111"></span><span id="appendSliceCol"><span class="annot"><span class="annottext">appendSliceCol :: SliceCol -&gt; Int -&gt; Int -&gt; Int -&gt; Word8 -&gt; IO ()
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#appendSliceCol"><span class="hs-identifier hs-var hs-var">appendSliceCol</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SliceCol"><span class="hs-identifier hs-type">SliceCol</span></a></span><span> </span><span id="local-6989586621679087579"><span class="annot"><span class="annottext">IORef (IOVector Int)
+</span><a href="#local-6989586621679087579"><span class="hs-identifier hs-var">oRef</span></a></span></span><span> </span><span id="local-6989586621679087580"><span class="annot"><span class="annottext">IORef (IOVector Word8)
+</span><a href="#local-6989586621679087580"><span class="hs-identifier hs-var">vRef</span></a></span></span><span> </span><span class="annot"><span class="annottext">IORef (IntMap ByteString)
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087581"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087581"><span class="hs-identifier hs-var">row</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087582"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087582"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087583"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087583"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087584"><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679087584"><span class="hs-identifier hs-var">ok</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-112"></span><span>    </span><span id="local-6989586621679087585"><span class="annot"><a href="#local-6989586621679087585"><span class="hs-identifier hs-var">offs</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">IORef (IOVector Int) -&gt; IO (IOVector Int)
+forall a. IORef a -&gt; IO a
+</span><span class="hs-identifier hs-var">readIORef</span></span><span> </span><span class="annot"><span class="annottext">IORef (IOVector Int)
+</span><a href="#local-6989586621679087579"><span class="hs-identifier hs-var">oRef</span></a></span><span>
+</span><span id="line-113"></span><span>    </span><span id="local-6989586621679087587"><span class="annot"><a href="#local-6989586621679087587"><span class="hs-identifier hs-var">offs'</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span>
+</span><span id="line-114"></span><span>        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679087581"><span class="hs-identifier hs-type">row</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.length</span></span><span> </span><span class="annot"><a href="#local-6989586621679087585"><span class="hs-identifier hs-type">offs</span></a></span><span>
+</span><span id="line-115"></span><span>            </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><a href="#local-6989586621679087585"><span class="hs-identifier hs-type">offs</span></a></span><span>
+</span><span id="line-116"></span><span>            </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-117"></span><span>                </span><span id="local-6989586621679087590"><span class="annot"><a href="#local-6989586621679087590"><span class="hs-identifier hs-var">o</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeGrow</span></span><span> </span><span class="annot"><a href="#local-6989586621679087585"><span class="hs-identifier hs-type">offs</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VUM.length</span></span><span> </span><span class="annot"><a href="#local-6989586621679087585"><span class="hs-identifier hs-type">offs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-118"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">writeIORef</span></span><span> </span><span class="annot"><a href="#local-6989586621679087579"><span class="hs-identifier hs-type">oRef</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679087590"><span class="hs-identifier hs-type">o</span></a></span><span>
+</span><span id="line-119"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><a href="#local-6989586621679087590"><span class="hs-identifier hs-type">o</span></a></span><span>
+</span><span id="line-120"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeWrite</span></span><span> </span><span class="annot"><a href="#local-6989586621679087587"><span class="hs-identifier hs-type">offs'</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679087581"><span class="hs-identifier hs-type">row</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679087582"><span class="hs-identifier hs-type">s</span></a></span><span>
+</span><span id="line-121"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeWrite</span></span><span> </span><span class="annot"><a href="#local-6989586621679087587"><span class="hs-identifier hs-type">offs'</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679087581"><span class="hs-identifier hs-type">row</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679087583"><span class="hs-identifier hs-type">e</span></a></span><span>
+</span><span id="line-122"></span><span>    </span><span id="local-6989586621679087594"><span class="annot"><a href="#local-6989586621679087594"><span class="hs-identifier hs-var">val</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">readIORef</span></span><span> </span><span class="annot"><a href="#local-6989586621679087580"><span class="hs-identifier hs-type">vRef</span></a></span><span>
+</span><span id="line-123"></span><span>    </span><span id="local-6989586621679087595"><span class="annot"><a href="#local-6989586621679087595"><span class="hs-identifier hs-var">val'</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span>
+</span><span id="line-124"></span><span>        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="#local-6989586621679087581"><span class="hs-identifier hs-type">row</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.length</span></span><span> </span><span class="annot"><a href="#local-6989586621679087594"><span class="hs-identifier hs-type">val</span></a></span><span>
+</span><span id="line-125"></span><span>            </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><a href="#local-6989586621679087594"><span class="hs-identifier hs-type">val</span></a></span><span>
+</span><span id="line-126"></span><span>            </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-127"></span><span>                </span><span id="local-6989586621679087596"><span class="annot"><a href="#local-6989586621679087596"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeGrow</span></span><span> </span><span class="annot"><a href="#local-6989586621679087594"><span class="hs-identifier hs-type">val</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VUM.length</span></span><span> </span><span class="annot"><a href="#local-6989586621679087594"><span class="hs-identifier hs-type">val</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-128"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">writeIORef</span></span><span> </span><span class="annot"><a href="#local-6989586621679087580"><span class="hs-identifier hs-type">vRef</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679087596"><span class="hs-identifier hs-type">v</span></a></span><span>
+</span><span id="line-129"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><a href="#local-6989586621679087596"><span class="hs-identifier hs-type">v</span></a></span><span>
+</span><span id="line-130"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeWrite</span></span><span> </span><span class="annot"><a href="#local-6989586621679087595"><span class="hs-identifier hs-type">val'</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679087581"><span class="hs-identifier hs-type">row</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679087584"><span class="hs-identifier hs-type">ok</span></a></span><span>
+</span><span id="line-131"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#appendSliceCol"><span class="hs-pragma hs-type">appendSliceCol</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-132"></span><span>
+</span><span id="line-133"></span><span class="annot"><span class="hs-comment">-- | Freeze the first @n@ cells (the kept row count).</span></span><span>
+</span><span id="line-134"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#freezeCells"><span class="hs-identifier hs-type">freezeCells</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SliceCol"><span class="hs-identifier hs-type">SliceCol</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span>
+</span><span id="line-135"></span><span id="freezeCells"><span class="annot"><span class="annottext">freezeCells :: ByteString -&gt; SliceCol -&gt; Int -&gt; IO Cells
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#freezeCells"><span class="hs-identifier hs-var hs-var">freezeCells</span></a></span></span><span> </span><span id="local-6989586621679087597"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087597"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SliceCol"><span class="hs-identifier hs-type">SliceCol</span></a></span><span> </span><span id="local-6989586621679087598"><span class="annot"><span class="annottext">IORef (IOVector Int)
+</span><a href="#local-6989586621679087598"><span class="hs-identifier hs-var">oRef</span></a></span></span><span> </span><span id="local-6989586621679087599"><span class="annot"><span class="annottext">IORef (IOVector Word8)
+</span><a href="#local-6989586621679087599"><span class="hs-identifier hs-var">vRef</span></a></span></span><span> </span><span id="local-6989586621679087600"><span class="annot"><span class="annottext">IORef (IntMap ByteString)
+</span><a href="#local-6989586621679087600"><span class="hs-identifier hs-var">eRef</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679087601"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087601"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-136"></span><span>    </span><span id="local-6989586621679087602"><span class="annot"><a href="#local-6989586621679087602"><span class="hs-identifier hs-var">offs</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">IORef (IOVector Int) -&gt; IO (IOVector Int)
+forall a. IORef a -&gt; IO a
+</span><span class="hs-identifier hs-var">readIORef</span></span><span> </span><span class="annot"><span class="annottext">IORef (IOVector Int)
+</span><a href="#local-6989586621679087598"><span class="hs-identifier hs-var">oRef</span></a></span><span>
+</span><span id="line-137"></span><span>    </span><span id="local-6989586621679087603"><span class="annot"><a href="#local-6989586621679087603"><span class="hs-identifier hs-var">val</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">readIORef</span></span><span> </span><span class="annot"><a href="#local-6989586621679087599"><span class="hs-identifier hs-type">vRef</span></a></span><span>
+</span><span id="line-138"></span><span>    </span><span id="local-6989586621679087604"><span class="annot"><a href="#local-6989586621679087604"><span class="hs-identifier hs-var">esc</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">readIORef</span></span><span> </span><span class="annot"><a href="#local-6989586621679087600"><span class="hs-identifier hs-type">eRef</span></a></span><span>
+</span><span id="line-139"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Cells"><span class="hs-identifier hs-type">Cells</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679087597"><span class="hs-identifier hs-type">bs</span></a></span><span>
+</span><span id="line-140"></span><span>        </span><span class="annot"><span class="hs-operator hs-type">&lt;$&gt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.freeze</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VUM.slice</span></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">*</span></span><span> </span><span class="annot"><a href="#local-6989586621679087601"><span class="hs-identifier hs-type">n</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679087602"><span class="hs-identifier hs-type">offs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-141"></span><span>        </span><span class="annot"><span class="hs-operator hs-type">&lt;*&gt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><a href="#local-6989586621679087604"><span class="hs-identifier hs-type">esc</span></a></span><span>
+</span><span id="line-142"></span><span>        </span><span class="annot"><span class="hs-operator hs-type">&lt;*&gt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.freeze</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VUM.slice</span></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><a href="#local-6989586621679087601"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679087603"><span class="hs-identifier hs-type">val</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-143"></span><span>        </span><span class="annot"><span class="hs-operator hs-type">&lt;*&gt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><a href="#local-6989586621679087601"><span class="hs-identifier hs-type">n</span></a></span><span>
+</span><span id="line-144"></span><span>
+</span><span id="line-145"></span><span class="annot"><span class="hs-comment">-- | O(1) sub-'BS.ByteString' of a buffer (no copy).</span></span><span>
+</span><span id="line-146"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#sliceBS"><span class="hs-identifier hs-type">sliceBS</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span>
+</span><span id="line-147"></span><span id="sliceBS"><span class="annot"><span class="annottext">sliceBS :: ByteString -&gt; Int -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#sliceBS"><span class="hs-identifier hs-var hs-var">sliceBS</span></a></span></span><span> </span><span id="local-6989586621679087607"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087607"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span id="local-6989586621679087608"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087608"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span id="local-6989586621679087609"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087609"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ByteString -&gt; ByteString
+</span><span class="hs-identifier hs-var">BSU.unsafeTake</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087609"><span class="hs-identifier hs-var">e</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087608"><span class="hs-identifier hs-var">s</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; ByteString -&gt; ByteString
+</span><span class="hs-identifier hs-var">BSU.unsafeDrop</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087608"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087607"><span class="hs-identifier hs-var">bs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-148"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#sliceBS"><span class="hs-pragma hs-type">sliceBS</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-149"></span><span>
+</span><span id="line-150"></span><span class="annot"><span class="hs-comment">{- | Feed one field slice @[s, e)@ of the input into a sink. @unesc@
+fields (quoted with embedded @\&quot;\&quot;@) are unescaped into a fresh strict
+'BS.ByteString' first (cold path).
+-}</span></span><span>
+</span><span id="line-154"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#feedSink"><span class="hs-identifier hs-type">feedSink</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Env"><span class="hs-identifier hs-type">Env</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Sink"><span class="hs-identifier hs-type">Sink</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-155"></span><span id="feedSink"><span class="annot"><span class="annottext">feedSink :: Env -&gt; Sink -&gt; Int -&gt; Int -&gt; Int -&gt; Bool -&gt; IO ()
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#feedSink"><span class="hs-identifier hs-var hs-var">feedSink</span></a></span></span><span> </span><span id="local-6989586621679087612"><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span></span><span> </span><span id="local-6989586621679087613"><span class="annot"><span class="annottext">Sink
+</span><a href="#local-6989586621679087613"><span class="hs-identifier hs-var">sink</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087614"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087614"><span class="hs-identifier hs-var">row</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087615"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087615"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087616"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087616"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087617"><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679087617"><span class="hs-identifier hs-var">unesc</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Sink
+</span><a href="#local-6989586621679087613"><span class="hs-identifier hs-var">sink</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-156"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkBS"><span class="hs-identifier hs-type">SinkBS</span></a></span><span> </span><span id="local-6989586621679087618"><span class="annot"><span class="annottext">SliceCol
+</span><a href="#local-6989586621679087618"><span class="hs-identifier hs-var">sc</span></a></span></span><span>
+</span><span id="line-157"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679087617"><span class="hs-identifier hs-var">unesc</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-158"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679087619"><span class="annot"><span class="annottext">fresh :: ByteString
+</span><a href="#local-6989586621679087619"><span class="hs-identifier hs-var hs-var hs-var">fresh</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Scanner.html#unescapeQuotes"><span class="hs-identifier hs-var">unescapeQuotes</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Env -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envBS"><span class="hs-identifier hs-var">envBS</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087615"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087616"><span class="hs-identifier hs-var">e</span></a></span><span>
+</span><span id="line-159"></span><span>                </span><span id="local-6989586621679087621"><span class="annot"><span class="annottext">stripped :: ByteString
+</span><a href="#local-6989586621679087621"><span class="hs-identifier hs-var hs-var hs-var">stripped</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString
+-&gt; Int -&gt; Int -&gt; (Int -&gt; Int -&gt; ByteString) -&gt; ByteString
+forall r. ByteString -&gt; Int -&gt; Int -&gt; (Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Scanner.html#withStripC8"><span class="hs-identifier hs-var">withStripC8</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087619"><span class="hs-identifier hs-var">fresh</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087619"><span class="hs-identifier hs-var">fresh</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#sliceBS"><span class="hs-identifier hs-var">sliceBS</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087619"><span class="hs-identifier hs-var">fresh</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-160"></span><span>            </span><span class="annot"><span class="annottext">IORef (IntMap ByteString)
+-&gt; (IntMap ByteString -&gt; IntMap ByteString) -&gt; IO ()
+forall a. IORef a -&gt; (a -&gt; a) -&gt; IO ()
+</span><span class="hs-identifier hs-var">modifyIORef'</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">SliceCol -&gt; IORef (IntMap ByteString)
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#scEsc"><span class="hs-identifier hs-var">scEsc</span></a></span><span> </span><span class="annot"><span class="annottext">SliceCol
+</span><a href="#local-6989586621679087618"><span class="hs-identifier hs-var">sc</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; ByteString -&gt; IntMap ByteString -&gt; IntMap ByteString
+forall a. Int -&gt; a -&gt; IntMap a -&gt; IntMap a
+</span><span class="hs-identifier hs-var">IM.insert</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087614"><span class="hs-identifier hs-var">row</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087621"><span class="hs-identifier hs-var">stripped</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-161"></span><span>            </span><span class="annot"><span class="annottext">SliceCol -&gt; Int -&gt; Int -&gt; Int -&gt; Word8 -&gt; IO ()
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#appendSliceCol"><span class="hs-identifier hs-var">appendSliceCol</span></a></span><span> </span><span class="annot"><span class="annottext">SliceCol
+</span><a href="#local-6989586621679087618"><span class="hs-identifier hs-var">sc</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087614"><span class="hs-identifier hs-var">row</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">-</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087614"><span class="hs-identifier hs-var">row</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Env -&gt; ByteString -&gt; Word8
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#missingOk"><span class="hs-identifier hs-var">missingOk</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087621"><span class="hs-identifier hs-var">stripped</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-162"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; (Int -&gt; Int -&gt; IO ()) -&gt; IO ()
+forall r. ByteString -&gt; Int -&gt; Int -&gt; (Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Scanner.html#withStripC8"><span class="hs-identifier hs-var">withStripC8</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Env -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envBS"><span class="hs-identifier hs-var">envBS</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087615"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087616"><span class="hs-identifier hs-var">e</span></a></span><span> </span><span class="annot"><span class="annottext">((Int -&gt; Int -&gt; IO ()) -&gt; IO ()) -&gt; (Int -&gt; Int -&gt; IO ()) -&gt; IO ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679087626"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087626"><span class="hs-identifier hs-var">s'</span></a></span></span><span> </span><span id="local-6989586621679087627"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087627"><span class="hs-identifier hs-var">e'</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-163"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679087631"><span class="annot"><span class="annottext">ok :: Word8
+</span><a href="#local-6989586621679087631"><span class="hs-identifier hs-var hs-var">ok</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Env -&gt; MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envMode"><span class="hs-identifier hs-var">envMode</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-164"></span><span>                    </span><span class="annot"><span class="annottext">MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#MissNone"><span class="hs-identifier hs-var">MissNone</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-165"></span><span>                    </span><span class="annot"><span class="annottext">MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#MissCanonical"><span class="hs-identifier hs-var">MissCanonical</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-166"></span><span>                        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Bool
+</span><span class="hs-identifier hs-var">isMissingFieldSlice</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Env -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envBS"><span class="hs-identifier hs-var">envBS</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087626"><span class="hs-identifier hs-var">s'</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087627"><span class="hs-identifier hs-var">e'</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-167"></span><span>                    </span><span class="annot"><span class="annottext">MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#MissCustom"><span class="hs-identifier hs-var">MissCustom</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Env -&gt; ByteString -&gt; Word8
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#missingOk"><span class="hs-identifier hs-var">missingOk</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#sliceBS"><span class="hs-identifier hs-var">sliceBS</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Env -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envBS"><span class="hs-identifier hs-var">envBS</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087626"><span class="hs-identifier hs-var">s'</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087627"><span class="hs-identifier hs-var">e'</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-168"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">SliceCol -&gt; Int -&gt; Int -&gt; Int -&gt; Word8 -&gt; IO ()
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#appendSliceCol"><span class="hs-identifier hs-var">appendSliceCol</span></a></span><span> </span><span class="annot"><span class="annottext">SliceCol
+</span><a href="#local-6989586621679087618"><span class="hs-identifier hs-var">sc</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087614"><span class="hs-identifier hs-var">row</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087626"><span class="hs-identifier hs-var">s'</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087627"><span class="hs-identifier hs-var">e'</span></a></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679087631"><span class="hs-identifier hs-var">ok</span></a></span><span>
+</span><span id="line-169"></span><span>    </span><span class="annot"><span class="annottext">Sink
+</span><span class="hs-identifier">_</span></span><span>
+</span><span id="line-170"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679087617"><span class="hs-identifier hs-var">unesc</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-171"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679087632"><span class="annot"><span class="annottext">fresh :: ByteString
+</span><a href="#local-6989586621679087632"><span class="hs-identifier hs-var hs-var">fresh</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Scanner.html#unescapeQuotes"><span class="hs-identifier hs-var">unescapeQuotes</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Env -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envBS"><span class="hs-identifier hs-var">envBS</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087615"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087616"><span class="hs-identifier hs-var">e</span></a></span><span>
+</span><span id="line-172"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; (CStringLen -&gt; IO ()) -&gt; IO ()
+forall a. ByteString -&gt; (CStringLen -&gt; IO a) -&gt; IO a
+</span><span class="hs-identifier hs-var">BSU.unsafeUseAsCStringLen</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087632"><span class="hs-identifier hs-var">fresh</span></a></span><span> </span><span class="annot"><span class="annottext">((CStringLen -&gt; IO ()) -&gt; IO ()) -&gt; (CStringLen -&gt; IO ()) -&gt; IO ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span class="hs-special">(</span><span id="local-6989586621679087634"><span class="annot"><span class="annottext">Ptr CChar
+</span><a href="#local-6989586621679087634"><span class="hs-identifier hs-var">p</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679087635"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087635"><span class="hs-identifier hs-var">l</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-173"></span><span>                    </span><span class="annot"><span class="annottext">Env -&gt; Sink -&gt; ByteString -&gt; Ptr Word8 -&gt; Int -&gt; Int -&gt; IO ()
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#feedTyped"><span class="hs-identifier hs-var">feedTyped</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span> </span><span class="annot"><span class="annottext">Sink
+</span><a href="#local-6989586621679087613"><span class="hs-identifier hs-var">sink</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087632"><span class="hs-identifier hs-var">fresh</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Ptr CChar -&gt; Ptr Word8
+forall a b. Ptr a -&gt; Ptr b
+</span><span class="hs-identifier hs-var">castPtr</span></span><span> </span><span class="annot"><span class="annottext">Ptr CChar
+</span><a href="#local-6989586621679087634"><span class="hs-identifier hs-var">p</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087635"><span class="hs-identifier hs-var">l</span></a></span><span>
+</span><span id="line-174"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Env -&gt; Sink -&gt; ByteString -&gt; Ptr Word8 -&gt; Int -&gt; Int -&gt; IO ()
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#feedTyped"><span class="hs-identifier hs-var">feedTyped</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span> </span><span class="annot"><span class="annottext">Sink
+</span><a href="#local-6989586621679087613"><span class="hs-identifier hs-var">sink</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Env -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envBS"><span class="hs-identifier hs-var">envBS</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Env -&gt; Ptr Word8
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envPtr"><span class="hs-identifier hs-var">envPtr</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087612"><span class="hs-identifier hs-var">env</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087615"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087616"><span class="hs-identifier hs-var">e</span></a></span><span>
+</span><span id="line-175"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#feedSink"><span class="hs-pragma hs-type">feedSink</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-176"></span><span>
+</span><span id="line-177"></span><span class="annot"><span class="hs-comment">-- | Validity byte for an already-stripped cell.</span></span><span>
+</span><span id="line-178"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#missingOk"><span class="hs-identifier hs-type">missingOk</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Env"><span class="hs-identifier hs-type">Env</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span>
+</span><span id="line-179"></span><span id="missingOk"><span class="annot"><span class="annottext">missingOk :: Env -&gt; ByteString -&gt; Word8
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#missingOk"><span class="hs-identifier hs-var hs-var">missingOk</span></a></span></span><span> </span><span id="local-6989586621679087637"><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087637"><span class="hs-identifier hs-var">env</span></a></span></span><span> </span><span id="local-6989586621679087638"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087638"><span class="hs-identifier hs-var">cell</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Env -&gt; MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envMode"><span class="hs-identifier hs-var">envMode</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087637"><span class="hs-identifier hs-var">env</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-180"></span><span>    </span><span class="annot"><span class="annottext">MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#MissNone"><span class="hs-identifier hs-var">MissNone</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-181"></span><span>    </span><span class="annot"><span class="annottext">MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#MissCanonical"><span class="hs-identifier hs-var">MissCanonical</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Bool
+</span><span class="hs-identifier hs-var">isMissingFieldSlice</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087638"><span class="hs-identifier hs-var">cell</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int
+</span><span class="hs-identifier hs-var">BS.length</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087638"><span class="hs-identifier hs-var">cell</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-182"></span><span>    </span><span class="annot"><span class="annottext">MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#MissCustom"><span class="hs-identifier hs-var">MissCustom</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Text
+</span><span class="hs-identifier hs-var">TE.decodeUtf8Lenient</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087638"><span class="hs-identifier hs-var">cell</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; [Text] -&gt; Bool
+forall a. Eq a =&gt; a -&gt; [a] -&gt; Bool
+forall (t :: * -&gt; *) a. (Foldable t, Eq a) =&gt; a -&gt; t a -&gt; Bool
+</span><span class="hs-operator hs-var">`elem`</span></span><span> </span><span class="annot"><span class="annottext">Env -&gt; [Text]
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envTexts"><span class="hs-identifier hs-var">envTexts</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087637"><span class="hs-identifier hs-var">env</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-183"></span><span>
+</span><span id="line-184"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#feedTyped"><span class="hs-identifier hs-type">feedTyped</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-185"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Env"><span class="hs-identifier hs-type">Env</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Sink"><span class="hs-identifier hs-type">Sink</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ptr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-186"></span><span id="feedTyped"><span class="annot"><span class="annottext">feedTyped :: Env -&gt; Sink -&gt; ByteString -&gt; Ptr Word8 -&gt; Int -&gt; Int -&gt; IO ()
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#feedTyped"><span class="hs-identifier hs-var hs-var">feedTyped</span></a></span></span><span> </span><span id="local-6989586621679087641"><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087641"><span class="hs-identifier hs-var">env</span></a></span></span><span> </span><span id="local-6989586621679087642"><span class="annot"><span class="annottext">Sink
+</span><a href="#local-6989586621679087642"><span class="hs-identifier hs-var">sink</span></a></span></span><span> </span><span id="local-6989586621679087643"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087643"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087644"><span class="annot"><span class="annottext">Ptr Word8
+</span><a href="#local-6989586621679087644"><span class="hs-identifier hs-var">ptr</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087645"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087645"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087646"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087646"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Sink
+</span><a href="#local-6989586621679087642"><span class="hs-identifier hs-var">sink</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-187"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkInt"><span class="hs-identifier hs-type">SinkInt</span></a></span><span> </span><span id="local-6989586621679087647"><span class="annot"><span class="annottext">IntBuilder RealWorld
+</span><a href="#local-6989586621679087647"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Int
+</span><span class="hs-identifier hs-var">parseIntFieldSlice</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087643"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087645"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087646"><span class="hs-identifier hs-var">e</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-188"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679087648"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087648"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">IntBuilder RealWorld -&gt; Int -&gt; ST RealWorld ()
+forall s. IntBuilder s -&gt; Int -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendInt</span></span><span> </span><span class="annot"><span class="annottext">IntBuilder RealWorld
+</span><a href="#local-6989586621679087647"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087648"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-189"></span><span>        </span><span class="annot"><span class="annottext">Maybe Int
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">IntBuilder RealWorld -&gt; ST RealWorld ()
+forall s. NumBuilder Int s -&gt; ST s ()
+forall (b :: * -&gt; *) s. ColumnBuilder b =&gt; b s -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendNull</span></span><span> </span><span class="annot"><span class="annottext">IntBuilder RealWorld
+</span><a href="#local-6989586621679087647"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-190"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkDouble"><span class="hs-identifier hs-type">SinkDouble</span></a></span><span> </span><span id="local-6989586621679087651"><span class="annot"><span class="annottext">DoubleBuilder RealWorld
+</span><a href="#local-6989586621679087651"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Maybe Double
+</span><span class="hs-identifier hs-var">parseDoubleFieldSlice</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087643"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087645"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087646"><span class="hs-identifier hs-var">e</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-191"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679087652"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679087652"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DoubleBuilder RealWorld -&gt; Double -&gt; ST RealWorld ()
+forall s. DoubleBuilder s -&gt; Double -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendDouble</span></span><span> </span><span class="annot"><span class="annottext">DoubleBuilder RealWorld
+</span><a href="#local-6989586621679087651"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679087652"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-192"></span><span>        </span><span class="annot"><span class="annottext">Maybe Double
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DoubleBuilder RealWorld -&gt; ST RealWorld ()
+forall s. NumBuilder Double s -&gt; ST s ()
+forall (b :: * -&gt; *) s. ColumnBuilder b =&gt; b s -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendNull</span></span><span> </span><span class="annot"><span class="annottext">DoubleBuilder RealWorld
+</span><a href="#local-6989586621679087651"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-193"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkText"><span class="hs-identifier hs-type">SinkText</span></a></span><span> </span><span id="local-6989586621679087654"><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679087654"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Env
+-&gt; TextBuilder RealWorld
+-&gt; ByteString
+-&gt; Ptr Word8
+-&gt; Int
+-&gt; Int
+-&gt; IO ()
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#appendTextCell"><span class="hs-identifier hs-var">appendTextCell</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087641"><span class="hs-identifier hs-var">env</span></a></span><span> </span><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679087654"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087643"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Ptr Word8
+</span><a href="#local-6989586621679087644"><span class="hs-identifier hs-var">ptr</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087645"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087646"><span class="hs-identifier hs-var">e</span></a></span><span>
+</span><span id="line-194"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkBS"><span class="hs-identifier hs-type">SinkBS</span></a></span><span> </span><span class="annot"><span class="annottext">SliceCol
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; IO ()
+forall a. HasCallStack =&gt; [Char] -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">[Char]
+</span><span class="hs-string">&quot;feedTyped: SinkBS handled by feedSink&quot;</span></span><span>
+</span><span id="line-195"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#feedTyped"><span class="hs-pragma hs-type">feedTyped</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-196"></span><span>
+</span><span id="line-197"></span><span class="annot"><span class="hs-comment">{- | Text cells reproduce @T.strip . decodeUtf8Lenient@ plus the
+missing-indicator test. Fast path: ASCII-edge slices append raw bytes
+(the shared-buffer freeze decodes leniently per field); anything with
+non-ASCII edges or a custom missing list goes through real 'T.strip'.
+-}</span></span><span>
+</span><span id="line-202"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#appendTextCell"><span class="hs-identifier hs-type">appendTextCell</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-203"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Env"><span class="hs-identifier hs-type">Env</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-204"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">TextBuilder</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">RealWorld</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-205"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">BS.ByteString</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-206"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Ptr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-207"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-208"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-209"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-210"></span><span id="appendTextCell"><span class="annot"><span class="annottext">appendTextCell :: Env
+-&gt; TextBuilder RealWorld
+-&gt; ByteString
+-&gt; Ptr Word8
+-&gt; Int
+-&gt; Int
+-&gt; IO ()
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#appendTextCell"><span class="hs-identifier hs-var hs-var">appendTextCell</span></a></span></span><span> </span><span id="local-6989586621679087658"><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087658"><span class="hs-identifier hs-var">env</span></a></span></span><span> </span><span id="local-6989586621679087659"><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679087659"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span id="local-6989586621679087660"><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087660"><span class="hs-identifier hs-var">bs</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087661"><span class="annot"><span class="annottext">Ptr Word8
+</span><a href="#local-6989586621679087661"><span class="hs-identifier hs-var">ptr</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087662"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087662"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087663"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087663"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-211"></span><span>    </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; (Int -&gt; Int -&gt; IO ()) -&gt; IO ()
+forall r. ByteString -&gt; Int -&gt; Int -&gt; (Int -&gt; Int -&gt; r) -&gt; r
+</span><a href="DataFrame.IO.CSV.Internal.Scanner.html#withStripAscii"><span class="hs-identifier hs-var">withStripAscii</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087660"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087662"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087663"><span class="hs-identifier hs-var">e</span></a></span><span> </span><span class="annot"><span class="annottext">((Int -&gt; Int -&gt; IO ()) -&gt; IO ()) -&gt; (Int -&gt; Int -&gt; IO ()) -&gt; IO ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679087665"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087665"><span class="hs-identifier hs-var">s'</span></a></span></span><span> </span><span id="local-6989586621679087666"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087666"><span class="hs-identifier hs-var">e'</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-212"></span><span>        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087665"><span class="hs-identifier hs-var">s'</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087666"><span class="hs-identifier hs-var">e'</span></a></span><span>
+</span><span id="line-213"></span><span>            </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Word8
+</span><span class="hs-identifier hs-var">BSU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087660"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087665"><span class="hs-identifier hs-var">s'</span></a></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0x80</span></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Word8
+</span><span class="hs-identifier hs-var">BSU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087660"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087666"><span class="hs-identifier hs-var">e'</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0x80</span></span><span class="hs-special">)</span><span>
+</span><span id="line-214"></span><span>            </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">IO ()
+</span><a href="#local-6989586621679087670"><span class="hs-identifier hs-var">slow</span></a></span><span>
+</span><span id="line-215"></span><span>            </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Env -&gt; MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envMode"><span class="hs-identifier hs-var">envMode</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087658"><span class="hs-identifier hs-var">env</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-216"></span><span>                </span><span class="annot"><span class="annottext">MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#MissNone"><span class="hs-identifier hs-var">MissNone</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; IO ()
+</span><a href="#local-6989586621679087671"><span class="hs-identifier hs-var">fast</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087665"><span class="hs-identifier hs-var">s'</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087666"><span class="hs-identifier hs-var">e'</span></a></span><span>
+</span><span id="line-217"></span><span>                </span><span class="annot"><span class="annottext">MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#MissCanonical"><span class="hs-identifier hs-var">MissCanonical</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-218"></span><span>                    </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; Bool
+</span><span class="hs-identifier hs-var">isMissingFieldSlice</span></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087660"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087665"><span class="hs-identifier hs-var">s'</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087666"><span class="hs-identifier hs-var">e'</span></a></span><span>
+</span><span id="line-219"></span><span>                        </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextBuilder RealWorld -&gt; ST RealWorld ()
+forall s. TextBuilder s -&gt; ST s ()
+forall (b :: * -&gt; *) s. ColumnBuilder b =&gt; b s -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendNull</span></span><span> </span><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679087659"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-220"></span><span>                        </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; IO ()
+</span><a href="#local-6989586621679087671"><span class="hs-identifier hs-var">fast</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087665"><span class="hs-identifier hs-var">s'</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087666"><span class="hs-identifier hs-var">e'</span></a></span><span>
+</span><span id="line-221"></span><span>                </span><span class="annot"><span class="annottext">MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#MissCustom"><span class="hs-identifier hs-var">MissCustom</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">IO ()
+</span><a href="#local-6989586621679087670"><span class="hs-identifier hs-var">slow</span></a></span><span>
+</span><span id="line-222"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-223"></span><span>    </span><span id="local-6989586621679087671"><span class="annot"><span class="annottext">fast :: Int -&gt; Int -&gt; IO ()
+</span><a href="#local-6989586621679087671"><span class="hs-identifier hs-var hs-var">fast</span></a></span></span><span> </span><span id="local-6989586621679087673"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087673"><span class="hs-identifier hs-var">s'</span></a></span></span><span> </span><span id="local-6989586621679087674"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087674"><span class="hs-identifier hs-var">e'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextBuilder RealWorld -&gt; Ptr Word8 -&gt; Int -&gt; ST RealWorld ()
+forall s. TextBuilder s -&gt; Ptr Word8 -&gt; Int -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendTextSliceFromPtr</span></span><span> </span><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679087659"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Ptr Word8
+</span><a href="#local-6989586621679087661"><span class="hs-identifier hs-var">ptr</span></a></span><span> </span><span class="annot"><span class="annottext">Ptr Word8 -&gt; Int -&gt; Ptr Word8
+forall a b. Ptr a -&gt; Int -&gt; Ptr b
+</span><span class="hs-operator hs-var">`plusPtr`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087673"><span class="hs-identifier hs-var">s'</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087674"><span class="hs-identifier hs-var">e'</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087673"><span class="hs-identifier hs-var">s'</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-224"></span><span>    </span><span id="local-6989586621679087670"><span class="annot"><span class="annottext">slow :: IO ()
+</span><a href="#local-6989586621679087670"><span class="hs-identifier hs-var hs-var">slow</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-225"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679087677"><span class="annot"><span class="annottext">t :: Text
+</span><a href="#local-6989586621679087677"><span class="hs-identifier hs-var hs-var">t</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text
+</span><span class="hs-identifier hs-var">T.strip</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Text
+</span><span class="hs-identifier hs-var">TE.decodeUtf8Lenient</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ByteString -&gt; Int -&gt; Int -&gt; ByteString
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#sliceBS"><span class="hs-identifier hs-var">sliceBS</span></a></span><span> </span><span class="annot"><span class="annottext">ByteString
+</span><a href="#local-6989586621679087660"><span class="hs-identifier hs-var">bs</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087662"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087663"><span class="hs-identifier hs-var">e</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-226"></span><span>            </span><span id="local-6989586621679087680"><span class="annot"><span class="annottext">missing :: Bool
+</span><a href="#local-6989586621679087680"><span class="hs-identifier hs-var hs-var">missing</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Env -&gt; MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envMode"><span class="hs-identifier hs-var">envMode</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087658"><span class="hs-identifier hs-var">env</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-227"></span><span>                </span><span class="annot"><span class="annottext">MissingMode
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#MissNone"><span class="hs-identifier hs-var">MissNone</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">False</span></span><span>
+</span><span id="line-228"></span><span>                </span><span class="annot"><span class="annottext">MissingMode
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679087677"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; [Text] -&gt; Bool
+forall a. Eq a =&gt; a -&gt; [a] -&gt; Bool
+forall (t :: * -&gt; *) a. (Foldable t, Eq a) =&gt; a -&gt; t a -&gt; Bool
+</span><span class="hs-operator hs-var">`elem`</span></span><span> </span><span class="annot"><span class="annottext">Env -&gt; [Text]
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#envTexts"><span class="hs-identifier hs-var">envTexts</span></a></span><span> </span><span class="annot"><span class="annottext">Env
+</span><a href="#local-6989586621679087658"><span class="hs-identifier hs-var">env</span></a></span><span>
+</span><span id="line-229"></span><span>        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679087680"><span class="hs-identifier hs-var">missing</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextBuilder RealWorld -&gt; ST RealWorld ()
+forall s. TextBuilder s -&gt; ST s ()
+forall (b :: * -&gt; *) s. ColumnBuilder b =&gt; b s -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendNull</span></span><span> </span><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679087659"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextBuilder RealWorld -&gt; Text -&gt; ST RealWorld ()
+forall s. TextBuilder s -&gt; Text -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendText</span></span><span> </span><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679087659"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679087677"><span class="hs-identifier hs-var">t</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-230"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#appendTextCell"><span class="hs-pragma hs-type">appendTextCell</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-231"></span><span>
+</span><span id="line-232"></span><span class="annot"><span class="hs-comment">-- | Append a null cell (pad-with-null for short rows, audit D6).</span></span><span>
+</span><span id="line-233"></span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#nullSink"><span class="hs-identifier hs-type">nullSink</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#Sink"><span class="hs-identifier hs-type">Sink</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-234"></span><span id="nullSink"><span class="annot"><span class="annottext">nullSink :: Sink -&gt; Int -&gt; IO ()
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#nullSink"><span class="hs-identifier hs-var hs-var">nullSink</span></a></span></span><span> </span><span id="local-6989586621679087682"><span class="annot"><span class="annottext">Sink
+</span><a href="#local-6989586621679087682"><span class="hs-identifier hs-var">sink</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679087683"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087683"><span class="hs-identifier hs-var">row</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Sink
+</span><a href="#local-6989586621679087682"><span class="hs-identifier hs-var">sink</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-235"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkInt"><span class="hs-identifier hs-type">SinkInt</span></a></span><span> </span><span id="local-6989586621679087684"><span class="annot"><span class="annottext">IntBuilder RealWorld
+</span><a href="#local-6989586621679087684"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">IntBuilder RealWorld -&gt; ST RealWorld ()
+forall s. NumBuilder Int s -&gt; ST s ()
+forall (b :: * -&gt; *) s. ColumnBuilder b =&gt; b s -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendNull</span></span><span> </span><span class="annot"><span class="annottext">IntBuilder RealWorld
+</span><a href="#local-6989586621679087684"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-236"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkDouble"><span class="hs-identifier hs-type">SinkDouble</span></a></span><span> </span><span id="local-6989586621679087685"><span class="annot"><span class="annottext">DoubleBuilder RealWorld
+</span><a href="#local-6989586621679087685"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DoubleBuilder RealWorld -&gt; ST RealWorld ()
+forall s. NumBuilder Double s -&gt; ST s ()
+forall (b :: * -&gt; *) s. ColumnBuilder b =&gt; b s -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendNull</span></span><span> </span><span class="annot"><span class="annottext">DoubleBuilder RealWorld
+</span><a href="#local-6989586621679087685"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-237"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkText"><span class="hs-identifier hs-type">SinkText</span></a></span><span> </span><span id="local-6989586621679087686"><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679087686"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ST RealWorld () -&gt; IO ()
+forall a. ST RealWorld a -&gt; IO a
+</span><span class="hs-identifier hs-var">stToIO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextBuilder RealWorld -&gt; ST RealWorld ()
+forall s. TextBuilder s -&gt; ST s ()
+forall (b :: * -&gt; *) s. ColumnBuilder b =&gt; b s -&gt; ST s ()
+</span><span class="hs-identifier hs-var">appendNull</span></span><span> </span><span class="annot"><span class="annottext">TextBuilder RealWorld
+</span><a href="#local-6989586621679087686"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-238"></span><span>    </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#SinkBS"><span class="hs-identifier hs-type">SinkBS</span></a></span><span> </span><span id="local-6989586621679087687"><span class="annot"><span class="annottext">SliceCol
+</span><a href="#local-6989586621679087687"><span class="hs-identifier hs-var">sc</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">SliceCol -&gt; Int -&gt; Int -&gt; Int -&gt; Word8 -&gt; IO ()
+</span><a href="DataFrame.IO.CSV.Internal.Sink.html#appendSliceCol"><span class="hs-identifier hs-var">appendSliceCol</span></a></span><span> </span><span class="annot"><span class="annottext">SliceCol
+</span><a href="#local-6989586621679087687"><span class="hs-identifier hs-var">sc</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679087683"><span class="hs-identifier hs-var">row</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-239"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.IO.CSV.Internal.Sink.html#nullSink"><span class="hs-pragma hs-type">nullSink</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-240"></span></pre></body></html>

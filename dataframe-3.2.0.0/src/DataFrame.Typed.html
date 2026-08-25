@@ -1,0 +1,403 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE CPP #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE DataKinds #-}</span><span>
+</span><span id="line-3"></span><span>
+</span><span id="line-4"></span><span class="annot"><span class="hs-comment">{- |
+Module      : DataFrame.Typed
+Copyright   : (c) 2024 - 2026 Michael Chavinda
+License     : MIT
+Maintainer  : mschavinda@gmail.com
+Stability   : experimental
+
+A type-safe layer over the @dataframe@ library.
+
+This module provides 'TypedDataFrame', a phantom-typed wrapper around
+the untyped 'DataFrame' that tracks column names and types at compile time.
+All operations delegate to the untyped core at runtime; the phantom type
+is updated at compile time to reflect schema changes.
+
+== Key difference from untyped API: TExpr
+
+All expression-taking operations use 'TExpr' (typed expressions) instead
+of raw @Expr@. Column references are validated at compile time:
+
+@
+{\-\# LANGUAGE DataKinds, TypeApplications, TypeOperators \#-\}
+import qualified DataFrame.Typed as T
+
+type People = '[T.Column \&quot;name\&quot; Text, T.Column \&quot;age\&quot; Int]
+
+main = do
+    raw &lt;- D.readCsv \&quot;people.csv\&quot;
+    case T.freeze \@People raw of
+        Nothing -&gt; putStrLn \&quot;Schema mismatch!\&quot;
+        Just df -&gt; do
+            let adults = T.filterWhere (T.col \@\&quot;age\&quot; T..&gt;=. T.lit 18) df
+            let names  = T.columnAsList \@\&quot;name\&quot; adults  -- :: [Text]
+            print names
+@
+
+Column references like @T.col \@\&quot;age\&quot;@ are checked at compile time &#8212; if the
+column doesn't exist or has the wrong type, you get a type error, not a
+runtime exception.
+
+== filterAllJust tracks Maybe-stripping
+
+@
+df :: TypedDataFrame '[Column \&quot;x\&quot; (Maybe Double), Column \&quot;y\&quot; Int]
+T.filterAllJust df :: TypedDataFrame '[Column \&quot;x\&quot; Double, Column \&quot;y\&quot; Int]
+@
+
+== Typed aggregation
+
+@
+result = T.aggregate
+    ( T.as \@\&quot;total\&quot; (T.sum   (T.col \@\&quot;salary\&quot;))
+    . T.as \@\&quot;count\&quot; (T.count (T.col \@\&quot;salary\&quot;))
+    )
+    (T.groupBy \@'[\&quot;dept\&quot;] employees)
+@
+-}</span></span><span>
+</span><span id="line-60"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Typed.html"><span class="hs-identifier">DataFrame.Typed</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-61"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Core types</span></span><span>
+</span><span id="line-62"></span><span>    </span><span class="annot"><span class="hs-identifier">TypedDataFrame</span></span><span class="hs-special">,</span><span>
+</span><span id="line-63"></span><span>    </span><span class="annot"><span class="hs-identifier">Column</span></span><span class="hs-special">,</span><span>
+</span><span id="line-64"></span><span>    </span><span class="annot"><span class="hs-identifier">TypedGrouped</span></span><span class="hs-special">,</span><span>
+</span><span id="line-65"></span><span>    </span><span class="annot"><span class="hs-identifier">These</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-66"></span><span>
+</span><span id="line-67"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Typed expressions</span></span><span>
+</span><span id="line-68"></span><span>    </span><span class="annot"><span class="hs-identifier">TExpr</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-69"></span><span>    </span><span class="annot"><span class="hs-identifier">col</span></span><span class="hs-special">,</span><span>
+</span><span id="line-70"></span><span>    </span><span class="annot"><span class="hs-identifier">lit</span></span><span class="hs-special">,</span><span>
+</span><span id="line-71"></span><span>    </span><span class="annot"><span class="hs-identifier">ifThenElse</span></span><span class="hs-special">,</span><span>
+</span><span id="line-72"></span><span>    </span><span class="annot"><span class="hs-identifier">lift</span></span><span class="hs-special">,</span><span>
+</span><span id="line-73"></span><span>    </span><span class="annot"><span class="hs-identifier">lift2</span></span><span class="hs-special">,</span><span>
+</span><span id="line-74"></span><span>    </span><span class="annot"><span class="hs-identifier">nullLift</span></span><span class="hs-special">,</span><span>
+</span><span id="line-75"></span><span>    </span><span class="annot"><span class="hs-identifier">nullLift2</span></span><span class="hs-special">,</span><span>
+</span><span id="line-76"></span><span>
+</span><span id="line-77"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Same-type comparison operators</span></span><span>
+</span><span id="line-78"></span><span>    </span><span class="annot"><span class="hs-operator">(.==.)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-79"></span><span>    </span><span class="annot"><span class="hs-operator">(./=.)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-80"></span><span>    </span><span class="annot"><span class="hs-operator">(.&lt;.)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-81"></span><span>    </span><span class="annot"><span class="hs-operator">(.&lt;=.)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-82"></span><span>    </span><span class="annot"><span class="hs-operator">(.&gt;=.)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-83"></span><span>    </span><span class="annot"><span class="hs-operator">(.&gt;.)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-84"></span><span>
+</span><span id="line-85"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Nullable-aware arithmetic operators</span></span><span>
+</span><span id="line-86"></span><span>    </span><span class="annot"><span class="hs-operator">(.+)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-87"></span><span>    </span><span class="annot"><span class="hs-operator">(.-)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-88"></span><span>    </span><span class="annot"><span class="hs-operator">(.*)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-89"></span><span>    </span><span class="annot"><span class="hs-operator">(./)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-90"></span><span>
+</span><span id="line-91"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Nullable-aware comparison operators (three-valued logic)</span></span><span>
+</span><span id="line-92"></span><span>    </span><span class="annot"><span class="hs-operator">(.==)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-93"></span><span>    </span><span class="annot"><span class="hs-operator">(./=)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-94"></span><span>    </span><span class="annot"><span class="hs-operator">(.&lt;)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-95"></span><span>    </span><span class="annot"><span class="hs-operator">(.&lt;=)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-96"></span><span>    </span><span class="annot"><span class="hs-operator">(.&gt;=)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-97"></span><span>    </span><span class="annot"><span class="hs-operator">(.&gt;)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-98"></span><span>
+</span><span id="line-99"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Logical operators</span></span><span>
+</span><span id="line-100"></span><span>    </span><span class="annot"><span class="hs-operator">(.&amp;&amp;.)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-101"></span><span>    </span><span class="annot"><span class="hs-operator">(.||.)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-102"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.not</span></span><span class="hs-special">,</span><span>
+</span><span id="line-103"></span><span>
+</span><span id="line-104"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Aggregation expression combinators</span></span><span>
+</span><span id="line-105"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.sum</span></span><span class="hs-special">,</span><span>
+</span><span id="line-106"></span><span>    </span><span class="annot"><span class="hs-identifier">mean</span></span><span class="hs-special">,</span><span>
+</span><span id="line-107"></span><span>    </span><span class="annot"><span class="hs-identifier">median</span></span><span class="hs-special">,</span><span>
+</span><span id="line-108"></span><span>    </span><span class="annot"><span class="hs-identifier">count</span></span><span class="hs-special">,</span><span>
+</span><span id="line-109"></span><span>    </span><span class="annot"><span class="hs-identifier">countAll</span></span><span class="hs-special">,</span><span>
+</span><span id="line-110"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.minimum</span></span><span class="hs-special">,</span><span>
+</span><span id="line-111"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.maximum</span></span><span class="hs-special">,</span><span>
+</span><span id="line-112"></span><span>    </span><span class="annot"><span class="hs-identifier">collect</span></span><span class="hs-special">,</span><span>
+</span><span id="line-113"></span><span>    </span><span class="annot"><span class="hs-identifier">over</span></span><span class="hs-special">,</span><span>
+</span><span id="line-114"></span><span>
+</span><span id="line-115"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Expression combinators (full DataFrame.Functions parity)</span></span><span>
+</span><span id="line-116"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.div</span></span><span class="hs-special">,</span><span>
+</span><span id="line-117"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.mod</span></span><span class="hs-special">,</span><span>
+</span><span id="line-118"></span><span>    </span><span class="annot"><span class="hs-identifier">mode</span></span><span class="hs-special">,</span><span>
+</span><span id="line-119"></span><span>    </span><span class="annot"><span class="hs-identifier">sumMaybe</span></span><span class="hs-special">,</span><span>
+</span><span id="line-120"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.meanMaybe</span></span><span class="hs-special">,</span><span>
+</span><span id="line-121"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.variance</span></span><span class="hs-special">,</span><span>
+</span><span id="line-122"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.medianMaybe</span></span><span class="hs-special">,</span><span>
+</span><span id="line-123"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.percentile</span></span><span class="hs-special">,</span><span>
+</span><span id="line-124"></span><span>    </span><span class="annot"><span class="hs-identifier">stddev</span></span><span class="hs-special">,</span><span>
+</span><span id="line-125"></span><span>    </span><span class="annot"><span class="hs-identifier">stddevMaybe</span></span><span class="hs-special">,</span><span>
+</span><span id="line-126"></span><span>    </span><span class="annot"><span class="hs-identifier">zScore</span></span><span class="hs-special">,</span><span>
+</span><span id="line-127"></span><span>    </span><span class="annot"><span class="hs-identifier">pow</span></span><span class="hs-special">,</span><span>
+</span><span id="line-128"></span><span>    </span><span class="annot"><span class="hs-identifier">relu</span></span><span class="hs-special">,</span><span>
+</span><span id="line-129"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.min</span></span><span class="hs-special">,</span><span>
+</span><span id="line-130"></span><span>    </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr.max</span></span><span class="hs-special">,</span><span>
+</span><span id="line-131"></span><span>    </span><span class="annot"><span class="hs-identifier">reduce</span></span><span class="hs-special">,</span><span>
+</span><span id="line-132"></span><span>    </span><span class="annot"><span class="hs-identifier">toMaybe</span></span><span class="hs-special">,</span><span>
+</span><span id="line-133"></span><span>    </span><span class="annot"><span class="hs-identifier">fromMaybe</span></span><span class="hs-special">,</span><span>
+</span><span id="line-134"></span><span>    </span><span class="annot"><span class="hs-identifier">isJust</span></span><span class="hs-special">,</span><span>
+</span><span id="line-135"></span><span>    </span><span class="annot"><span class="hs-identifier">isNothing</span></span><span class="hs-special">,</span><span>
+</span><span id="line-136"></span><span>    </span><span class="annot"><span class="hs-identifier">fromJust</span></span><span class="hs-special">,</span><span>
+</span><span id="line-137"></span><span>    </span><span class="annot"><span class="hs-identifier">whenPresent</span></span><span class="hs-special">,</span><span>
+</span><span id="line-138"></span><span>    </span><span class="annot"><span class="hs-identifier">whenBothPresent</span></span><span class="hs-special">,</span><span>
+</span><span id="line-139"></span><span>    </span><span class="annot"><span class="hs-identifier">recode</span></span><span class="hs-special">,</span><span>
+</span><span id="line-140"></span><span>    </span><span class="annot"><span class="hs-identifier">recodeWithCondition</span></span><span class="hs-special">,</span><span>
+</span><span id="line-141"></span><span>    </span><span class="annot"><span class="hs-identifier">recodeWithDefault</span></span><span class="hs-special">,</span><span>
+</span><span id="line-142"></span><span>    </span><span class="annot"><span class="hs-identifier">firstOrNothing</span></span><span class="hs-special">,</span><span>
+</span><span id="line-143"></span><span>    </span><span class="annot"><span class="hs-identifier">lastOrNothing</span></span><span class="hs-special">,</span><span>
+</span><span id="line-144"></span><span>    </span><span class="annot"><span class="hs-identifier">splitOn</span></span><span class="hs-special">,</span><span>
+</span><span id="line-145"></span><span>    </span><span class="annot"><span class="hs-identifier">match</span></span><span class="hs-special">,</span><span>
+</span><span id="line-146"></span><span>    </span><span class="annot"><span class="hs-identifier">matchAll</span></span><span class="hs-special">,</span><span>
+</span><span id="line-147"></span><span>    </span><span class="annot"><span class="hs-identifier">parseDate</span></span><span class="hs-special">,</span><span>
+</span><span id="line-148"></span><span>    </span><span class="annot"><span class="hs-identifier">daysBetween</span></span><span class="hs-special">,</span><span>
+</span><span id="line-149"></span><span>    </span><span class="annot"><span class="hs-identifier">bind</span></span><span class="hs-special">,</span><span>
+</span><span id="line-150"></span><span>
+</span><span id="line-151"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Cast / coercion expressions</span></span><span>
+</span><span id="line-152"></span><span>    </span><span class="annot"><span class="hs-identifier">castExpr</span></span><span class="hs-special">,</span><span>
+</span><span id="line-153"></span><span>    </span><span class="annot"><span class="hs-identifier">castExprWithDefault</span></span><span class="hs-special">,</span><span>
+</span><span id="line-154"></span><span>    </span><span class="annot"><span class="hs-identifier">castExprEither</span></span><span class="hs-special">,</span><span>
+</span><span id="line-155"></span><span>    </span><span class="annot"><span class="hs-identifier">unsafeCastExpr</span></span><span class="hs-special">,</span><span>
+</span><span id="line-156"></span><span>    </span><span class="annot"><span class="hs-identifier">toDouble</span></span><span class="hs-special">,</span><span>
+</span><span id="line-157"></span><span>
+</span><span id="line-158"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Typed sort orders</span></span><span>
+</span><span id="line-159"></span><span>    </span><span class="annot"><span class="hs-identifier">TSortOrder</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-160"></span><span>    </span><span class="annot"><span class="hs-identifier">asc</span></span><span class="hs-special">,</span><span>
+</span><span id="line-161"></span><span>    </span><span class="annot"><span class="hs-identifier">desc</span></span><span class="hs-special">,</span><span>
+</span><span id="line-162"></span><span>
+</span><span id="line-163"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Freeze / thaw boundary</span></span><span>
+</span><span id="line-164"></span><span>    </span><span class="annot"><span class="hs-identifier">freeze</span></span><span class="hs-special">,</span><span>
+</span><span id="line-165"></span><span>    </span><span class="annot"><span class="hs-identifier">freezeWithError</span></span><span class="hs-special">,</span><span>
+</span><span id="line-166"></span><span>    </span><span class="annot"><span class="hs-identifier">thaw</span></span><span class="hs-special">,</span><span>
+</span><span id="line-167"></span><span>    </span><span class="annot"><span class="hs-identifier">unsafeFreeze</span></span><span class="hs-special">,</span><span>
+</span><span id="line-168"></span><span>
+</span><span id="line-169"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Typed column access</span></span><span>
+</span><span id="line-170"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-171"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsList</span></span><span class="hs-special">,</span><span>
+</span><span id="line-172"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsIntVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-173"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsDoubleVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-174"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsFloatVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-175"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsUnboxedVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-176"></span><span>    </span><span class="annot"><span class="hs-identifier">toDoubleMatrix</span></span><span class="hs-special">,</span><span>
+</span><span id="line-177"></span><span>    </span><span class="annot"><span class="hs-identifier">toFloatMatrix</span></span><span class="hs-special">,</span><span>
+</span><span id="line-178"></span><span>    </span><span class="annot"><span class="hs-identifier">toIntMatrix</span></span><span class="hs-special">,</span><span>
+</span><span id="line-179"></span><span>
+</span><span id="line-180"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Schema-preserving operations</span></span><span>
+</span><span id="line-181"></span><span>    </span><span class="annot"><span class="hs-identifier">filterWhere</span></span><span class="hs-special">,</span><span>
+</span><span id="line-182"></span><span>    </span><span class="annot"><span class="hs-identifier">filter</span></span><span class="hs-special">,</span><span>
+</span><span id="line-183"></span><span>    </span><span class="annot"><span class="hs-identifier">filterBy</span></span><span class="hs-special">,</span><span>
+</span><span id="line-184"></span><span>    </span><span class="annot"><span class="hs-identifier">filterAllJust</span></span><span class="hs-special">,</span><span>
+</span><span id="line-185"></span><span>    </span><span class="annot"><span class="hs-identifier">filterJust</span></span><span class="hs-special">,</span><span>
+</span><span id="line-186"></span><span>    </span><span class="annot"><span class="hs-identifier">filterNothing</span></span><span class="hs-special">,</span><span>
+</span><span id="line-187"></span><span>    </span><span class="annot"><span class="hs-identifier">filterAllNothing</span></span><span class="hs-special">,</span><span>
+</span><span id="line-188"></span><span>    </span><span class="annot"><span class="hs-identifier">sortBy</span></span><span class="hs-special">,</span><span>
+</span><span id="line-189"></span><span>    </span><span class="annot"><span class="hs-identifier">take</span></span><span class="hs-special">,</span><span>
+</span><span id="line-190"></span><span>    </span><span class="annot"><span class="hs-identifier">takeLast</span></span><span class="hs-special">,</span><span>
+</span><span id="line-191"></span><span>    </span><span class="annot"><span class="hs-identifier">drop</span></span><span class="hs-special">,</span><span>
+</span><span id="line-192"></span><span>    </span><span class="annot"><span class="hs-identifier">dropLast</span></span><span class="hs-special">,</span><span>
+</span><span id="line-193"></span><span>    </span><span class="annot"><span class="hs-identifier">range</span></span><span class="hs-special">,</span><span>
+</span><span id="line-194"></span><span>    </span><span class="annot"><span class="hs-identifier">cube</span></span><span class="hs-special">,</span><span>
+</span><span id="line-195"></span><span>    </span><span class="annot"><span class="hs-identifier">distinct</span></span><span class="hs-special">,</span><span>
+</span><span id="line-196"></span><span>    </span><span class="annot"><span class="hs-identifier">sample</span></span><span class="hs-special">,</span><span>
+</span><span id="line-197"></span><span>    </span><span class="annot"><span class="hs-identifier">shuffle</span></span><span class="hs-special">,</span><span>
+</span><span id="line-198"></span><span>
+</span><span id="line-199"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Schema-modifying operations</span></span><span>
+</span><span id="line-200"></span><span>    </span><span class="annot"><span class="hs-identifier">derive</span></span><span class="hs-special">,</span><span>
+</span><span id="line-201"></span><span>    </span><span class="annot"><span class="hs-identifier">impute</span></span><span class="hs-special">,</span><span>
+</span><span id="line-202"></span><span>    </span><span class="annot"><span class="hs-identifier">select</span></span><span class="hs-special">,</span><span>
+</span><span id="line-203"></span><span>    </span><span class="annot"><span class="hs-identifier">exclude</span></span><span class="hs-special">,</span><span>
+</span><span id="line-204"></span><span>    </span><span class="annot"><span class="hs-identifier">rename</span></span><span class="hs-special">,</span><span>
+</span><span id="line-205"></span><span>    </span><span class="annot"><span class="hs-identifier">renameMany</span></span><span class="hs-special">,</span><span>
+</span><span id="line-206"></span><span>    </span><span class="annot"><span class="hs-identifier">insert</span></span><span class="hs-special">,</span><span>
+</span><span id="line-207"></span><span>    </span><span class="annot"><span class="hs-identifier">insertColumn</span></span><span class="hs-special">,</span><span>
+</span><span id="line-208"></span><span>    </span><span class="annot"><span class="hs-identifier">insertVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-209"></span><span>    </span><span class="annot"><span class="hs-identifier">cloneColumn</span></span><span class="hs-special">,</span><span>
+</span><span id="line-210"></span><span>    </span><span class="annot"><span class="hs-identifier">dropColumn</span></span><span class="hs-special">,</span><span>
+</span><span id="line-211"></span><span>    </span><span class="annot"><span class="hs-identifier">replaceColumn</span></span><span class="hs-special">,</span><span>
+</span><span id="line-212"></span><span>
+</span><span id="line-213"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Metadata</span></span><span>
+</span><span id="line-214"></span><span>    </span><span class="annot"><span class="hs-identifier">dimensions</span></span><span class="hs-special">,</span><span>
+</span><span id="line-215"></span><span>    </span><span class="annot"><span class="hs-identifier">nRows</span></span><span class="hs-special">,</span><span>
+</span><span id="line-216"></span><span>    </span><span class="annot"><span class="hs-identifier">nColumns</span></span><span class="hs-special">,</span><span>
+</span><span id="line-217"></span><span>    </span><span class="annot"><span class="hs-identifier">columnNames</span></span><span class="hs-special">,</span><span>
+</span><span id="line-218"></span><span>
+</span><span id="line-219"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Vertical merge</span></span><span>
+</span><span id="line-220"></span><span>    </span><span class="annot"><span class="hs-identifier">append</span></span><span class="hs-special">,</span><span>
+</span><span id="line-221"></span><span>
+</span><span id="line-222"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Set algebra (topos operations)</span></span><span>
+</span><span id="line-223"></span><span>    </span><span class="annot"><span class="hs-identifier">union</span></span><span class="hs-special">,</span><span>
+</span><span id="line-224"></span><span>    </span><span class="annot"><span class="hs-identifier">intersect</span></span><span class="hs-special">,</span><span>
+</span><span id="line-225"></span><span>    </span><span class="annot"><span class="hs-identifier">difference</span></span><span class="hs-special">,</span><span>
+</span><span id="line-226"></span><span>    </span><span class="annot"><span class="hs-identifier">symmetricDifference</span></span><span class="hs-special">,</span><span>
+</span><span id="line-227"></span><span>
+</span><span id="line-228"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Joins</span></span><span>
+</span><span id="line-229"></span><span>    </span><span class="annot"><span class="hs-identifier">innerJoin</span></span><span class="hs-special">,</span><span>
+</span><span id="line-230"></span><span>    </span><span class="annot"><span class="hs-identifier">leftJoin</span></span><span class="hs-special">,</span><span>
+</span><span id="line-231"></span><span>    </span><span class="annot"><span class="hs-identifier">rightJoin</span></span><span class="hs-special">,</span><span>
+</span><span id="line-232"></span><span>    </span><span class="annot"><span class="hs-identifier">fullOuterJoin</span></span><span class="hs-special">,</span><span>
+</span><span id="line-233"></span><span>
+</span><span id="line-234"></span><span>    </span><span class="annot"><span class="hs-comment">-- * GroupBy and Aggregation</span></span><span>
+</span><span id="line-235"></span><span>    </span><span class="annot"><span class="hs-identifier">groupBy</span></span><span class="hs-special">,</span><span>
+</span><span id="line-236"></span><span>    </span><span class="annot"><span class="hs-keyword">as</span></span><span class="hs-special">,</span><span>
+</span><span id="line-237"></span><span>    </span><span class="annot"><span class="hs-identifier">aggregate</span></span><span class="hs-special">,</span><span>
+</span><span id="line-238"></span><span>    </span><span class="annot"><span class="hs-identifier">aggregateUntyped</span></span><span class="hs-special">,</span><span>
+</span><span id="line-239"></span><span>
+</span><span id="line-240"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Column transformations</span></span><span>
+</span><span id="line-241"></span><span>    </span><span class="annot"><span class="hs-identifier">applyColumn</span></span><span class="hs-special">,</span><span>
+</span><span id="line-242"></span><span>    </span><span class="annot"><span class="hs-identifier">applyMany</span></span><span class="hs-special">,</span><span>
+</span><span id="line-243"></span><span>    </span><span class="annot"><span class="hs-identifier">applyWhere</span></span><span class="hs-special">,</span><span>
+</span><span id="line-244"></span><span>    </span><span class="annot"><span class="hs-identifier">applyAtIndex</span></span><span class="hs-special">,</span><span>
+</span><span id="line-245"></span><span>    </span><span class="annot"><span class="hs-identifier">safeApply</span></span><span class="hs-special">,</span><span>
+</span><span id="line-246"></span><span>    </span><span class="annot"><span class="hs-identifier">deriveWithExpr</span></span><span class="hs-special">,</span><span>
+</span><span id="line-247"></span><span>    </span><span class="annot"><span class="hs-identifier">insertWithDefault</span></span><span class="hs-special">,</span><span>
+</span><span id="line-248"></span><span>    </span><span class="annot"><span class="hs-identifier">insertVectorWithDefault</span></span><span class="hs-special">,</span><span>
+</span><span id="line-249"></span><span>    </span><span class="annot"><span class="hs-identifier">insertUnboxedVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-250"></span><span>    </span><span class="annot"><span class="hs-operator">(|||)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-251"></span><span>
+</span><span id="line-252"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Sampling and splitting</span></span><span>
+</span><span id="line-253"></span><span>    </span><span class="annot"><span class="hs-identifier">randomSplit</span></span><span class="hs-special">,</span><span>
+</span><span id="line-254"></span><span>    </span><span class="annot"><span class="hs-identifier">kFolds</span></span><span class="hs-special">,</span><span>
+</span><span id="line-255"></span><span>    </span><span class="annot"><span class="hs-identifier">selectRows</span></span><span class="hs-special">,</span><span>
+</span><span id="line-256"></span><span>    </span><span class="annot"><span class="hs-identifier">stratifiedSample</span></span><span class="hs-special">,</span><span>
+</span><span id="line-257"></span><span>    </span><span class="annot"><span class="hs-identifier">stratifiedSplit</span></span><span class="hs-special">,</span><span>
+</span><span id="line-258"></span><span>
+</span><span id="line-259"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Frequencies</span></span><span>
+</span><span id="line-260"></span><span>    </span><span class="annot"><span class="hs-identifier">valueCounts</span></span><span class="hs-special">,</span><span>
+</span><span id="line-261"></span><span>    </span><span class="annot"><span class="hs-identifier">valueProportions</span></span><span class="hs-special">,</span><span class="hs-cpp">
+
+#ifdef WITH_TH
+</span><span>    </span><span class="annot"><span class="hs-comment">-- * Template Haskell</span></span><span>
+</span><span id="line-265"></span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchema</span></span><span class="hs-special">,</span><span class="hs-cpp">
+#ifdef WITH_CSV_TH
+</span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchemaFromCsvFile</span></span><span class="hs-special">,</span><span>
+</span><span id="line-268"></span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchemaFromCsvFileWith</span></span><span class="hs-special">,</span><span class="hs-cpp">
+#endif
+</span><span class="hs-cpp">#ifdef WITH_PARQUET_TH
+</span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchemaFromParquetFile</span></span><span class="hs-special">,</span><span class="hs-cpp">
+#endif
+</span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchemaFromType</span></span><span class="hs-special">,</span><span>
+</span><span id="line-274"></span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchemaFromTypeWith</span></span><span class="hs-special">,</span><span>
+</span><span id="line-275"></span><span>    </span><span class="annot"><span class="hs-identifier">SchemaOptions</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-276"></span><span>    </span><span class="annot"><span class="hs-identifier">defaultSchemaOptions</span></span><span class="hs-special">,</span><span class="hs-cpp">
+#endif
+</span><span>
+</span><span id="line-279"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Record bridge (ADT &lt;-&gt; TypedDataFrame)</span></span><span>
+</span><span id="line-280"></span><span>    </span><span class="annot"><span class="hs-identifier">HasSchema</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-281"></span><span>    </span><span class="annot"><span class="hs-identifier">fromRecordsTyped</span></span><span class="hs-special">,</span><span>
+</span><span id="line-282"></span><span>    </span><span class="annot"><span class="hs-identifier">toRecordsTyped</span></span><span class="hs-special">,</span><span>
+</span><span id="line-283"></span><span>
+</span><span id="line-284"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Generics opt-in for schema derivation</span></span><span>
+</span><span id="line-285"></span><span>    </span><span class="annot"><span class="hs-identifier">SchemaOf</span></span><span class="hs-special">,</span><span>
+</span><span id="line-286"></span><span>    </span><span class="annot"><span class="hs-identifier">SchemaOfRaw</span></span><span class="hs-special">,</span><span>
+</span><span id="line-287"></span><span>    </span><span class="annot"><span class="hs-identifier">NameCase</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-288"></span><span>    </span><span class="annot"><span class="hs-identifier">genericToColumns</span></span><span class="hs-special">,</span><span>
+</span><span id="line-289"></span><span>    </span><span class="annot"><span class="hs-identifier">genericFromColumns</span></span><span class="hs-special">,</span><span>
+</span><span id="line-290"></span><span>
+</span><span id="line-291"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Schema type families (for advanced use)</span></span><span>
+</span><span id="line-292"></span><span>    </span><span class="annot"><span class="hs-identifier">Lookup</span></span><span class="hs-special">,</span><span>
+</span><span id="line-293"></span><span>    </span><span class="annot"><span class="hs-identifier">SafeLookup</span></span><span class="hs-special">,</span><span>
+</span><span id="line-294"></span><span>    </span><span class="annot"><span class="hs-identifier">HasName</span></span><span class="hs-special">,</span><span>
+</span><span id="line-295"></span><span>    </span><span class="annot"><span class="hs-identifier">SubsetSchema</span></span><span class="hs-special">,</span><span>
+</span><span id="line-296"></span><span>    </span><span class="annot"><span class="hs-identifier">ExcludeSchema</span></span><span class="hs-special">,</span><span>
+</span><span id="line-297"></span><span>    </span><span class="annot"><span class="hs-identifier">RenameInSchema</span></span><span class="hs-special">,</span><span>
+</span><span id="line-298"></span><span>    </span><span class="annot"><span class="hs-identifier">RenameManyInSchema</span></span><span class="hs-special">,</span><span>
+</span><span id="line-299"></span><span>    </span><span class="annot"><span class="hs-identifier">RemoveColumn</span></span><span class="hs-special">,</span><span>
+</span><span id="line-300"></span><span>    </span><span class="annot"><span class="hs-identifier">Impute</span></span><span class="hs-special">,</span><span>
+</span><span id="line-301"></span><span>    </span><span class="annot"><span class="hs-identifier">SetColumnType</span></span><span class="hs-special">,</span><span>
+</span><span id="line-302"></span><span>    </span><span class="annot"><span class="hs-identifier">Append</span></span><span class="hs-special">,</span><span>
+</span><span id="line-303"></span><span>    </span><span class="annot"><span class="hs-identifier">Reverse</span></span><span class="hs-special">,</span><span>
+</span><span id="line-304"></span><span>    </span><span class="annot"><span class="hs-identifier">StripAllMaybe</span></span><span class="hs-special">,</span><span>
+</span><span id="line-305"></span><span>    </span><span class="annot"><span class="hs-identifier">StripMaybeAt</span></span><span class="hs-special">,</span><span>
+</span><span id="line-306"></span><span>    </span><span class="annot"><span class="hs-identifier">GroupKeyColumns</span></span><span class="hs-special">,</span><span>
+</span><span id="line-307"></span><span>    </span><span class="annot"><span class="hs-identifier">InnerJoinSchema</span></span><span class="hs-special">,</span><span>
+</span><span id="line-308"></span><span>    </span><span class="annot"><span class="hs-identifier">LeftJoinSchema</span></span><span class="hs-special">,</span><span>
+</span><span id="line-309"></span><span>    </span><span class="annot"><span class="hs-identifier">RightJoinSchema</span></span><span class="hs-special">,</span><span>
+</span><span id="line-310"></span><span>    </span><span class="annot"><span class="hs-identifier">FullOuterJoinSchema</span></span><span class="hs-special">,</span><span>
+</span><span id="line-311"></span><span>    </span><span class="annot"><span class="hs-identifier">AssertAbsent</span></span><span class="hs-special">,</span><span>
+</span><span id="line-312"></span><span>    </span><span class="annot"><span class="hs-identifier">AssertAllPresent</span></span><span class="hs-special">,</span><span>
+</span><span id="line-313"></span><span>    </span><span class="annot"><span class="hs-identifier">AssertPresent</span></span><span class="hs-special">,</span><span>
+</span><span id="line-314"></span><span>    </span><span class="annot"><span class="hs-identifier">AssertDisjoint</span></span><span class="hs-special">,</span><span>
+</span><span id="line-315"></span><span>    </span><span class="annot"><span class="hs-identifier">AssertRealColumn</span></span><span class="hs-special">,</span><span>
+</span><span id="line-316"></span><span>    </span><span class="annot"><span class="hs-identifier">AllColumnsReal</span></span><span class="hs-special">,</span><span>
+</span><span id="line-317"></span><span>    </span><span class="annot"><span class="hs-identifier">IsRealType</span></span><span class="hs-special">,</span><span>
+</span><span id="line-318"></span><span>
+</span><span id="line-319"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Constraints</span></span><span>
+</span><span id="line-320"></span><span>    </span><span class="annot"><span class="hs-identifier">KnownSchema</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-321"></span><span>    </span><span class="annot"><span class="hs-identifier">schemaColumnNames</span></span><span class="hs-special">,</span><span>
+</span><span id="line-322"></span><span>    </span><span class="annot"><span class="hs-identifier">AllKnownSymbol</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-323"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-324"></span><span>
+</span><span id="line-325"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Prelude</span></span><span> </span><span class="hs-keyword">hiding</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">drop</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">filter</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">take</span></span><span class="hs-special">)</span><span>
+</span><span id="line-326"></span><span>
+</span><span id="line-327"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Access</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-328"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsDoubleVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-329"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsFloatVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-330"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsIntVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-331"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsList</span></span><span class="hs-special">,</span><span>
+</span><span id="line-332"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsUnboxedVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-333"></span><span>    </span><span class="annot"><span class="hs-identifier">columnAsVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-334"></span><span>    </span><span class="annot"><span class="hs-identifier">toDoubleMatrix</span></span><span class="hs-special">,</span><span>
+</span><span id="line-335"></span><span>    </span><span class="annot"><span class="hs-identifier">toFloatMatrix</span></span><span class="hs-special">,</span><span>
+</span><span id="line-336"></span><span>    </span><span class="annot"><span class="hs-identifier">toIntMatrix</span></span><span class="hs-special">,</span><span>
+</span><span id="line-337"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-338"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Aggregate</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-339"></span><span>    </span><span class="annot"><span class="hs-identifier">aggregate</span></span><span class="hs-special">,</span><span>
+</span><span id="line-340"></span><span>    </span><span class="annot"><span class="hs-identifier">aggregateUntyped</span></span><span class="hs-special">,</span><span>
+</span><span id="line-341"></span><span>    </span><span class="annot"><span class="hs-keyword">as</span></span><span class="hs-special">,</span><span>
+</span><span id="line-342"></span><span>    </span><span class="annot"><span class="hs-identifier">groupBy</span></span><span class="hs-special">,</span><span>
+</span><span id="line-343"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-344"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Apply</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-345"></span><span>    </span><span class="annot"><span class="hs-identifier">applyAtIndex</span></span><span class="hs-special">,</span><span>
+</span><span id="line-346"></span><span>    </span><span class="annot"><span class="hs-identifier">applyColumn</span></span><span class="hs-special">,</span><span>
+</span><span id="line-347"></span><span>    </span><span class="annot"><span class="hs-identifier">applyMany</span></span><span class="hs-special">,</span><span>
+</span><span id="line-348"></span><span>    </span><span class="annot"><span class="hs-identifier">applyWhere</span></span><span class="hs-special">,</span><span>
+</span><span id="line-349"></span><span>    </span><span class="annot"><span class="hs-identifier">deriveWithExpr</span></span><span class="hs-special">,</span><span>
+</span><span id="line-350"></span><span>    </span><span class="annot"><span class="hs-identifier">insertUnboxedVector</span></span><span class="hs-special">,</span><span>
+</span><span id="line-351"></span><span>    </span><span class="annot"><span class="hs-identifier">insertVectorWithDefault</span></span><span class="hs-special">,</span><span>
+</span><span id="line-352"></span><span>    </span><span class="annot"><span class="hs-identifier">insertWithDefault</span></span><span class="hs-special">,</span><span>
+</span><span id="line-353"></span><span>    </span><span class="annot"><span class="hs-identifier">safeApply</span></span><span class="hs-special">,</span><span>
+</span><span id="line-354"></span><span>    </span><span class="annot"><span class="hs-operator">(|||)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-355"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-356"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Sampling</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-357"></span><span>    </span><span class="annot"><span class="hs-identifier">kFolds</span></span><span class="hs-special">,</span><span>
+</span><span id="line-358"></span><span>    </span><span class="annot"><span class="hs-identifier">randomSplit</span></span><span class="hs-special">,</span><span>
+</span><span id="line-359"></span><span>    </span><span class="annot"><span class="hs-identifier">selectRows</span></span><span class="hs-special">,</span><span>
+</span><span id="line-360"></span><span>    </span><span class="annot"><span class="hs-identifier">stratifiedSample</span></span><span class="hs-special">,</span><span>
+</span><span id="line-361"></span><span>    </span><span class="annot"><span class="hs-identifier">stratifiedSplit</span></span><span class="hs-special">,</span><span>
+</span><span id="line-362"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-363"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Expr</span></span><span>
+</span><span id="line-364"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Freeze</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">freeze</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">freezeWithError</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">thaw</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">unsafeFreeze</span></span><span class="hs-special">)</span><span>
+</span><span id="line-365"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Generic</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-366"></span><span>    </span><span class="annot"><span class="hs-identifier">NameCase</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-367"></span><span>    </span><span class="annot"><span class="hs-identifier">SchemaOf</span></span><span class="hs-special">,</span><span>
+</span><span id="line-368"></span><span>    </span><span class="annot"><span class="hs-identifier">SchemaOfRaw</span></span><span class="hs-special">,</span><span>
+</span><span id="line-369"></span><span>    </span><span class="annot"><span class="hs-identifier">genericFromColumns</span></span><span class="hs-special">,</span><span>
+</span><span id="line-370"></span><span>    </span><span class="annot"><span class="hs-identifier">genericToColumns</span></span><span class="hs-special">,</span><span>
+</span><span id="line-371"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-372"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Join</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">fullOuterJoin</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">innerJoin</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">leftJoin</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">rightJoin</span></span><span class="hs-special">)</span><span>
+</span><span id="line-373"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Operations</span></span><span>
+</span><span id="line-374"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Record</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-375"></span><span>    </span><span class="annot"><span class="hs-identifier">HasSchema</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-376"></span><span>    </span><span class="annot"><span class="hs-identifier">fromRecordsTyped</span></span><span class="hs-special">,</span><span>
+</span><span id="line-377"></span><span>    </span><span class="annot"><span class="hs-identifier">toRecordsTyped</span></span><span class="hs-special">,</span><span>
+</span><span id="line-378"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-379"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Schema</span></span><span class="hs-cpp">
+#ifdef WITH_TH
+</span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Typed.TH.html"><span class="hs-identifier">DataFrame.Typed.TH</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-382"></span><span>    </span><span class="annot"><span class="hs-identifier">SchemaOptions</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-383"></span><span>    </span><span class="annot"><span class="hs-identifier">defaultSchemaOptions</span></span><span class="hs-special">,</span><span>
+</span><span id="line-384"></span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchema</span></span><span class="hs-special">,</span><span class="hs-cpp">
+#ifdef WITH_CSV_TH
+</span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchemaFromCsvFile</span></span><span class="hs-special">,</span><span>
+</span><span id="line-387"></span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchemaFromCsvFileWith</span></span><span class="hs-special">,</span><span class="hs-cpp">
+#endif
+</span><span class="hs-cpp">#ifdef WITH_PARQUET_TH
+</span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchemaFromParquetFile</span></span><span class="hs-special">,</span><span class="hs-cpp">
+#endif
+</span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchemaFromType</span></span><span class="hs-special">,</span><span>
+</span><span id="line-393"></span><span>    </span><span class="annot"><span class="hs-identifier">deriveSchemaFromTypeWith</span></span><span class="hs-special">,</span><span>
+</span><span id="line-394"></span><span> </span><span class="hs-special">)</span><span class="hs-cpp">
+#endif
+</span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Types</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-397"></span><span>    </span><span class="annot"><span class="hs-identifier">Column</span></span><span class="hs-special">,</span><span>
+</span><span id="line-398"></span><span>    </span><span class="annot"><span class="hs-identifier">TSortOrder</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-399"></span><span>    </span><span class="annot"><span class="hs-identifier">These</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-400"></span><span>    </span><span class="annot"><span class="hs-identifier">TypedDataFrame</span></span><span class="hs-special">,</span><span>
+</span><span id="line-401"></span><span>    </span><span class="annot"><span class="hs-identifier">TypedGrouped</span></span><span class="hs-special">,</span><span>
+</span><span id="line-402"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-403"></span></pre></body></html>

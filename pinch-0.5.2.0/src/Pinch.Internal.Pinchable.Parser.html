@@ -1,0 +1,253 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE CPP        #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE Rank2Types #-}</span><span>
+</span><span id="line-3"></span><span class="hs-comment">-- |</span><span>
+</span><span id="line-4"></span><span class="hs-comment">-- Module      :  Pinch.Internal.Pinchable.Parser</span><span>
+</span><span id="line-5"></span><span class="hs-comment">-- Copyright   :  (c) Abhinav Gupta 2015</span><span>
+</span><span id="line-6"></span><span class="hs-comment">-- License     :  BSD3</span><span>
+</span><span id="line-7"></span><span class="hs-comment">--</span><span>
+</span><span id="line-8"></span><span class="hs-comment">-- Maintainer  :  Abhinav Gupta &lt;mail@abhinavg.net&gt;</span><span>
+</span><span id="line-9"></span><span class="hs-comment">-- Stability   :  experimental</span><span>
+</span><span id="line-10"></span><span class="hs-comment">--</span><span>
+</span><span id="line-11"></span><span class="hs-comment">-- Implements a continuation based version of the @Either e@ monad.</span><span>
+</span><span id="line-12"></span><span class="hs-comment">--</span><span>
+</span><span id="line-13"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html"><span class="hs-identifier">Pinch.Internal.Pinchable.Parser</span></a></span><span>
+</span><span id="line-14"></span><span>    </span><span class="hs-special">(</span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier">Parser</span></a></span><span>
+</span><span id="line-15"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#runParser"><span class="hs-identifier">runParser</span></a></span><span>
+</span><span id="line-16"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#parserCatch"><span class="hs-identifier">parserCatch</span></a></span><span>
+</span><span id="line-17"></span><span>    </span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-18"></span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Applicative</span></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad</span></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.Fail</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">Fail</span></span><span>
+</span><span id="line-22"></span><span>
+</span><span id="line-23"></span><span>
+</span><span id="line-24"></span><span class="annot"><span class="hs-comment">-- | Failure continuation. Called with the failure message.</span></span><span>
+</span><span id="line-25"></span><span class="hs-keyword">type</span><span> </span><span id="Failure"><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Failure"><span class="hs-identifier hs-var">Failure</span></a></span></span><span>   </span><span id="local-6989586621679104024"><span class="annot"><a href="#local-6989586621679104024"><span class="hs-identifier hs-type">r</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span>  </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679104024"><span class="hs-identifier hs-type">r</span></a></span><span>
+</span><span id="line-26"></span><span class="hs-keyword">type</span><span> </span><span id="Success"><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Success"><span class="hs-identifier hs-var">Success</span></a></span></span><span> </span><span id="local-6989586621679104025"><span class="annot"><a href="#local-6989586621679104025"><span class="hs-identifier hs-type">a</span></a></span></span><span> </span><span id="local-6989586621679104026"><span class="annot"><a href="#local-6989586621679104026"><span class="hs-identifier hs-type">r</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679104025"><span class="hs-identifier hs-type">a</span></a></span><span>       </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679104026"><span class="hs-identifier hs-type">r</span></a></span><span>
+</span><span id="line-27"></span><span class="annot"><span class="hs-comment">-- ^ Success continuation. Called with the result.</span></span><span>
+</span><span id="line-28"></span><span>
+</span><span id="line-29"></span><span class="hs-comment">-- | A simple continuation-based parser.</span><span>
+</span><span id="line-30"></span><span class="hs-comment">--</span><span>
+</span><span id="line-31"></span><span class="hs-comment">-- This is just @Either e a@ in continuation-passing style.</span><span>
+</span><span id="line-32"></span><span class="hs-keyword">newtype</span><span> </span><span id="Parser"><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-var">Parser</span></a></span></span><span> </span><span id="local-6989586621679103945"><span class="annot"><a href="#local-6989586621679103945"><span class="hs-identifier hs-type">a</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="Parser"><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-var">Parser</span></a></span></span><span>
+</span><span id="line-33"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="unParser"><span class="annot"><span class="annottext">forall a. Parser a -&gt; forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="Pinch.Internal.Pinchable.Parser.html#unParser"><span class="hs-identifier hs-var hs-var">unParser</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679103947"><span class="annot"><a href="#local-6989586621679103947"><span class="hs-identifier hs-type">r</span></a></span></span><span class="hs-operator">.</span><span>
+</span><span id="line-34"></span><span>          </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Failure"><span class="hs-identifier hs-type">Failure</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679103947"><span class="hs-identifier hs-type">r</span></a></span><span>    </span><span class="hs-comment">-- Failure continuation</span><span>
+</span><span id="line-35"></span><span>       </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Success"><span class="hs-identifier hs-type">Success</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679103945"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679103947"><span class="hs-identifier hs-type">r</span></a></span><span>  </span><span class="hs-comment">-- Success continuation</span><span>
+</span><span id="line-36"></span><span>       </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679103947"><span class="hs-identifier hs-type">r</span></a></span><span>
+</span><span id="line-37"></span><span>    </span><span class="hs-special">}</span><span> </span><span class="hs-comment">-- TODO can probably track position in the struct</span><span>
+</span><span id="line-38"></span><span>
+</span><span id="line-39"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679104031"><span class="annot"><span class="hs-identifier hs-type">Functor</span></span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-40"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><span class="hs-pragma hs-type">fmap</span></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-41"></span><span>    </span><span id="local-6989586621679104035"><span class="annot"><span class="annottext">fmap :: forall a b. (a -&gt; b) -&gt; Parser a -&gt; Parser b
+</span><span class="hs-identifier hs-var hs-var hs-var">fmap</span></span></span><span> </span><span id="local-6989586621679104036"><span class="annot"><span class="annottext">a -&gt; b
+</span><a href="#local-6989586621679104036"><span class="hs-identifier hs-var">f</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span id="local-6989586621679104037"><span class="annot"><span class="annottext">forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="#local-6989586621679104037"><span class="hs-identifier hs-var">g</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall r. Failure r -&gt; Success b r -&gt; r) -&gt; Parser b
+forall a. (forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+</span><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-var">Parser</span></a></span><span> </span><span class="annot"><span class="annottext">((forall r. Failure r -&gt; Success b r -&gt; r) -&gt; Parser b)
+-&gt; (forall r. Failure r -&gt; Success b r -&gt; r) -&gt; Parser b
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679104038"><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104038"><span class="hs-identifier hs-var">kFail</span></a></span></span><span> </span><span id="local-6989586621679104039"><span class="annot"><span class="annottext">Success b r
+</span><a href="#local-6989586621679104039"><span class="hs-identifier hs-var">kSucc</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Failure r -&gt; Success a r -&gt; r
+forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="#local-6989586621679104037"><span class="hs-identifier hs-var">g</span></a></span><span> </span><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104038"><span class="hs-identifier hs-var">kFail</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Success b r
+</span><a href="#local-6989586621679104039"><span class="hs-identifier hs-var">kSucc</span></a></span><span> </span><span class="annot"><span class="annottext">Success b r -&gt; (a -&gt; b) -&gt; Success a r
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; b
+</span><a href="#local-6989586621679104036"><span class="hs-identifier hs-var">f</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-42"></span><span>
+</span><span id="line-43"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679104046"><span id="local-6989586621679104050"><span id="local-6989586621679104053"><span class="annot"><span class="hs-identifier hs-type">Applicative</span></span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span></span></span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-44"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><span class="hs-pragma hs-type">pure</span></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-45"></span><span>    </span><span id="local-6989586621679104056"><span class="annot"><span class="annottext">pure :: forall a. a -&gt; Parser a
+</span><span class="hs-identifier hs-var hs-var hs-var">pure</span></span></span><span> </span><span id="local-6989586621679104057"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679104057"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+forall a. (forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+</span><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-var">Parser</span></a></span><span> </span><span class="annot"><span class="annottext">((forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a)
+-&gt; (forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span class="annot"><span class="annottext">Failure r
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679104058"><span class="annot"><span class="annottext">Success a r
+</span><a href="#local-6989586621679104058"><span class="hs-identifier hs-var">kSucc</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Success a r
+</span><a href="#local-6989586621679104058"><span class="hs-identifier hs-var">kSucc</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679104057"><span class="hs-identifier hs-var">a</span></a></span><span>
+</span><span id="line-46"></span><span>
+</span><span id="line-47"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="hs-pragma">(</span><span class="hs-pragma">&lt;*&gt;</span><span class="hs-pragma">)</span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-48"></span><span>    </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span id="local-6989586621679104059"><span class="annot"><span class="annottext">forall r. Failure r -&gt; Success (a -&gt; b) r -&gt; r
+</span><a href="#local-6989586621679104059"><span class="hs-identifier hs-var">f'</span></a></span></span><span> </span><span id="local-6989586621679104060"><span class="annot"><span class="annottext">&lt;*&gt; :: forall a b. Parser (a -&gt; b) -&gt; Parser a -&gt; Parser b
+</span><span class="hs-operator hs-var hs-var hs-var">&lt;*&gt;</span></span></span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span id="local-6989586621679104061"><span class="annot"><span class="annottext">forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="#local-6989586621679104061"><span class="hs-identifier hs-var">a'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-49"></span><span>        </span><span class="annot"><span class="annottext">(forall r. Failure r -&gt; Success b r -&gt; r) -&gt; Parser b
+forall a. (forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+</span><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-var">Parser</span></a></span><span> </span><span class="annot"><span class="annottext">((forall r. Failure r -&gt; Success b r -&gt; r) -&gt; Parser b)
+-&gt; (forall r. Failure r -&gt; Success b r -&gt; r) -&gt; Parser b
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679104062"><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104062"><span class="hs-identifier hs-var">kFail</span></a></span></span><span> </span><span id="local-6989586621679104063"><span class="annot"><span class="annottext">Success b r
+</span><a href="#local-6989586621679104063"><span class="hs-identifier hs-var">kSuccB</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-50"></span><span>            </span><span class="annot"><span class="annottext">Failure r -&gt; Success (a -&gt; b) r -&gt; r
+forall r. Failure r -&gt; Success (a -&gt; b) r -&gt; r
+</span><a href="#local-6989586621679104059"><span class="hs-identifier hs-var">f'</span></a></span><span> </span><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104062"><span class="hs-identifier hs-var">kFail</span></a></span><span> </span><span class="annot"><span class="annottext">(Success (a -&gt; b) r -&gt; r) -&gt; Success (a -&gt; b) r -&gt; r
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679104064"><span class="annot"><span class="annottext">a -&gt; b
+</span><a href="#local-6989586621679104064"><span class="hs-identifier hs-var">f</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-51"></span><span>            </span><span class="annot"><span class="annottext">Failure r -&gt; Success a r -&gt; r
+forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="#local-6989586621679104061"><span class="hs-identifier hs-var">a'</span></a></span><span> </span><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104062"><span class="hs-identifier hs-var">kFail</span></a></span><span> </span><span class="annot"><span class="annottext">(Success a r -&gt; r) -&gt; Success a r -&gt; r
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679104065"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679104065"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-52"></span><span>                </span><span class="annot"><span class="annottext">Success b r
+</span><a href="#local-6989586621679104063"><span class="hs-identifier hs-var">kSuccB</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a -&gt; b
+</span><a href="#local-6989586621679104064"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679104065"><span class="hs-identifier hs-var">a</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-53"></span><span>
+</span><span id="line-54"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679104071"><span id="local-6989586621679104075"><span class="annot"><span class="hs-identifier hs-type">Alternative</span></span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span></span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-55"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><span class="hs-pragma hs-type">empty</span></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-56"></span><span>    </span><span id="local-6989586621679104079"><span class="annot"><span class="annottext">empty :: forall a. Parser a
+</span><span class="hs-identifier hs-var hs-var hs-var">empty</span></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+forall a. (forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+</span><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-var">Parser</span></a></span><span> </span><span class="annot"><span class="annottext">((forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a)
+-&gt; (forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679104080"><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104080"><span class="hs-identifier hs-var">kFail</span></a></span></span><span> </span><span class="annot"><span class="annottext">Success a r
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104080"><span class="hs-identifier hs-var">kFail</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><span class="hs-string">&quot;Alternative.empty&quot;</span></span><span>
+</span><span id="line-57"></span><span>
+</span><span id="line-58"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="hs-pragma">(</span><span class="hs-pragma">&lt;|&gt;</span><span class="hs-pragma">)</span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-59"></span><span>    </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span id="local-6989586621679104082"><span class="annot"><span class="annottext">forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="#local-6989586621679104082"><span class="hs-identifier hs-var">l'</span></a></span></span><span> </span><span id="local-6989586621679104083"><span class="annot"><span class="annottext">&lt;|&gt; :: forall a. Parser a -&gt; Parser a -&gt; Parser a
+</span><span class="hs-operator hs-var hs-var hs-var">&lt;|&gt;</span></span></span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span id="local-6989586621679104084"><span class="annot"><span class="annottext">forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="#local-6989586621679104084"><span class="hs-identifier hs-var">r'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-60"></span><span>        </span><span class="annot"><span class="annottext">(forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+forall a. (forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+</span><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-var">Parser</span></a></span><span> </span><span class="annot"><span class="annottext">((forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a)
+-&gt; (forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679104085"><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104085"><span class="hs-identifier hs-var">kFail</span></a></span></span><span> </span><span id="local-6989586621679104086"><span class="annot"><span class="annottext">Success a r
+</span><a href="#local-6989586621679104086"><span class="hs-identifier hs-var">kSucc</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-61"></span><span>            </span><span class="annot"><span class="annottext">Failure r -&gt; Success a r -&gt; r
+forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="#local-6989586621679104082"><span class="hs-identifier hs-var">l'</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span class="annot"><span class="annottext">String
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Failure r -&gt; Success a r -&gt; r
+forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="#local-6989586621679104084"><span class="hs-identifier hs-var">r'</span></a></span><span> </span><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104085"><span class="hs-identifier hs-var">kFail</span></a></span><span> </span><span class="annot"><span class="annottext">Success a r
+</span><a href="#local-6989586621679104086"><span class="hs-identifier hs-var">kSucc</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Success a r
+</span><a href="#local-6989586621679104086"><span class="hs-identifier hs-var">kSucc</span></a></span><span>
+</span><span id="line-62"></span><span>
+</span><span id="line-63"></span><span class="hs-keyword">instance</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Monad</span></span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-64"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><span class="hs-pragma hs-type">return</span></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-65"></span><span>    </span><span id="local-6989586621679104095"><span class="annot"><span class="annottext">return :: forall a. a -&gt; Parser a
+</span><span class="hs-identifier hs-var hs-var hs-var">return</span></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a -&gt; Parser a
+forall a. a -&gt; Parser a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span>
+</span><span id="line-66"></span><span>
+</span><span id="line-67"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="hs-pragma">(</span><span class="hs-pragma">&gt;&gt;</span><span class="hs-pragma">)</span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-68"></span><span>    </span><span id="local-6989586621679104097"><span class="annot"><span class="annottext">&gt;&gt; :: forall a b. Parser a -&gt; Parser b -&gt; Parser b
+</span><span class="hs-operator hs-var hs-var hs-var">(&gt;&gt;)</span></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Parser a -&gt; Parser b -&gt; Parser b
+forall a b. Parser a -&gt; Parser b -&gt; Parser b
+forall (f :: * -&gt; *) a b. Applicative f =&gt; f a -&gt; f b -&gt; f b
+</span><span class="hs-operator hs-var">(*&gt;)</span></span><span>
+</span><span id="line-69"></span><span>
+</span><span id="line-70"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="hs-pragma">(</span><span class="hs-pragma">&gt;&gt;=</span><span class="hs-pragma">)</span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-71"></span><span>    </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span id="local-6989586621679104098"><span class="annot"><span class="annottext">forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="#local-6989586621679104098"><span class="hs-identifier hs-var">a'</span></a></span></span><span> </span><span id="local-6989586621679104099"><span class="annot"><span class="annottext">&gt;&gt;= :: forall a b. Parser a -&gt; (a -&gt; Parser b) -&gt; Parser b
+</span><span class="hs-operator hs-var hs-var hs-var">&gt;&gt;=</span></span></span><span> </span><span id="local-6989586621679104100"><span class="annot"><span class="annottext">a -&gt; Parser b
+</span><a href="#local-6989586621679104100"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-72"></span><span>        </span><span class="annot"><span class="annottext">(forall r. Failure r -&gt; Success b r -&gt; r) -&gt; Parser b
+forall a. (forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+</span><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-var">Parser</span></a></span><span> </span><span class="annot"><span class="annottext">((forall r. Failure r -&gt; Success b r -&gt; r) -&gt; Parser b)
+-&gt; (forall r. Failure r -&gt; Success b r -&gt; r) -&gt; Parser b
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679104101"><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104101"><span class="hs-identifier hs-var">kFail</span></a></span></span><span> </span><span id="local-6989586621679104102"><span class="annot"><span class="annottext">Success b r
+</span><a href="#local-6989586621679104102"><span class="hs-identifier hs-var">kSuccB</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-73"></span><span>            </span><span class="annot"><span class="annottext">Failure r -&gt; Success a r -&gt; r
+forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="#local-6989586621679104098"><span class="hs-identifier hs-var">a'</span></a></span><span> </span><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104101"><span class="hs-identifier hs-var">kFail</span></a></span><span> </span><span class="annot"><span class="annottext">(Success a r -&gt; r) -&gt; Success a r -&gt; r
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679104103"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679104103"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-74"></span><span>            </span><span class="annot"><span class="annottext">Parser b -&gt; forall r. Failure r -&gt; Success b r -&gt; r
+forall a. Parser a -&gt; forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="Pinch.Internal.Pinchable.Parser.html#unParser"><span class="hs-identifier hs-var">unParser</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a -&gt; Parser b
+</span><a href="#local-6989586621679104100"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679104103"><span class="hs-identifier hs-var">a</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104101"><span class="hs-identifier hs-var">kFail</span></a></span><span> </span><span class="annot"><span class="annottext">Success b r
+</span><a href="#local-6989586621679104102"><span class="hs-identifier hs-var">kSuccB</span></a></span><span class="hs-cpp">
+
+#if !MIN_VERSION_base(4,13,0)
+</span><span>    </span><span class="hs-comment">-- Monad(fail) was removed in GHC 8.8.1</span><span>
+</span><span id="line-78"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="hs-pragma">fail</span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-79"></span><span>    </span><span class="hs-identifier">fail</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-identifier">Fail.fail</span><span class="hs-cpp">
+#endif
+</span><span>
+</span><span id="line-82"></span><span class="hs-keyword">instance</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Fail.MonadFail</span></span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-83"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><span class="hs-pragma hs-type">fail</span></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-84"></span><span>    </span><span id="local-6989586621679104109"><span class="annot"><span class="annottext">fail :: forall a. String -&gt; Parser a
+</span><span class="hs-identifier hs-var hs-var hs-var">fail</span></span></span><span> </span><span id="local-6989586621679104110"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679104110"><span class="hs-identifier hs-var">msg</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+forall a. (forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+</span><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-var">Parser</span></a></span><span> </span><span class="annot"><span class="annottext">((forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a)
+-&gt; (forall r. Failure r -&gt; Success a r -&gt; r) -&gt; Parser a
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679104111"><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104111"><span class="hs-identifier hs-var">kFail</span></a></span></span><span> </span><span class="annot"><span class="annottext">Success a r
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Failure r
+</span><a href="#local-6989586621679104111"><span class="hs-identifier hs-var">kFail</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679104110"><span class="hs-identifier hs-var">msg</span></a></span><span>
+</span><span id="line-85"></span><span>
+</span><span id="line-86"></span><span>
+</span><span id="line-87"></span><span class="hs-keyword">instance</span><span> </span><span class="annot"><span class="hs-identifier hs-type">MonadPlus</span></span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-88"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><span class="hs-pragma hs-type">mzero</span></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-89"></span><span>    </span><span id="local-6989586621679104122"><span class="annot"><span class="annottext">mzero :: forall a. Parser a
+</span><span class="hs-identifier hs-var hs-var hs-var">mzero</span></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Parser a
+forall a. Parser a
+forall (f :: * -&gt; *) a. Alternative f =&gt; f a
+</span><span class="hs-identifier hs-var">empty</span></span><span>
+</span><span id="line-90"></span><span>
+</span><span id="line-91"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><span class="hs-pragma hs-type">mplus</span></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-92"></span><span>    </span><span id="local-6989586621679104125"><span class="annot"><span class="annottext">mplus :: forall a. Parser a -&gt; Parser a -&gt; Parser a
+</span><span class="hs-identifier hs-var hs-var hs-var">mplus</span></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Parser a -&gt; Parser a -&gt; Parser a
+forall a. Parser a -&gt; Parser a -&gt; Parser a
+forall (f :: * -&gt; *) a. Alternative f =&gt; f a -&gt; f a -&gt; f a
+</span><span class="hs-operator hs-var">(&lt;|&gt;)</span></span><span>
+</span><span id="line-93"></span><span>
+</span><span id="line-94"></span><span class="annot"><span class="hs-comment">-- | Run a @Parser@ and return the result inside an @Either@.</span></span><span>
+</span><span id="line-95"></span><span id="local-6989586621679104014"><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#runParser"><span class="hs-identifier hs-type">runParser</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679104014"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Either</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="annot"><a href="#local-6989586621679104014"><span class="hs-identifier hs-type">a</span></a></span></span><span>
+</span><span id="line-96"></span><span id="runParser"><span class="annot"><span class="annottext">runParser :: forall a. Parser a -&gt; Either String a
+</span><a href="Pinch.Internal.Pinchable.Parser.html#runParser"><span class="hs-identifier hs-var hs-var">runParser</span></a></span></span><span> </span><span id="local-6989586621679104126"><span class="annot"><span class="annottext">Parser a
+</span><a href="#local-6989586621679104126"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Parser a -&gt; forall r. Failure r -&gt; Success a r -&gt; r
+forall a. Parser a -&gt; forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="Pinch.Internal.Pinchable.Parser.html#unParser"><span class="hs-identifier hs-var">unParser</span></a></span><span> </span><span class="annot"><span class="annottext">Parser a
+</span><a href="#local-6989586621679104126"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Failure (Either String a)
+forall a b. a -&gt; Either a b
+</span><span class="hs-identifier hs-var">Left</span></span><span> </span><span class="annot"><span class="annottext">Success a (Either String a)
+forall a b. b -&gt; Either a b
+</span><span class="hs-identifier hs-var">Right</span></span><span>
+</span><span id="line-97"></span><span>
+</span><span id="line-98"></span><span class="annot"><span class="hs-comment">-- | Allows handling parse errors.</span></span><span>
+</span><span id="line-99"></span><span id="local-6989586621679104018"><span id="local-6989586621679104019"><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#parserCatch"><span class="hs-identifier hs-type">parserCatch</span></a></span><span>
+</span><span id="line-100"></span><span>    </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679104018"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679104019"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679104018"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679104019"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#Parser"><span class="hs-identifier hs-type">Parser</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679104019"><span class="hs-identifier hs-type">b</span></a></span></span></span><span>
+</span><span id="line-101"></span><span id="parserCatch"><span class="annot"><span class="annottext">parserCatch :: forall a b.
+Parser a -&gt; (String -&gt; Parser b) -&gt; (a -&gt; Parser b) -&gt; Parser b
+</span><a href="Pinch.Internal.Pinchable.Parser.html#parserCatch"><span class="hs-identifier hs-var hs-var">parserCatch</span></a></span></span><span> </span><span id="local-6989586621679104127"><span class="annot"><span class="annottext">Parser a
+</span><a href="#local-6989586621679104127"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span id="local-6989586621679104128"><span class="annot"><span class="annottext">String -&gt; Parser b
+</span><a href="#local-6989586621679104128"><span class="hs-identifier hs-var">f</span></a></span></span><span> </span><span id="local-6989586621679104129"><span class="annot"><span class="annottext">a -&gt; Parser b
+</span><a href="#local-6989586621679104129"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Parser a -&gt; forall r. Failure r -&gt; Success a r -&gt; r
+forall a. Parser a -&gt; forall r. Failure r -&gt; Success a r -&gt; r
+</span><a href="Pinch.Internal.Pinchable.Parser.html#unParser"><span class="hs-identifier hs-var">unParser</span></a></span><span> </span><span class="annot"><span class="annottext">Parser a
+</span><a href="#local-6989586621679104127"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">String -&gt; Parser b
+</span><a href="#local-6989586621679104128"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; Parser b
+</span><a href="#local-6989586621679104129"><span class="hs-identifier hs-var">g</span></a></span><span>
+</span><span id="line-102"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="Pinch.Internal.Pinchable.Parser.html#parserCatch"><span class="hs-pragma hs-type">parserCatch</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-103"></span></pre></body></html>

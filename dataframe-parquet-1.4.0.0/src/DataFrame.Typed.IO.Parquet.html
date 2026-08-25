@@ -1,0 +1,186 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE AllowAmbiguousTypes #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE TypeApplications #-}</span><span>
+</span><span id="line-4"></span><span>
+</span><span id="line-5"></span><span class="annot"><span class="hs-comment">{- | Typed Parquet reading.
+
+The reader validates the file against a type-level schema as it loads, supplied
+by type application:
+
+@
+type Trips = '[Column \&quot;id\&quot; Int, Column \&quot;fare\&quot; Double]
+
+trips &lt;- readParquet \@Trips \&quot;trips.parquet\&quot;   -- IO (TypedDataFrame Trips)
+@
+
+'readParquet' (and 'readParquetWithOpts'\/'readParquetFiles') throw a
+'DataFrameException' on schema mismatch; 'readParquetWithError' returns the
+mismatch as an 'Either' instead.
+-}</span></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Typed.IO.Parquet.html"><span class="hs-identifier">DataFrame.Typed.IO.Parquet</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-21"></span><span>    </span><span class="annot"><a href="DataFrame.Typed.IO.Parquet.html#readParquet"><span class="hs-identifier">readParquet</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-22"></span><span>    </span><span class="annot"><a href="DataFrame.Typed.IO.Parquet.html#readParquetWithError"><span class="hs-identifier">readParquetWithError</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-23"></span><span>    </span><span class="annot"><a href="DataFrame.Typed.IO.Parquet.html#readParquetWithOpts"><span class="hs-identifier">readParquetWithOpts</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-24"></span><span>    </span><span class="annot"><a href="DataFrame.Typed.IO.Parquet.html#readParquetFiles"><span class="hs-identifier">readParquetFiles</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-25"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-26"></span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Applicative</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-operator">(&lt;|&gt;)</span></span><span class="hs-special">)</span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Exception</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">SomeException</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">try</span></span><span class="hs-special">)</span><span>
+</span><span id="line-29"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-30"></span><span>
+</span><span id="line-31"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.html"><span class="hs-identifier">DataFrame.IO.Parquet</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.IO.Parquet.html#ParquetReadOptions"><span class="hs-identifier">ParquetReadOptions</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.html#defaultParquetReadOptions"><span class="hs-identifier">defaultParquetReadOptions</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-32"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.html"><span class="hs-identifier">DataFrame.IO.Parquet</span></a></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">Parquet</span></span><span>
+</span><span id="line-33"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Freeze</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">freezeOrThrow</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">freezeWithError</span></span><span class="hs-special">)</span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Schema</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">KnownSchema</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">schemaColumnNames</span></span><span class="hs-special">)</span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Typed.Types</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">TypedDataFrame</span></span><span class="hs-special">)</span><span>
+</span><span id="line-36"></span><span>
+</span><span id="line-37"></span><span class="annot"><span class="hs-comment">{- | Read only the columns @cols@ names, unless the caller selected columns
+themselves. Parquet supplies the element types, so the schema contributes the
+projection and the freeze checks the types.
+-}</span></span><span>
+</span><span id="line-41"></span><span class="annot"><a href="DataFrame.Typed.IO.Parquet.html#schemaOptions"><span class="hs-identifier hs-type">schemaOptions</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-42"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679155454"><span class="annot"><a href="#local-6989586621679155454"><span class="hs-identifier hs-type">cols</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">KnownSchema</span></span><span> </span><span class="annot"><a href="#local-6989586621679155454"><span class="hs-identifier hs-type">cols</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.html#ParquetReadOptions"><span class="hs-identifier hs-type">ParquetReadOptions</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.html#ParquetReadOptions"><span class="hs-identifier hs-type">ParquetReadOptions</span></a></span><span>
+</span><span id="line-43"></span><span id="schemaOptions"><span class="annot"><span class="annottext">schemaOptions :: forall (cols :: [*]).
+KnownSchema cols =&gt;
+ParquetReadOptions -&gt; ParquetReadOptions
+</span><a href="DataFrame.Typed.IO.Parquet.html#schemaOptions"><span class="hs-identifier hs-var hs-var">schemaOptions</span></a></span></span><span> </span><span id="local-6989586621679155507"><span class="annot"><span class="annottext">ParquetReadOptions
+</span><a href="#local-6989586621679155507"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-44"></span><span>    </span><span class="annot"><span class="annottext">ParquetReadOptions
+</span><a href="#local-6989586621679155507"><span class="hs-identifier hs-var">opts</span></a></span><span>
+</span><span id="line-45"></span><span>        </span><span class="hs-special">{</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.html#selectedColumns"><span class="hs-identifier hs-var">selectedColumns</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="DataFrame.IO.Parquet.html#selectedColumns"><span class="hs-identifier hs-var">selectedColumns</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679155507"><span class="hs-identifier hs-type">opts</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;|&gt;</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">schemaColumnNames</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679155454"><span class="hs-identifier hs-type">cols</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-46"></span><span>        </span><span class="hs-special">}</span><span>
+</span><span id="line-47"></span><span>
+</span><span id="line-48"></span><span class="annot"><span class="hs-comment">{- | Read a Parquet file into a typed DataFrame, throwing on schema mismatch.
+Reads only the columns @cols@ names.
+
+==== __Example__
+@
+ghci&gt; trips &lt;- readParquet \@Trips \&quot;trips.parquet\&quot;
+@
+-}</span></span><span>
+</span><span id="line-56"></span><span class="annot"><a href="DataFrame.Typed.IO.Parquet.html#readParquet"><span class="hs-identifier hs-type">readParquet</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-57"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679155464"><span class="annot"><a href="#local-6989586621679155464"><span class="hs-identifier hs-type">cols</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">KnownSchema</span></span><span> </span><span class="annot"><a href="#local-6989586621679155464"><span class="hs-identifier hs-type">cols</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">FilePath</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">TypedDataFrame</span></span><span> </span><span class="annot"><a href="#local-6989586621679155464"><span class="hs-identifier hs-type">cols</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-58"></span><span id="readParquet"><span class="annot"><span class="annottext">readParquet :: forall (cols :: [*]).
+KnownSchema cols =&gt;
+FilePath -&gt; IO (TypedDataFrame cols)
+</span><a href="DataFrame.Typed.IO.Parquet.html#readParquet"><span class="hs-identifier hs-var hs-var">readParquet</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">forall (cols :: [*]).
+KnownSchema cols =&gt;
+ParquetReadOptions -&gt; FilePath -&gt; IO (TypedDataFrame cols)
+</span><a href="DataFrame.Typed.IO.Parquet.html#readParquetWithOpts"><span class="hs-identifier hs-var">readParquetWithOpts</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679155464"><span class="hs-identifier hs-type">cols</span></a></span><span> </span><span class="annot"><span class="annottext">ParquetReadOptions
+</span><a href="DataFrame.IO.Parquet.html#defaultParquetReadOptions"><span class="hs-identifier hs-var">defaultParquetReadOptions</span></a></span><span>
+</span><span id="line-59"></span><span>
+</span><span id="line-60"></span><span class="annot"><span class="hs-comment">{- | Read a Parquet file, returning a descriptive error on schema mismatch or
+a missing column instead of throwing.
+
+==== __Example__
+@
+ghci&gt; readParquetWithError \@Trips \&quot;trips.parquet\&quot;
+Right (TDF ...)
+@
+-}</span></span><span>
+</span><span id="line-69"></span><span class="annot"><a href="DataFrame.Typed.IO.Parquet.html#readParquetWithError"><span class="hs-identifier hs-type">readParquetWithError</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-70"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679155469"><span class="annot"><a href="#local-6989586621679155469"><span class="hs-identifier hs-type">cols</span></a></span></span><span class="hs-operator">.</span><span>
+</span><span id="line-71"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">KnownSchema</span></span><span> </span><span class="annot"><a href="#local-6989586621679155469"><span class="hs-identifier hs-type">cols</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span>
+</span><span id="line-72"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">FilePath</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Either</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">TypedDataFrame</span></span><span> </span><span class="annot"><a href="#local-6989586621679155469"><span class="hs-identifier hs-type">cols</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-73"></span><span id="readParquetWithError"><span class="annot"><span class="annottext">readParquetWithError :: forall (cols :: [*]).
+KnownSchema cols =&gt;
+FilePath -&gt; IO (Either Text (TypedDataFrame cols))
+</span><a href="DataFrame.Typed.IO.Parquet.html#readParquetWithError"><span class="hs-identifier hs-var hs-var">readParquetWithError</span></a></span></span><span> </span><span id="local-6989586621679155522"><span class="annot"><span class="annottext">FilePath
+</span><a href="#local-6989586621679155522"><span class="hs-identifier hs-var">path</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-74"></span><span>    </span><span id="local-6989586621679155523"><span class="annot"><a href="#local-6989586621679155523"><span class="hs-identifier hs-var">r</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span>
+</span><span id="line-75"></span><span>        </span><span class="annot"><span class="annottext">IO DataFrame -&gt; IO (Either SomeException DataFrame)
+forall e a. Exception e =&gt; IO a -&gt; IO (Either e a)
+</span><span class="hs-identifier hs-var">try</span></span><span>
+</span><span id="line-76"></span><span>            </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ParquetReadOptions -&gt; FilePath -&gt; IO DataFrame
+</span><a href="DataFrame.IO.Parquet.html#readParquetWithOpts"><span class="hs-identifier hs-var">Parquet.readParquetWithOpts</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall (cols :: [*]).
+KnownSchema cols =&gt;
+ParquetReadOptions -&gt; ParquetReadOptions
+</span><a href="DataFrame.Typed.IO.Parquet.html#schemaOptions"><span class="hs-identifier hs-var">schemaOptions</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679155469"><span class="hs-identifier hs-type">cols</span></a></span><span> </span><span class="annot"><span class="annottext">ParquetReadOptions
+</span><a href="DataFrame.IO.Parquet.html#defaultParquetReadOptions"><span class="hs-identifier hs-var">defaultParquetReadOptions</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">FilePath
+</span><a href="#local-6989586621679155522"><span class="hs-identifier hs-var">path</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-77"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><a href="#local-6989586621679155523"><span class="hs-identifier hs-type">r</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-78"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Left</span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679155525"><span class="annot"><span class="annottext">SomeException
+</span><a href="#local-6989586621679155525"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">SomeException</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Either Text (TypedDataFrame cols)
+forall a b. a -&gt; Either a b
+</span><span class="hs-identifier hs-var">Left</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">FilePath -&gt; Text
+</span><span class="hs-identifier hs-var">T.pack</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">SomeException -&gt; FilePath
+forall a. Show a =&gt; a -&gt; FilePath
+</span><span class="hs-identifier hs-var">show</span></span><span> </span><span class="annot"><span class="annottext">SomeException
+</span><a href="#local-6989586621679155525"><span class="hs-identifier hs-var">e</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-79"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Right</span></span><span> </span><span id="local-6989586621679155528"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679155528"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">DataFrame -&gt; Either Text (TypedDataFrame cols)
+forall (cols :: [*]).
+KnownSchema cols =&gt;
+DataFrame -&gt; Either Text (TypedDataFrame cols)
+</span><span class="hs-identifier hs-var">freezeWithError</span></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679155528"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-80"></span><span>
+</span><span id="line-81"></span><span class="annot"><span class="hs-comment">{- | Read a Parquet file with custom options, throwing on schema mismatch. The
+schema still supplies the column selection; an explicit 'selectedColumns'
+takes precedence.
+
+==== __Example__
+@
+ghci&gt; trips &lt;- readParquetWithOpts \@Trips defaultParquetReadOptions{rowRange = Just (0, 10)} \&quot;trips.parquet\&quot;
+@
+-}</span></span><span>
+</span><span id="line-90"></span><span class="annot"><a href="DataFrame.Typed.IO.Parquet.html#readParquetWithOpts"><span class="hs-identifier hs-type">readParquetWithOpts</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-91"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679155468"><span class="annot"><a href="#local-6989586621679155468"><span class="hs-identifier hs-type">cols</span></a></span></span><span class="hs-operator">.</span><span>
+</span><span id="line-92"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">KnownSchema</span></span><span> </span><span class="annot"><a href="#local-6989586621679155468"><span class="hs-identifier hs-type">cols</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span>
+</span><span id="line-93"></span><span>    </span><span class="annot"><a href="DataFrame.IO.Parquet.html#ParquetReadOptions"><span class="hs-identifier hs-type">ParquetReadOptions</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">FilePath</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">TypedDataFrame</span></span><span> </span><span class="annot"><a href="#local-6989586621679155468"><span class="hs-identifier hs-type">cols</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-94"></span><span id="readParquetWithOpts"><span class="annot"><span class="annottext">readParquetWithOpts :: forall (cols :: [*]).
+KnownSchema cols =&gt;
+ParquetReadOptions -&gt; FilePath -&gt; IO (TypedDataFrame cols)
+</span><a href="DataFrame.Typed.IO.Parquet.html#readParquetWithOpts"><span class="hs-identifier hs-var hs-var">readParquetWithOpts</span></a></span></span><span> </span><span id="local-6989586621679155533"><span class="annot"><span class="annottext">ParquetReadOptions
+</span><a href="#local-6989586621679155533"><span class="hs-identifier hs-var">opts</span></a></span></span><span> </span><span id="local-6989586621679155534"><span class="annot"><span class="annottext">FilePath
+</span><a href="#local-6989586621679155534"><span class="hs-identifier hs-var">path</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-95"></span><span>    </span><span class="annot"><span class="annottext">ParquetReadOptions -&gt; FilePath -&gt; IO DataFrame
+</span><a href="DataFrame.IO.Parquet.html#readParquetWithOpts"><span class="hs-identifier hs-var">Parquet.readParquetWithOpts</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall (cols :: [*]).
+KnownSchema cols =&gt;
+ParquetReadOptions -&gt; ParquetReadOptions
+</span><a href="DataFrame.Typed.IO.Parquet.html#schemaOptions"><span class="hs-identifier hs-var">schemaOptions</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679155468"><span class="hs-identifier hs-type">cols</span></a></span><span> </span><span class="annot"><span class="annottext">ParquetReadOptions
+</span><a href="#local-6989586621679155533"><span class="hs-identifier hs-var">opts</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">FilePath
+</span><a href="#local-6989586621679155534"><span class="hs-identifier hs-var">path</span></a></span><span>
+</span><span id="line-96"></span><span>        </span><span class="annot"><span class="annottext">IO DataFrame
+-&gt; (DataFrame -&gt; IO (TypedDataFrame cols))
+-&gt; IO (TypedDataFrame cols)
+forall a b. IO a -&gt; (a -&gt; IO b) -&gt; IO b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; (a -&gt; m b) -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;=</span></span><span> </span><span class="annot"><span class="annottext">forall (cols :: [*]).
+KnownSchema cols =&gt;
+DataFrame -&gt; IO (TypedDataFrame cols)
+</span><span class="hs-identifier hs-var">freezeOrThrow</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679155468"><span class="hs-identifier hs-type">cols</span></a></span><span>
+</span><span id="line-97"></span><span>
+</span><span id="line-98"></span><span class="annot"><span class="hs-comment">{- | Read a directory\/glob of Parquet files into a typed DataFrame.
+
+==== __Example__
+@
+ghci&gt; trips &lt;- readParquetFiles \@Trips \&quot;.\/data\/trips\/*.parquet\&quot;
+@
+-}</span></span><span>
+</span><span id="line-105"></span><span class="annot"><a href="DataFrame.Typed.IO.Parquet.html#readParquetFiles"><span class="hs-identifier hs-type">readParquetFiles</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-106"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679155535"><span class="annot"><a href="#local-6989586621679155535"><span class="hs-identifier hs-type">cols</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">KnownSchema</span></span><span> </span><span class="annot"><a href="#local-6989586621679155535"><span class="hs-identifier hs-type">cols</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">FilePath</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">TypedDataFrame</span></span><span> </span><span class="annot"><a href="#local-6989586621679155535"><span class="hs-identifier hs-type">cols</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-107"></span><span id="readParquetFiles"><span class="annot"><span class="annottext">readParquetFiles :: forall (cols :: [*]).
+KnownSchema cols =&gt;
+FilePath -&gt; IO (TypedDataFrame cols)
+</span><a href="DataFrame.Typed.IO.Parquet.html#readParquetFiles"><span class="hs-identifier hs-var hs-var">readParquetFiles</span></a></span></span><span> </span><span id="local-6989586621679155540"><span class="annot"><span class="annottext">FilePath
+</span><a href="#local-6989586621679155540"><span class="hs-identifier hs-var">path</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-108"></span><span>    </span><span class="annot"><span class="annottext">ParquetReadOptions -&gt; FilePath -&gt; IO DataFrame
+</span><a href="DataFrame.IO.Parquet.html#readParquetFilesWithOpts"><span class="hs-identifier hs-var">Parquet.readParquetFilesWithOpts</span></a></span><span>
+</span><span id="line-109"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall (cols :: [*]).
+KnownSchema cols =&gt;
+ParquetReadOptions -&gt; ParquetReadOptions
+</span><a href="DataFrame.Typed.IO.Parquet.html#schemaOptions"><span class="hs-identifier hs-var">schemaOptions</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679155535"><span class="hs-identifier hs-type">cols</span></a></span><span> </span><span class="annot"><span class="annottext">ParquetReadOptions
+</span><a href="DataFrame.IO.Parquet.html#defaultParquetReadOptions"><span class="hs-identifier hs-var">defaultParquetReadOptions</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-110"></span><span>        </span><span class="annot"><span class="annottext">FilePath
+</span><a href="#local-6989586621679155540"><span class="hs-identifier hs-var">path</span></a></span><span>
+</span><span id="line-111"></span><span>        </span><span class="annot"><span class="annottext">IO DataFrame
+-&gt; (DataFrame -&gt; IO (TypedDataFrame cols))
+-&gt; IO (TypedDataFrame cols)
+forall a b. IO a -&gt; (a -&gt; IO b) -&gt; IO b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; (a -&gt; m b) -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;=</span></span><span> </span><span class="annot"><span class="annottext">forall (cols :: [*]).
+KnownSchema cols =&gt;
+DataFrame -&gt; IO (TypedDataFrame cols)
+</span><span class="hs-identifier hs-var">freezeOrThrow</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679155535"><span class="hs-identifier hs-type">cols</span></a></span><span>
+</span><span id="line-112"></span></pre></body></html>

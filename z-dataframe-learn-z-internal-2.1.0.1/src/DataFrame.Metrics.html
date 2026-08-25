@@ -1,0 +1,1000 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE TypeApplications #-}</span><span>
+</span><span id="line-3"></span><span>
+</span><span id="line-4"></span><span class="annot"><span class="hs-comment">{- | Evaluation metrics for fitted models. The everyday entry point is
+'evaluate', which applies a model's prediction expression and a truth column to
+a frame and folds a metric &#8212; no manual @interpret@/extract plumbing. Metrics are
+plain functions (@type Metric = Vector -&gt; Vector -&gt; Double@), so you pass @mse@
+or @accuracy@ directly. Classification metrics handle multiclass via 'Average';
+'classificationReport' / 'regressionReport' bundle the common numbers with a
+scikit-learn-style 'Show'.
+-}</span></span><span>
+</span><span id="line-12"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html"><span class="hs-identifier">DataFrame.Metrics</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Metric type + evaluation</span></span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#Metric"><span class="hs-identifier">Metric</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#evaluate"><span class="hs-identifier">evaluate</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#predictColumn"><span class="hs-identifier">predictColumn</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#columnOf"><span class="hs-identifier">columnOf</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span>
+</span><span id="line-19"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Regression metrics</span></span><span>
+</span><span id="line-20"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#mse"><span class="hs-identifier">mse</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-21"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#rmse"><span class="hs-identifier">rmse</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-22"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#mae"><span class="hs-identifier">mae</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-23"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#r2"><span class="hs-identifier">r2</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-24"></span><span>
+</span><span id="line-25"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Classification metrics</span></span><span>
+</span><span id="line-26"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#accuracy"><span class="hs-identifier">accuracy</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-27"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#logLoss"><span class="hs-identifier">logLoss</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-28"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#Average"><span class="hs-identifier">Average</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-29"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#precision"><span class="hs-identifier">precision</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-30"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#recall"><span class="hs-identifier">recall</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-31"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#f1"><span class="hs-identifier">f1</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-32"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#rocAuc"><span class="hs-identifier">rocAuc</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-33"></span><span>
+</span><span id="line-34"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Per-class helpers (for reports)</span></span><span>
+</span><span id="line-35"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#classCounts"><span class="hs-identifier">classCounts</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-36"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#precOf"><span class="hs-identifier">precOf</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-37"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#recOf"><span class="hs-identifier">recOf</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-38"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#f1Of"><span class="hs-identifier">f1Of</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-39"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-40"></span><span>
+</span><span id="line-41"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Either</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">fromRight</span></span><span class="hs-special">)</span><span>
+</span><span id="line-42"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.List</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">nub</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">sort</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">sortBy</span></span><span class="hs-special">)</span><span>
+</span><span id="line-43"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Ord</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">comparing</span></span><span class="hs-special">)</span><span>
+</span><span id="line-44"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-45"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-46"></span><span>
+</span><span id="line-47"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Column</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">TypedColumn</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">toVector</span></span><span class="hs-special">)</span><span>
+</span><span id="line-48"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">DataFrame</span></span><span class="hs-special">)</span><span>
+</span><span id="line-49"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span class="hs-special">)</span><span>
+</span><span id="line-50"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Interpreter</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">interpret</span></span><span class="hs-special">)</span><span>
+</span><span id="line-51"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Operations.Transformations</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">derive</span></span><span class="hs-special">)</span><span>
+</span><span id="line-52"></span><span>
+</span><span id="line-53"></span><span class="annot"><span class="hs-comment">-- | A metric maps predictions and ground truth to a scalar score.</span></span><span>
+</span><span id="line-54"></span><span class="hs-keyword">type</span><span> </span><span id="Metric"><span class="annot"><a href="DataFrame.Metrics.html#Metric"><span class="hs-identifier hs-var">Metric</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-55"></span><span>
+</span><span id="line-56"></span><span class="annot"><span class="hs-comment">{- | Evaluate a model's prediction expression against a truth column on a frame.
+
+&gt; evaluate rmse (linearExpr model) (F.col @Double &quot;target&quot;) df
+&gt; evaluate accuracy (logisticDecisionExpr model) (F.col @Double &quot;label&quot;) df
+-}</span></span><span>
+</span><span id="line-61"></span><span class="annot"><a href="DataFrame.Metrics.html#evaluate"><span class="hs-identifier hs-type">evaluate</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#Metric"><span class="hs-identifier hs-type">Metric</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-62"></span><span id="evaluate"><span class="annot"><span class="annottext">evaluate :: Metric -&gt; Expr Double -&gt; Expr Double -&gt; DataFrame -&gt; Double
+</span><a href="DataFrame.Metrics.html#evaluate"><span class="hs-identifier hs-var hs-var">evaluate</span></a></span></span><span> </span><span id="local-6989586621679128723"><span class="annot"><span class="annottext">Metric
+</span><a href="#local-6989586621679128723"><span class="hs-identifier hs-var">metric</span></a></span></span><span> </span><span id="local-6989586621679128724"><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679128724"><span class="hs-identifier hs-var">predExpr</span></a></span></span><span> </span><span id="local-6989586621679128725"><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679128725"><span class="hs-identifier hs-var">truthExpr</span></a></span></span><span> </span><span id="local-6989586621679128726"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679128726"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-63"></span><span>    </span><span class="annot"><span class="annottext">Metric
+</span><a href="#local-6989586621679128723"><span class="hs-identifier hs-var">metric</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DataFrame -&gt; Expr Double -&gt; Vector Double
+</span><a href="DataFrame.Metrics.html#columnOf"><span class="hs-identifier hs-var">columnOf</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679128726"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679128724"><span class="hs-identifier hs-var">predExpr</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DataFrame -&gt; Expr Double -&gt; Vector Double
+</span><a href="DataFrame.Metrics.html#columnOf"><span class="hs-identifier hs-var">columnOf</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679128726"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679128725"><span class="hs-identifier hs-var">truthExpr</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-64"></span><span>
+</span><span id="line-65"></span><span class="annot"><span class="hs-comment">-- | Add a model's prediction expression to a frame as a named column.</span></span><span>
+</span><span id="line-66"></span><span class="annot"><a href="DataFrame.Metrics.html#predictColumn"><span class="hs-identifier hs-type">predictColumn</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span>
+</span><span id="line-67"></span><span id="predictColumn"><span class="annot"><span class="annottext">predictColumn :: Text -&gt; Expr Double -&gt; DataFrame -&gt; DataFrame
+</span><a href="DataFrame.Metrics.html#predictColumn"><span class="hs-identifier hs-var hs-var">predictColumn</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Expr Double -&gt; DataFrame -&gt; DataFrame
+forall a. Columnable a =&gt; Text -&gt; Expr a -&gt; DataFrame -&gt; DataFrame
+</span><span class="hs-identifier hs-var">derive</span></span><span>
+</span><span id="line-68"></span><span>
+</span><span id="line-69"></span><span class="annot"><span class="hs-comment">-- | Interpret an expression to a @Double@ vector over a frame.</span></span><span>
+</span><span id="line-70"></span><span class="annot"><a href="DataFrame.Metrics.html#columnOf"><span class="hs-identifier hs-type">columnOf</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-71"></span><span id="columnOf"><span class="annot"><span class="annottext">columnOf :: DataFrame -&gt; Expr Double -&gt; Vector Double
+</span><a href="DataFrame.Metrics.html#columnOf"><span class="hs-identifier hs-var hs-var">columnOf</span></a></span></span><span> </span><span id="local-6989586621679128727"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679128727"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span id="local-6989586621679128728"><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679128728"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">forall a.
+Columnable a =&gt;
+DataFrame -&gt; Expr a -&gt; Either DataFrameException (TypedColumn a)
+</span><span class="hs-identifier hs-var">interpret</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679128727"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679128728"><span class="hs-identifier hs-var">e</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-72"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Right</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">TColumn</span></span><span> </span><span id="local-6989586621679128738"><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679128738"><span class="hs-identifier hs-var">c</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Vector Double
+-&gt; Either DataFrameException (Vector Double) -&gt; Vector Double
+forall b a. b -&gt; Either a b -&gt; b
+</span><span class="hs-identifier hs-var">fromRight</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+forall a. Unbox a =&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.empty</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a (v :: * -&gt; *).
+(Vector v a, Columnable a) =&gt;
+Column -&gt; Either DataFrameException (v a)
+</span><span class="hs-identifier hs-var">toVector</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679128738"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-73"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Left</span></span><span> </span><span id="local-6989586621679128740"><span class="annot"><span class="annottext">DataFrameException
+</span><a href="#local-6989586621679128740"><span class="hs-identifier hs-var">err</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; Vector Double
+forall a. HasCallStack =&gt; [Char] -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DataFrameException -&gt; [Char]
+forall a. Show a =&gt; a -&gt; [Char]
+</span><span class="hs-identifier hs-var">show</span></span><span> </span><span class="annot"><span class="annottext">DataFrameException
+</span><a href="#local-6989586621679128740"><span class="hs-identifier hs-var">err</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-74"></span><span>
+</span><span id="line-75"></span><span class="annot"><a href="DataFrame.Metrics.html#n2"><span class="hs-identifier hs-type">n2</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-76"></span><span id="n2"><span class="annot"><span class="annottext">n2 :: Vector Double -&gt; Double
+</span><a href="DataFrame.Metrics.html#n2"><span class="hs-identifier hs-var hs-var">n2</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Double)
+-&gt; (Vector Double -&gt; Int) -&gt; Vector Double -&gt; Double
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span>
+</span><span id="line-77"></span><span>
+</span><span id="line-78"></span><span class="annot"><span class="hs-comment">-- | Mean squared error.</span></span><span>
+</span><span id="line-79"></span><span class="annot"><a href="DataFrame.Metrics.html#mse"><span class="hs-identifier hs-type">mse</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#Metric"><span class="hs-identifier hs-type">Metric</span></a></span><span>
+</span><span id="line-80"></span><span id="mse"><span class="annot"><span class="annottext">mse :: Metric
+</span><a href="DataFrame.Metrics.html#mse"><span class="hs-identifier hs-var hs-var">mse</span></a></span></span><span> </span><span id="local-6989586621679128746"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128746"><span class="hs-identifier hs-var">preds</span></a></span></span><span> </span><span id="local-6989586621679128747"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128747"><span class="hs-identifier hs-var">truth</span></a></span></span><span>
+</span><span id="line-81"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Bool
+forall a. Unbox a =&gt; Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">VU.null</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128747"><span class="hs-identifier hs-var">truth</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-82"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-83"></span><span>        </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Num a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Double -&gt; Double)
+-&gt; Vector Double -&gt; Vector Double -&gt; Vector Double
+forall a b c.
+(Unbox a, Unbox b, Unbox c) =&gt;
+(a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.zipWith</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679128751"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128751"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span id="local-6989586621679128752"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128752"><span class="hs-identifier hs-var">t</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128751"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128752"><span class="hs-identifier hs-var">t</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Int -&gt; Double
+forall a b. (Num a, Integral b) =&gt; a -&gt; b -&gt; a
+</span><span class="hs-operator hs-var">^</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128746"><span class="hs-identifier hs-var">preds</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128747"><span class="hs-identifier hs-var">truth</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+</span><a href="DataFrame.Metrics.html#n2"><span class="hs-identifier hs-var">n2</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128747"><span class="hs-identifier hs-var">truth</span></a></span><span>
+</span><span id="line-84"></span><span>
+</span><span id="line-85"></span><span class="annot"><span class="hs-comment">-- | Root mean squared error.</span></span><span>
+</span><span id="line-86"></span><span class="annot"><a href="DataFrame.Metrics.html#rmse"><span class="hs-identifier hs-type">rmse</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#Metric"><span class="hs-identifier hs-type">Metric</span></a></span><span>
+</span><span id="line-87"></span><span id="rmse"><span class="annot"><span class="annottext">rmse :: Metric
+</span><a href="DataFrame.Metrics.html#rmse"><span class="hs-identifier hs-var hs-var">rmse</span></a></span></span><span> </span><span id="local-6989586621679128755"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128755"><span class="hs-identifier hs-var">preds</span></a></span></span><span> </span><span id="local-6989586621679128756"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128756"><span class="hs-identifier hs-var">truth</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">sqrt</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Metric
+</span><a href="DataFrame.Metrics.html#mse"><span class="hs-identifier hs-var">mse</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128755"><span class="hs-identifier hs-var">preds</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128756"><span class="hs-identifier hs-var">truth</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-88"></span><span>
+</span><span id="line-89"></span><span class="annot"><span class="hs-comment">-- | Mean absolute error.</span></span><span>
+</span><span id="line-90"></span><span class="annot"><a href="DataFrame.Metrics.html#mae"><span class="hs-identifier hs-type">mae</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#Metric"><span class="hs-identifier hs-type">Metric</span></a></span><span>
+</span><span id="line-91"></span><span id="mae"><span class="annot"><span class="annottext">mae :: Metric
+</span><a href="DataFrame.Metrics.html#mae"><span class="hs-identifier hs-var hs-var">mae</span></a></span></span><span> </span><span id="local-6989586621679128758"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128758"><span class="hs-identifier hs-var">preds</span></a></span></span><span> </span><span id="local-6989586621679128759"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128759"><span class="hs-identifier hs-var">truth</span></a></span></span><span>
+</span><span id="line-92"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Bool
+forall a. Unbox a =&gt; Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">VU.null</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128759"><span class="hs-identifier hs-var">truth</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-93"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Num a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Double -&gt; Double)
+-&gt; Vector Double -&gt; Vector Double -&gt; Vector Double
+forall a b c.
+(Unbox a, Unbox b, Unbox c) =&gt;
+(a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.zipWith</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679128760"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128760"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span id="local-6989586621679128761"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128761"><span class="hs-identifier hs-var">t</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">abs</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128760"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128761"><span class="hs-identifier hs-var">t</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128758"><span class="hs-identifier hs-var">preds</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128759"><span class="hs-identifier hs-var">truth</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+</span><a href="DataFrame.Metrics.html#n2"><span class="hs-identifier hs-var">n2</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128759"><span class="hs-identifier hs-var">truth</span></a></span><span>
+</span><span id="line-94"></span><span>
+</span><span id="line-95"></span><span class="annot"><span class="hs-comment">-- | Coefficient of determination @R&#178;@.</span></span><span>
+</span><span id="line-96"></span><span class="annot"><a href="DataFrame.Metrics.html#r2"><span class="hs-identifier hs-type">r2</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#Metric"><span class="hs-identifier hs-type">Metric</span></a></span><span>
+</span><span id="line-97"></span><span id="r2"><span class="annot"><span class="annottext">r2 :: Metric
+</span><a href="DataFrame.Metrics.html#r2"><span class="hs-identifier hs-var hs-var">r2</span></a></span></span><span> </span><span id="local-6989586621679128763"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128763"><span class="hs-identifier hs-var">preds</span></a></span></span><span> </span><span id="local-6989586621679128764"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128764"><span class="hs-identifier hs-var">truth</span></a></span></span><span>
+</span><span id="line-98"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Bool
+forall a. Unbox a =&gt; Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">VU.null</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128764"><span class="hs-identifier hs-var">truth</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128766"><span class="hs-identifier hs-var">ssTot</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-99"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128767"><span class="hs-identifier hs-var">ssRes</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128766"><span class="hs-identifier hs-var">ssTot</span></a></span><span>
+</span><span id="line-100"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-101"></span><span>    </span><span id="local-6989586621679128771"><span class="annot"><span class="annottext">mean :: Double
+</span><a href="#local-6989586621679128771"><span class="hs-identifier hs-var hs-var">mean</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Num a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.sum</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128764"><span class="hs-identifier hs-var">truth</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+</span><a href="DataFrame.Metrics.html#n2"><span class="hs-identifier hs-var">n2</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128764"><span class="hs-identifier hs-var">truth</span></a></span><span>
+</span><span id="line-102"></span><span>    </span><span id="local-6989586621679128767"><span class="annot"><span class="annottext">ssRes :: Double
+</span><a href="#local-6989586621679128767"><span class="hs-identifier hs-var hs-var">ssRes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Num a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Double -&gt; Double)
+-&gt; Vector Double -&gt; Vector Double -&gt; Vector Double
+forall a b c.
+(Unbox a, Unbox b, Unbox c) =&gt;
+(a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.zipWith</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679128780"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128780"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span id="local-6989586621679128781"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128781"><span class="hs-identifier hs-var">t</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128781"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128780"><span class="hs-identifier hs-var">p</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Int -&gt; Double
+forall a b. (Num a, Integral b) =&gt; a -&gt; b -&gt; a
+</span><span class="hs-operator hs-var">^</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128763"><span class="hs-identifier hs-var">preds</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128764"><span class="hs-identifier hs-var">truth</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-103"></span><span>    </span><span id="local-6989586621679128766"><span class="annot"><span class="annottext">ssTot :: Double
+</span><a href="#local-6989586621679128766"><span class="hs-identifier hs-var hs-var">ssTot</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Num a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Double) -&gt; Vector Double -&gt; Vector Double
+forall a b. (Unbox a, Unbox b) =&gt; (a -&gt; b) -&gt; Vector a -&gt; Vector b
+</span><span class="hs-identifier hs-var">VU.map</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679128790"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128790"><span class="hs-identifier hs-var">t</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128790"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128771"><span class="hs-identifier hs-var">mean</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Int -&gt; Double
+forall a b. (Num a, Integral b) =&gt; a -&gt; b -&gt; a
+</span><span class="hs-operator hs-var">^</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128764"><span class="hs-identifier hs-var">truth</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-104"></span><span>
+</span><span id="line-105"></span><span class="annot"><span class="hs-comment">-- | Fraction of exact matches.</span></span><span>
+</span><span id="line-106"></span><span class="annot"><a href="DataFrame.Metrics.html#accuracy"><span class="hs-identifier hs-type">accuracy</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#Metric"><span class="hs-identifier hs-type">Metric</span></a></span><span>
+</span><span id="line-107"></span><span id="accuracy"><span class="annot"><span class="annottext">accuracy :: Metric
+</span><a href="DataFrame.Metrics.html#accuracy"><span class="hs-identifier hs-var hs-var">accuracy</span></a></span></span><span> </span><span id="local-6989586621679128791"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128791"><span class="hs-identifier hs-var">preds</span></a></span></span><span> </span><span id="local-6989586621679128792"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128792"><span class="hs-identifier hs-var">truth</span></a></span></span><span>
+</span><span id="line-108"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Bool
+forall a. Unbox a =&gt; Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">VU.null</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128792"><span class="hs-identifier hs-var">truth</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-109"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-110"></span><span>        </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Bool -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Bool -&gt; Bool) -&gt; Vector Bool -&gt; Vector Bool
+forall a. Unbox a =&gt; (a -&gt; Bool) -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.filter</span></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+forall a. a -&gt; a
+</span><span class="hs-identifier hs-var">id</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Double -&gt; Bool)
+-&gt; Vector Double -&gt; Vector Double -&gt; Vector Bool
+forall a b c.
+(Unbox a, Unbox b, Unbox c) =&gt;
+(a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.zipWith</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">(==)</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128791"><span class="hs-identifier hs-var">preds</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128792"><span class="hs-identifier hs-var">truth</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+</span><a href="DataFrame.Metrics.html#n2"><span class="hs-identifier hs-var">n2</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128792"><span class="hs-identifier hs-var">truth</span></a></span><span>
+</span><span id="line-111"></span><span>
+</span><span id="line-112"></span><span class="annot"><span class="hs-comment">-- | Binary log loss; probabilities clamped away from @0@/@1@.</span></span><span>
+</span><span id="line-113"></span><span class="annot"><a href="DataFrame.Metrics.html#logLoss"><span class="hs-identifier hs-type">logLoss</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#Metric"><span class="hs-identifier hs-type">Metric</span></a></span><span>
+</span><span id="line-114"></span><span id="logLoss"><span class="annot"><span class="annottext">logLoss :: Metric
+</span><a href="DataFrame.Metrics.html#logLoss"><span class="hs-identifier hs-var hs-var">logLoss</span></a></span></span><span> </span><span id="local-6989586621679128795"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128795"><span class="hs-identifier hs-var">probs</span></a></span></span><span> </span><span id="local-6989586621679128796"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128796"><span class="hs-identifier hs-var">truth</span></a></span></span><span>
+</span><span id="line-115"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Bool
+forall a. Unbox a =&gt; Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">VU.null</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128796"><span class="hs-identifier hs-var">truth</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-116"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-117"></span><span>        </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">negate</span></span><span>
+</span><span id="line-118"></span><span>            </span><span class="hs-special">(</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+forall a. (Unbox a, Num a) =&gt; Vector a -&gt; a
+</span><span class="hs-identifier hs-var">VU.sum</span></span><span>
+</span><span id="line-119"></span><span>                </span><span class="hs-special">(</span><span> </span><span class="annot"><span class="annottext">(Double -&gt; Double -&gt; Double)
+-&gt; Vector Double -&gt; Vector Double -&gt; Vector Double
+forall a b c.
+(Unbox a, Unbox b, Unbox c) =&gt;
+(a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.zipWith</span></span><span>
+</span><span id="line-120"></span><span>                    </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679128797"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128797"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span id="local-6989586621679128798"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128798"><span class="hs-identifier hs-var">y</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679128804"><span class="annot"><span class="annottext">q :: Double
+</span><a href="#local-6989586621679128804"><span class="hs-identifier hs-var hs-var">q</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall {a}. (Ord a, Fractional a) =&gt; a -&gt; a
+</span><a href="#local-6989586621679128805"><span class="hs-identifier hs-var">clampP</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128797"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128798"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">log</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128804"><span class="hs-identifier hs-var">q</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128798"><span class="hs-identifier hs-var">y</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double
+forall a. Floating a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">log</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128804"><span class="hs-identifier hs-var">q</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-121"></span><span>                    </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128795"><span class="hs-identifier hs-var">probs</span></a></span><span>
+</span><span id="line-122"></span><span>                    </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128796"><span class="hs-identifier hs-var">truth</span></a></span><span>
+</span><span id="line-123"></span><span>                </span><span class="hs-special">)</span><span>
+</span><span id="line-124"></span><span>            </span><span class="hs-special">)</span><span>
+</span><span id="line-125"></span><span>            </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Double
+</span><a href="DataFrame.Metrics.html#n2"><span class="hs-identifier hs-var">n2</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128796"><span class="hs-identifier hs-var">truth</span></a></span><span>
+</span><span id="line-126"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-127"></span><span>    </span><span id="local-6989586621679128805"><span class="annot"><span class="annottext">clampP :: a -&gt; a
+</span><a href="#local-6989586621679128805"><span class="hs-identifier hs-var hs-var">clampP</span></a></span></span><span> </span><span id="local-6989586621679128823"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679128823"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">1e-15</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">1e-15</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679128823"><span class="hs-identifier hs-var">p</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-128"></span><span>
+</span><span id="line-129"></span><span class="annot"><span class="hs-comment">-- | Averaging strategy for multiclass precision/recall/F1.</span></span><span>
+</span><span id="line-130"></span><span class="hs-keyword">data</span><span> </span><span id="Average"><span class="annot"><a href="DataFrame.Metrics.html#Average"><span class="hs-identifier hs-var">Average</span></a></span></span><span>
+</span><span id="line-131"></span><span>    </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-comment">-- | one class is positive; the rest negative</span></span><span>
+</span><span id="line-132"></span><span>      </span><span id="Binary"><span class="annot"><a href="DataFrame.Metrics.html#Binary"><span class="hs-identifier hs-var">Binary</span></a></span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-133"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-comment">-- | unweighted mean over classes</span></span><span>
+</span><span id="line-134"></span><span>      </span><span id="Macro"><span class="annot"><a href="DataFrame.Metrics.html#Macro"><span class="hs-identifier hs-var">Macro</span></a></span></span><span>
+</span><span id="line-135"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-comment">-- | pool per-class counts (equals accuracy for single-label)</span></span><span>
+</span><span id="line-136"></span><span>      </span><span id="Micro"><span class="annot"><a href="DataFrame.Metrics.html#Micro"><span class="hs-identifier hs-var">Micro</span></a></span></span><span>
+</span><span id="line-137"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-comment">-- | support-weighted mean over classes</span></span><span>
+</span><span id="line-138"></span><span>      </span><span id="Weighted"><span class="annot"><a href="DataFrame.Metrics.html#Weighted"><span class="hs-identifier hs-var">Weighted</span></a></span></span><span>
+</span><span id="line-139"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679128831"><span id="local-6989586621679128837"><span class="annot"><span class="annottext">Average -&gt; Average -&gt; Bool
+(Average -&gt; Average -&gt; Bool)
+-&gt; (Average -&gt; Average -&gt; Bool) -&gt; Eq Average
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: Average -&gt; Average -&gt; Bool
+== :: Average -&gt; Average -&gt; Bool
+$c/= :: Average -&gt; Average -&gt; Bool
+/= :: Average -&gt; Average -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128842"><span id="local-6989586621679128846"><span id="local-6989586621679128850"><span class="annot"><span class="annottext">Int -&gt; Average -&gt; ShowS
+[Average] -&gt; ShowS
+Average -&gt; [Char]
+(Int -&gt; Average -&gt; ShowS)
+-&gt; (Average -&gt; [Char]) -&gt; ([Average] -&gt; ShowS) -&gt; Show Average
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; [Char]) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; Average -&gt; ShowS
+showsPrec :: Int -&gt; Average -&gt; ShowS
+$cshow :: Average -&gt; [Char]
+show :: Average -&gt; [Char]
+$cshowList :: [Average] -&gt; ShowS
+showList :: [Average] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-140"></span><span>
+</span><span id="line-141"></span><span class="annot"><span class="hs-comment">-- | Per-class @(tp, fp, fn, support)@ over the class set of @truth &#8746; preds@.</span></span><span>
+</span><span id="line-142"></span><span class="annot"><a href="DataFrame.Metrics.html#classCounts"><span class="hs-identifier hs-type">classCounts</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-143"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">,</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">]</span><span>
+</span><span id="line-144"></span><span id="classCounts"><span class="annot"><span class="annottext">classCounts :: Vector Double -&gt; Vector Double -&gt; [(Double, (Int, Int, Int, Int))]
+</span><a href="DataFrame.Metrics.html#classCounts"><span class="hs-identifier hs-var hs-var">classCounts</span></a></span></span><span> </span><span id="local-6989586621679128854"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128854"><span class="hs-identifier hs-var">preds</span></a></span></span><span> </span><span id="local-6989586621679128855"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128855"><span class="hs-identifier hs-var">truth</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-145"></span><span>    </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128856"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double -&gt; (Int, Int, Int, Int)
+forall {a} {b} {c} {d}.
+(Num a, Num b, Num c, Num d) =&gt;
+Double -&gt; (a, b, c, d)
+</span><a href="#local-6989586621679128857"><span class="hs-identifier hs-var">countsFor</span></a></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128856"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679128856"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128856"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679128858"><span class="hs-identifier hs-var">classes</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-146"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-147"></span><span>    </span><span id="local-6989586621679128858"><span class="annot"><span class="annottext">classes :: [Double]
+</span><a href="#local-6989586621679128858"><span class="hs-identifier hs-var hs-var">classes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; [Double]
+forall a. Ord a =&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">sort</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; [Double]
+forall a. Eq a =&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">nub</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; [Double]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128855"><span class="hs-identifier hs-var">truth</span></a></span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; [Double] -&gt; [Double]
+forall a. [a] -&gt; [a] -&gt; [a]
+</span><span class="hs-operator hs-var">++</span></span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; [Double]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128854"><span class="hs-identifier hs-var">preds</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-148"></span><span>    </span><span id="local-6989586621679128857"><span class="annot"><span class="annottext">countsFor :: Double -&gt; (a, b, c, d)
+</span><a href="#local-6989586621679128857"><span class="hs-identifier hs-var hs-var">countsFor</span></a></span></span><span> </span><span id="local-6989586621679128893"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128893"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-149"></span><span>        </span><span class="annot"><span class="annottext">((a, b, c, d) -&gt; (Double, Double) -&gt; (a, b, c, d))
+-&gt; (a, b, c, d) -&gt; Vector (Double, Double) -&gt; (a, b, c, d)
+forall b a. Unbox b =&gt; (a -&gt; b -&gt; a) -&gt; a -&gt; Vector b -&gt; a
+</span><span class="hs-identifier hs-var">VU.foldl'</span></span><span>
+</span><span id="line-150"></span><span>            </span><span class="hs-special">(</span><span> </span><span class="hs-glyph">\</span><span class="hs-special">(</span><span id="local-6989586621679128895"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679128895"><span class="hs-identifier hs-var">tp</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128896"><span class="annot"><span class="annottext">b
+</span><a href="#local-6989586621679128896"><span class="hs-identifier hs-var">fp</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128897"><span class="annot"><span class="annottext">c
+</span><a href="#local-6989586621679128897"><span class="hs-identifier hs-var">fn</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128898"><span class="annot"><span class="annottext">d
+</span><a href="#local-6989586621679128898"><span class="hs-identifier hs-var">sup</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679128899"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128899"><span class="hs-identifier hs-var">p</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128900"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128900"><span class="hs-identifier hs-var">y</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-151"></span><span>                </span><span class="hs-special">(</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128899"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128893"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128900"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128893"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679128895"><span class="hs-identifier hs-var">tp</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679128895"><span class="hs-identifier hs-var">tp</span></a></span><span>
+</span><span id="line-152"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128899"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128893"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128900"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128893"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">b
+</span><a href="#local-6989586621679128896"><span class="hs-identifier hs-var">fp</span></a></span><span> </span><span class="annot"><span class="annottext">b -&gt; b -&gt; b
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">b
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">b
+</span><a href="#local-6989586621679128896"><span class="hs-identifier hs-var">fp</span></a></span><span>
+</span><span id="line-153"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128899"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128893"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128900"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128893"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">c
+</span><a href="#local-6989586621679128897"><span class="hs-identifier hs-var">fn</span></a></span><span> </span><span class="annot"><span class="annottext">c -&gt; c -&gt; c
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">c
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">c
+</span><a href="#local-6989586621679128897"><span class="hs-identifier hs-var">fn</span></a></span><span>
+</span><span id="line-154"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128900"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128893"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">d
+</span><a href="#local-6989586621679128898"><span class="hs-identifier hs-var">sup</span></a></span><span> </span><span class="annot"><span class="annottext">d -&gt; d -&gt; d
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">d
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">d
+</span><a href="#local-6989586621679128898"><span class="hs-identifier hs-var">sup</span></a></span><span>
+</span><span id="line-155"></span><span>                </span><span class="hs-special">)</span><span>
+</span><span id="line-156"></span><span>            </span><span class="hs-special">)</span><span>
+</span><span id="line-157"></span><span>            </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">b
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">c
+</span><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">d
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span>
+</span><span id="line-158"></span><span>            </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; Vector Double -&gt; Vector (Double, Double)
+forall a b.
+(Unbox a, Unbox b) =&gt;
+Vector a -&gt; Vector b -&gt; Vector (a, b)
+</span><span class="hs-identifier hs-var">VU.zip</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128854"><span class="hs-identifier hs-var">preds</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128855"><span class="hs-identifier hs-var">truth</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-159"></span><span>
+</span><span id="line-160"></span><span class="annot"><a href="DataFrame.Metrics.html#safeDiv"><span class="hs-identifier hs-type">safeDiv</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-161"></span><span id="safeDiv"><span class="annot"><span class="annottext">safeDiv :: Int -&gt; Int -&gt; Double
+</span><a href="DataFrame.Metrics.html#safeDiv"><span class="hs-identifier hs-var hs-var">safeDiv</span></a></span></span><span> </span><span id="local-6989586621679128905"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128905"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679128906"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128906"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128906"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128905"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128906"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-162"></span><span>
+</span><span id="line-163"></span><span class="annot"><a href="DataFrame.Metrics.html#precOf"><span class="hs-identifier hs-type">precOf</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#recOf"><span class="hs-identifier hs-type">recOf</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-164"></span><span id="precOf"><span class="annot"><span class="annottext">precOf :: (Int, Int, Int, Int) -&gt; Double
+</span><a href="DataFrame.Metrics.html#precOf"><span class="hs-identifier hs-var hs-var">precOf</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679128907"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128907"><span class="hs-identifier hs-var">tp</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128908"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128908"><span class="hs-identifier hs-var">fp</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Double
+</span><a href="DataFrame.Metrics.html#safeDiv"><span class="hs-identifier hs-var">safeDiv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128907"><span class="hs-identifier hs-var">tp</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128907"><span class="hs-identifier hs-var">tp</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128908"><span class="hs-identifier hs-var">fp</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-165"></span><span id="recOf"><span class="annot"><span class="annottext">recOf :: (Int, Int, Int, Int) -&gt; Double
+</span><a href="DataFrame.Metrics.html#recOf"><span class="hs-identifier hs-var hs-var">recOf</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679128909"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128909"><span class="hs-identifier hs-var">tp</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128910"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128910"><span class="hs-identifier hs-var">fn</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Double
+</span><a href="DataFrame.Metrics.html#safeDiv"><span class="hs-identifier hs-var">safeDiv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128909"><span class="hs-identifier hs-var">tp</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128909"><span class="hs-identifier hs-var">tp</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128910"><span class="hs-identifier hs-var">fn</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-166"></span><span>
+</span><span id="line-167"></span><span class="annot"><a href="DataFrame.Metrics.html#f1Of"><span class="hs-identifier hs-type">f1Of</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-168"></span><span id="f1Of"><span class="annot"><span class="annottext">f1Of :: (Int, Int, Int, Int) -&gt; Double
+</span><a href="DataFrame.Metrics.html#f1Of"><span class="hs-identifier hs-var hs-var">f1Of</span></a></span></span><span> </span><span id="local-6989586621679128911"><span class="annot"><span class="annottext">(Int, Int, Int, Int)
+</span><a href="#local-6989586621679128911"><span class="hs-identifier hs-var">cs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-169"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679128912"><span class="annot"><span class="annottext">p :: Double
+</span><a href="#local-6989586621679128912"><span class="hs-identifier hs-var hs-var">p</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int) -&gt; Double
+</span><a href="DataFrame.Metrics.html#precOf"><span class="hs-identifier hs-var">precOf</span></a></span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int)
+</span><a href="#local-6989586621679128911"><span class="hs-identifier hs-var">cs</span></a></span><span class="hs-special">;</span><span> </span><span id="local-6989586621679128913"><span class="annot"><span class="annottext">r :: Double
+</span><a href="#local-6989586621679128913"><span class="hs-identifier hs-var hs-var">r</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int) -&gt; Double
+</span><a href="DataFrame.Metrics.html#recOf"><span class="hs-identifier hs-var">recOf</span></a></span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int)
+</span><a href="#local-6989586621679128911"><span class="hs-identifier hs-var">cs</span></a></span><span> </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128912"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128913"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128912"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128913"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128912"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128913"><span class="hs-identifier hs-var">r</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-170"></span><span>
+</span><span id="line-171"></span><span class="annot"><a href="DataFrame.Metrics.html#averaged"><span class="hs-identifier hs-type">averaged</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-172"></span><span>    </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-173"></span><span>    </span><span class="annot"><a href="DataFrame.Metrics.html#Average"><span class="hs-identifier hs-type">Average</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-174"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-175"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-176"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-177"></span><span id="averaged"><span class="annot"><span class="annottext">averaged :: ((Int, Int, Int, Int) -&gt; Double) -&gt; Average -&gt; Metric
+</span><a href="DataFrame.Metrics.html#averaged"><span class="hs-identifier hs-var hs-var">averaged</span></a></span></span><span> </span><span id="local-6989586621679128915"><span class="annot"><span class="annottext">(Int, Int, Int, Int) -&gt; Double
+</span><a href="#local-6989586621679128915"><span class="hs-identifier hs-var">stat</span></a></span></span><span> </span><span id="local-6989586621679128916"><span class="annot"><span class="annottext">Average
+</span><a href="#local-6989586621679128916"><span class="hs-identifier hs-var">avg</span></a></span></span><span> </span><span id="local-6989586621679128917"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128917"><span class="hs-identifier hs-var">preds</span></a></span></span><span> </span><span id="local-6989586621679128918"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128918"><span class="hs-identifier hs-var">truth</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-178"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Average
+</span><a href="#local-6989586621679128916"><span class="hs-identifier hs-var">avg</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-179"></span><span>        </span><span class="annot"><a href="DataFrame.Metrics.html#Binary"><span class="hs-identifier hs-type">Binary</span></a></span><span> </span><span id="local-6989586621679128919"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128919"><span class="hs-identifier hs-var">pos</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Double
+-&gt; ((Int, Int, Int, Int) -&gt; Double)
+-&gt; Maybe (Int, Int, Int, Int)
+-&gt; Double
+forall b a. b -&gt; (a -&gt; b) -&gt; Maybe a -&gt; b
+</span><span class="hs-identifier hs-var">maybe</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int) -&gt; Double
+</span><a href="#local-6989586621679128915"><span class="hs-identifier hs-var">stat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+-&gt; [(Double, (Int, Int, Int, Int))] -&gt; Maybe (Int, Int, Int, Int)
+forall a b. Eq a =&gt; a -&gt; [(a, b)] -&gt; Maybe b
+</span><span class="hs-identifier hs-var">lookup</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128919"><span class="hs-identifier hs-var">pos</span></a></span><span> </span><span class="annot"><span class="annottext">[(Double, (Int, Int, Int, Int))]
+</span><a href="#local-6989586621679128922"><span class="hs-identifier hs-var">cc</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-180"></span><span>        </span><span class="annot"><span class="annottext">Average
+</span><a href="DataFrame.Metrics.html#Macro"><span class="hs-identifier hs-var">Macro</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; Double
+forall {t :: * -&gt; *} {a}. (Foldable t, Fractional a) =&gt; t a -&gt; a
+</span><a href="#local-6989586621679128923"><span class="hs-identifier hs-var">meanOf</span></a></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">(Int, Int, Int, Int) -&gt; Double
+</span><a href="#local-6989586621679128915"><span class="hs-identifier hs-var">stat</span></a></span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int)
+</span><a href="#local-6989586621679128924"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128924"><span class="annot"><span class="annottext">(Int, Int, Int, Int)
+</span><a href="#local-6989586621679128924"><span class="hs-identifier hs-var">c</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Double, (Int, Int, Int, Int))]
+</span><a href="#local-6989586621679128922"><span class="hs-identifier hs-var">cc</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-181"></span><span>        </span><span class="annot"><span class="annottext">Average
+</span><a href="DataFrame.Metrics.html#Weighted"><span class="hs-identifier hs-var">Weighted</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-182"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679128927"><span class="annot"><span class="annottext">total :: Int
+</span><a href="#local-6989586621679128927"><span class="hs-identifier hs-var hs-var">total</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Int
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128929"><span class="hs-identifier hs-var">sup</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128929"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128929"><span class="hs-identifier hs-var">sup</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Double, (Int, Int, Int, Int))]
+</span><a href="#local-6989586621679128922"><span class="hs-identifier hs-var">cc</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-183"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128927"><span class="hs-identifier hs-var">total</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-184"></span><span>                    </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-185"></span><span>                    </span><span class="hs-keyword">else</span><span>
+</span><span id="line-186"></span><span>                        </span><span class="annot"><span class="annottext">[Double] -&gt; Double
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128930"><span class="hs-identifier hs-var">sup</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int) -&gt; Double
+</span><a href="#local-6989586621679128915"><span class="hs-identifier hs-var">stat</span></a></span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int)
+</span><a href="#local-6989586621679128931"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128931"><span class="annot"><span class="annottext">c :: (Int, Int, Int, Int)
+</span><a href="#local-6989586621679128931"><span class="hs-identifier hs-var">c</span></a></span></span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128930"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128930"><span class="hs-identifier hs-var">sup</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Double, (Int, Int, Int, Int))]
+</span><a href="#local-6989586621679128922"><span class="hs-identifier hs-var">cc</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-187"></span><span>                            </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128927"><span class="hs-identifier hs-var">total</span></a></span><span>
+</span><span id="line-188"></span><span>        </span><span class="annot"><span class="annottext">Average
+</span><a href="DataFrame.Metrics.html#Micro"><span class="hs-identifier hs-var">Micro</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-189"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679128934"><span class="annot"><span class="annottext">tp :: Int
+</span><a href="#local-6989586621679128934"><span class="hs-identifier hs-var hs-var">tp</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Int
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128935"><span class="hs-identifier hs-var">t</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679128935"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128935"><span class="hs-identifier hs-var">t</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Double, (Int, Int, Int, Int))]
+</span><a href="#local-6989586621679128922"><span class="hs-identifier hs-var">cc</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-190"></span><span>                </span><span id="local-6989586621679128938"><span class="annot"><span class="annottext">fp :: Int
+</span><a href="#local-6989586621679128938"><span class="hs-identifier hs-var hs-var">fp</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Int
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128939"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128939"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128939"><span class="hs-identifier hs-var">x</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Double, (Int, Int, Int, Int))]
+</span><a href="#local-6989586621679128922"><span class="hs-identifier hs-var">cc</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-191"></span><span>                </span><span id="local-6989586621679128942"><span class="annot"><span class="annottext">fn :: Int
+</span><a href="#local-6989586621679128942"><span class="hs-identifier hs-var hs-var">fn</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Int
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128943"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128943"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128943"><span class="hs-identifier hs-var">x</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Double, (Int, Int, Int, Int))]
+</span><a href="#local-6989586621679128922"><span class="hs-identifier hs-var">cc</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-192"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int) -&gt; Double
+</span><a href="#local-6989586621679128915"><span class="hs-identifier hs-var">stat</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128934"><span class="hs-identifier hs-var">tp</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128938"><span class="hs-identifier hs-var">fp</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679128942"><span class="hs-identifier hs-var">fn</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span>
+</span><span id="line-193"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-194"></span><span>    </span><span id="local-6989586621679128922"><span class="annot"><span class="annottext">cc :: [(Double, (Int, Int, Int, Int))]
+</span><a href="#local-6989586621679128922"><span class="hs-identifier hs-var hs-var">cc</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Double -&gt; Vector Double -&gt; [(Double, (Int, Int, Int, Int))]
+</span><a href="DataFrame.Metrics.html#classCounts"><span class="hs-identifier hs-var">classCounts</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128917"><span class="hs-identifier hs-var">preds</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128918"><span class="hs-identifier hs-var">truth</span></a></span><span>
+</span><span id="line-195"></span><span>    </span><span id="local-6989586621679128923"><span class="annot"><span class="annottext">meanOf :: t a -&gt; a
+</span><a href="#local-6989586621679128923"><span class="hs-identifier hs-var hs-var">meanOf</span></a></span></span><span> </span><span id="local-6989586621679128956"><span class="annot"><span class="annottext">t a
+</span><a href="#local-6989586621679128956"><span class="hs-identifier hs-var">xs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">t a -&gt; Bool
+forall a. t a -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">null</span></span><span> </span><span class="annot"><span class="annottext">t a
+</span><a href="#local-6989586621679128956"><span class="hs-identifier hs-var">xs</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">a
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">t a -&gt; a
+forall a. Num a =&gt; t a -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="annot"><span class="annottext">t a
+</span><a href="#local-6989586621679128956"><span class="hs-identifier hs-var">xs</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; a
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; a
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">t a -&gt; Int
+forall a. t a -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">t a
+</span><a href="#local-6989586621679128956"><span class="hs-identifier hs-var">xs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-196"></span><span>
+</span><span id="line-197"></span><span class="annot"><span class="hs-comment">-- | Precision with the given averaging.</span></span><span>
+</span><span id="line-198"></span><span class="annot"><a href="DataFrame.Metrics.html#precision"><span class="hs-identifier hs-type">precision</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#Average"><span class="hs-identifier hs-type">Average</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-199"></span><span id="precision"><span class="annot"><span class="annottext">precision :: Average -&gt; Metric
+</span><a href="DataFrame.Metrics.html#precision"><span class="hs-identifier hs-var hs-var">precision</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">((Int, Int, Int, Int) -&gt; Double) -&gt; Average -&gt; Metric
+</span><a href="DataFrame.Metrics.html#averaged"><span class="hs-identifier hs-var">averaged</span></a></span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int) -&gt; Double
+</span><a href="DataFrame.Metrics.html#precOf"><span class="hs-identifier hs-var">precOf</span></a></span><span>
+</span><span id="line-200"></span><span>
+</span><span id="line-201"></span><span class="annot"><span class="hs-comment">-- | Recall with the given averaging.</span></span><span>
+</span><span id="line-202"></span><span class="annot"><a href="DataFrame.Metrics.html#recall"><span class="hs-identifier hs-type">recall</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#Average"><span class="hs-identifier hs-type">Average</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-203"></span><span id="recall"><span class="annot"><span class="annottext">recall :: Average -&gt; Metric
+</span><a href="DataFrame.Metrics.html#recall"><span class="hs-identifier hs-var hs-var">recall</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">((Int, Int, Int, Int) -&gt; Double) -&gt; Average -&gt; Metric
+</span><a href="DataFrame.Metrics.html#averaged"><span class="hs-identifier hs-var">averaged</span></a></span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int) -&gt; Double
+</span><a href="DataFrame.Metrics.html#recOf"><span class="hs-identifier hs-var">recOf</span></a></span><span>
+</span><span id="line-204"></span><span>
+</span><span id="line-205"></span><span class="annot"><span class="hs-comment">-- | F1 with the given averaging.</span></span><span>
+</span><span id="line-206"></span><span class="annot"><a href="DataFrame.Metrics.html#f1"><span class="hs-identifier hs-type">f1</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Metrics.html#Average"><span class="hs-identifier hs-type">Average</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-207"></span><span id="f1"><span class="annot"><span class="annottext">f1 :: Average -&gt; Metric
+</span><a href="DataFrame.Metrics.html#f1"><span class="hs-identifier hs-var hs-var">f1</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">((Int, Int, Int, Int) -&gt; Double) -&gt; Average -&gt; Metric
+</span><a href="DataFrame.Metrics.html#averaged"><span class="hs-identifier hs-var">averaged</span></a></span><span> </span><span class="annot"><span class="annottext">(Int, Int, Int, Int) -&gt; Double
+</span><a href="DataFrame.Metrics.html#f1Of"><span class="hs-identifier hs-var">f1Of</span></a></span><span>
+</span><span id="line-208"></span><span>
+</span><span id="line-209"></span><span class="annot"><span class="hs-comment">{- | Binary ROC-AUC (Mann&#8211;Whitney). @scores@ are predicted probabilities, @truth@
+is @0@/@1@.
+-}</span></span><span>
+</span><span id="line-212"></span><span class="annot"><a href="DataFrame.Metrics.html#rocAuc"><span class="hs-identifier hs-type">rocAuc</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-213"></span><span id="rocAuc"><span class="annot"><span class="annottext">rocAuc :: Metric
+</span><a href="DataFrame.Metrics.html#rocAuc"><span class="hs-identifier hs-var hs-var">rocAuc</span></a></span></span><span> </span><span id="local-6989586621679128959"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128959"><span class="hs-identifier hs-var">scores</span></a></span></span><span> </span><span id="local-6989586621679128960"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128960"><span class="hs-identifier hs-var">truth</span></a></span></span><span>
+</span><span id="line-214"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128961"><span class="hs-identifier hs-var">nPos</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128962"><span class="hs-identifier hs-var">nNeg</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0.5</span></span><span>
+</span><span id="line-215"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128963"><span class="hs-identifier hs-var">rankSum</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128961"><span class="hs-identifier hs-var">nPos</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128961"><span class="hs-identifier hs-var">nPos</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">2</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128961"><span class="hs-identifier hs-var">nPos</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">*</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128962"><span class="hs-identifier hs-var">nNeg</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-216"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-217"></span><span>    </span><span id="local-6989586621679128965"><span class="annot"><span class="annottext">ranked :: [Double]
+</span><a href="#local-6989586621679128965"><span class="hs-identifier hs-var hs-var">ranked</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; [Double]
+</span><a href="DataFrame.Metrics.html#rankAverages"><span class="hs-identifier hs-var">rankAverages</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; [Double]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128959"><span class="hs-identifier hs-var">scores</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-218"></span><span>    </span><span id="local-6989586621679128968"><span class="annot"><span class="annottext">pairs :: [(Double, Double)]
+</span><a href="#local-6989586621679128968"><span class="hs-identifier hs-var hs-var">pairs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; [Double] -&gt; [(Double, Double)]
+forall a b. [a] -&gt; [b] -&gt; [(a, b)]
+</span><span class="hs-identifier hs-var">zip</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; [Double]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128960"><span class="hs-identifier hs-var">truth</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679128965"><span class="hs-identifier hs-var">ranked</span></a></span><span>
+</span><span id="line-219"></span><span>    </span><span id="local-6989586621679128963"><span class="annot"><span class="annottext">rankSum :: Double
+</span><a href="#local-6989586621679128963"><span class="hs-identifier hs-var hs-var">rankSum</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; Double
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128973"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679128974"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128974"><span class="hs-identifier hs-var">y</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679128973"><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128973"><span class="hs-identifier hs-var">r</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Double, Double)]
+</span><a href="#local-6989586621679128968"><span class="hs-identifier hs-var">pairs</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128974"><span class="hs-identifier hs-var">y</span></a></span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span>
+</span><span id="line-220"></span><span>    </span><span id="local-6989586621679128961"><span class="annot"><span class="annottext">nPos :: Double
+</span><a href="#local-6989586621679128961"><span class="hs-identifier hs-var hs-var">nPos</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Double] -&gt; Int
+forall a. [a] -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Double -&gt; Bool) -&gt; [Double] -&gt; [Double]
+forall a. (a -&gt; Bool) -&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">filter</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; [Double]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128960"><span class="hs-identifier hs-var">truth</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-221"></span><span>    </span><span id="local-6989586621679128962"><span class="annot"><span class="annottext">nNeg :: Double
+</span><a href="#local-6989586621679128962"><span class="hs-identifier hs-var hs-var">nNeg</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Double
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679128960"><span class="hs-identifier hs-var">truth</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Double -&gt; Double -&gt; Double
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Double
+</span><a href="#local-6989586621679128961"><span class="hs-identifier hs-var">nPos</span></a></span><span>
+</span><span id="line-222"></span><span>
+</span><span id="line-223"></span><span class="annot"><span class="hs-comment">-- | Average ranks (ties share the mean rank), returned in input order.</span></span><span>
+</span><span id="line-224"></span><span class="annot"><a href="DataFrame.Metrics.html#rankAverages"><span class="hs-identifier hs-type">rankAverages</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span>
+</span><span id="line-225"></span><span id="rankAverages"><span class="annot"><span class="annottext">rankAverages :: [Double] -&gt; [Double]
+</span><a href="DataFrame.Metrics.html#rankAverages"><span class="hs-identifier hs-var hs-var">rankAverages</span></a></span></span><span> </span><span id="local-6989586621679128985"><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679128985"><span class="hs-identifier hs-var">xs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-226"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679128988"><span class="annot"><span class="annottext">indexed :: [(Int, Double)]
+</span><a href="#local-6989586621679128988"><span class="hs-identifier hs-var hs-var">indexed</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; [Double] -&gt; [(Int, Double)]
+forall a b. [a] -&gt; [b] -&gt; [(a, b)]
+</span><span class="hs-identifier hs-var">zip</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">..</span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">[Double]
+</span><a href="#local-6989586621679128985"><span class="hs-identifier hs-var">xs</span></a></span><span>
+</span><span id="line-227"></span><span>        </span><span id="local-6989586621679128990"><span class="annot"><span class="annottext">sorted :: [(Int, Double)]
+</span><a href="#local-6989586621679128990"><span class="hs-identifier hs-var hs-var">sorted</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">((Int, Double) -&gt; (Int, Double) -&gt; Ordering)
+-&gt; [(Int, Double)] -&gt; [(Int, Double)]
+forall a. (a -&gt; a -&gt; Ordering) -&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">sortBy</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Int, Double) -&gt; Double)
+-&gt; (Int, Double) -&gt; (Int, Double) -&gt; Ordering
+forall a b. Ord a =&gt; (b -&gt; a) -&gt; b -&gt; b -&gt; Ordering
+</span><span class="hs-identifier hs-var">comparing</span></span><span> </span><span class="annot"><span class="annottext">(Int, Double) -&gt; Double
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(Int, Double)]
+</span><a href="#local-6989586621679128988"><span class="hs-identifier hs-var">indexed</span></a></span><span>
+</span><span id="line-228"></span><span>        </span><span id="local-6989586621679128995"><span class="annot"><span class="annottext">ranked :: [(Int, Double)]
+</span><a href="#local-6989586621679128995"><span class="hs-identifier hs-var hs-var">ranked</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; [(Int, Double)] -&gt; [(Int, Double)]
+forall {b} {b} {a}.
+(Eq b, Fractional b) =&gt;
+Int -&gt; [(a, b)] -&gt; [(a, b)]
+</span><a href="#local-6989586621679128996"><span class="hs-identifier hs-var">assignRanks</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">[(Int, Double)]
+</span><a href="#local-6989586621679128990"><span class="hs-identifier hs-var">sorted</span></a></span><span>
+</span><span id="line-229"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">((Int, Double) -&gt; Double) -&gt; [(Int, Double)] -&gt; [Double]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">(Int, Double) -&gt; Double
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Int, Double) -&gt; (Int, Double) -&gt; Ordering)
+-&gt; [(Int, Double)] -&gt; [(Int, Double)]
+forall a. (a -&gt; a -&gt; Ordering) -&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">sortBy</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Int, Double) -&gt; Int)
+-&gt; (Int, Double) -&gt; (Int, Double) -&gt; Ordering
+forall a b. Ord a =&gt; (b -&gt; a) -&gt; b -&gt; b -&gt; Ordering
+</span><span class="hs-identifier hs-var">comparing</span></span><span> </span><span class="annot"><span class="annottext">(Int, Double) -&gt; Int
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(Int, Double)]
+</span><a href="#local-6989586621679128995"><span class="hs-identifier hs-var">ranked</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-230"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-231"></span><span>    </span><span id="local-6989586621679128996"><span class="annot"><span class="annottext">assignRanks :: Int -&gt; [(a, b)] -&gt; [(a, b)]
+</span><a href="#local-6989586621679128996"><span class="hs-identifier hs-var hs-var">assignRanks</span></a></span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-232"></span><span>    </span><span class="annot"><a href="#local-6989586621679128996"><span class="hs-identifier hs-var">assignRanks</span></a></span><span> </span><span id="local-6989586621679129002"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129002"><span class="hs-identifier hs-var">start</span></a></span></span><span> </span><span id="local-6989586621679129003"><span class="annot"><span class="annottext">[(a, b)]
+</span><a href="#local-6989586621679129003"><span class="hs-identifier hs-var">grp</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-233"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679129006"><span class="annot"><span class="annottext">v :: b
+</span><a href="#local-6989586621679129006"><span class="hs-identifier hs-var hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(a, b) -&gt; b
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[(a, b)] -&gt; (a, b)
+forall a. HasCallStack =&gt; [a] -&gt; a
+</span><span class="hs-identifier hs-var">head</span></span><span> </span><span class="annot"><span class="annottext">[(a, b)]
+</span><a href="#local-6989586621679129003"><span class="hs-identifier hs-var">grp</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-234"></span><span>            </span><span class="hs-special">(</span><span id="local-6989586621679129009"><span class="annot"><span class="annottext">[(a, b)]
+</span><a href="#local-6989586621679129009"><span class="hs-identifier hs-var">tied</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679129010"><span class="annot"><span class="annottext">[(a, b)]
+</span><a href="#local-6989586621679129010"><span class="hs-identifier hs-var">rest</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">((a, b) -&gt; Bool) -&gt; [(a, b)] -&gt; ([(a, b)], [(a, b)])
+forall a. (a -&gt; Bool) -&gt; [a] -&gt; ([a], [a])
+</span><span class="hs-identifier hs-var">span</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">b -&gt; b -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">b
+</span><a href="#local-6989586621679129006"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(b -&gt; Bool) -&gt; ((a, b) -&gt; b) -&gt; (a, b) -&gt; Bool
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">(a, b) -&gt; b
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(a, b)]
+</span><a href="#local-6989586621679129003"><span class="hs-identifier hs-var">grp</span></a></span><span>
+</span><span id="line-235"></span><span>            </span><span id="local-6989586621679129013"><span class="annot"><span class="annottext">k :: Int
+</span><a href="#local-6989586621679129013"><span class="hs-identifier hs-var hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(a, b)] -&gt; Int
+forall a. [a] -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">[(a, b)]
+</span><a href="#local-6989586621679129009"><span class="hs-identifier hs-var">tied</span></a></span><span>
+</span><span id="line-236"></span><span>            </span><span id="local-6989586621679129026"><span class="annot"><span class="annottext">avgRank :: b
+</span><a href="#local-6989586621679129026"><span class="hs-identifier hs-var hs-var">avgRank</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; b
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Int] -&gt; Int
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129002"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129002"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129013"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">b -&gt; b -&gt; b
+forall a. Fractional a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">/</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; b
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129013"><span class="hs-identifier hs-var">k</span></a></span><span>
+</span><span id="line-237"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679129027"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">b
+</span><a href="#local-6989586621679129026"><span class="hs-identifier hs-var">avgRank</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679129027"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679129027"><span class="hs-identifier hs-var">i</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">b
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(a, b)]
+</span><a href="#local-6989586621679129009"><span class="hs-identifier hs-var">tied</span></a></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">[(a, b)] -&gt; [(a, b)] -&gt; [(a, b)]
+forall a. [a] -&gt; [a] -&gt; [a]
+</span><span class="hs-operator hs-var">++</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; [(a, b)] -&gt; [(a, b)]
+</span><a href="#local-6989586621679128996"><span class="hs-identifier hs-var">assignRanks</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129002"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679129013"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(a, b)]
+</span><a href="#local-6989586621679129010"><span class="hs-identifier hs-var">rest</span></a></span><span>
+</span><span id="line-238"></span></pre></body></html>

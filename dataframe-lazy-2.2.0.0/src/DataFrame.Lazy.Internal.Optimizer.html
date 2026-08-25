@@ -1,0 +1,922 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE DisambiguateRecordFields #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE OverloadedStrings #-}</span><span>
+</span><span id="line-3"></span><span>
+</span><span id="line-4"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html"><span class="hs-identifier">DataFrame.Lazy.Internal.Optimizer</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#optimize"><span class="hs-identifier">optimize</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-5"></span><span>
+</span><span id="line-6"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Map</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">M</span></span><span>
+</span><span id="line-7"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Set</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">S</span></span><span>
+</span><span id="line-8"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-9"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">E</span></span><span>
+</span><span id="line-10"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html"><span class="hs-identifier">DataFrame.Lazy.Internal.LogicalPlan</span></a></span><span>
+</span><span id="line-11"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.PhysicalPlan.html"><span class="hs-identifier">DataFrame.Lazy.Internal.PhysicalPlan</span></a></span><span>
+</span><span id="line-12"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Schema</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Schema</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">elements</span></span><span class="hs-special">)</span><span>
+</span><span id="line-13"></span><span>
+</span><span id="line-14"></span><span class="annot"><span class="hs-comment">{- | Optimise a logical plan and lower it to a physical plan: fuse filters, push
+predicates toward the scan, drop dead derived columns, then let @toPhysical@
+select concrete operators.
+-}</span></span><span>
+</span><span id="line-18"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#optimize"><span class="hs-identifier hs-type">optimize</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#LogicalPlan"><span class="hs-identifier hs-type">LogicalPlan</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalPlan"><span class="hs-identifier hs-type">PhysicalPlan</span></a></span><span>
+</span><span id="line-19"></span><span id="optimize"><span class="annot"><span class="annottext">optimize :: Int -&gt; LogicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#optimize"><span class="hs-identifier hs-var hs-var">optimize</span></a></span></span><span> </span><span id="local-6989586621679108018"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108018"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-20"></span><span>    </span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108018"><span class="hs-identifier hs-var">batchSz</span></a></span><span>
+</span><span id="line-21"></span><span>        </span><span class="annot"><span class="annottext">(LogicalPlan -&gt; PhysicalPlan)
+-&gt; (LogicalPlan -&gt; LogicalPlan) -&gt; LogicalPlan -&gt; PhysicalPlan
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#eliminateDeadColumns"><span class="hs-identifier hs-var">eliminateDeadColumns</span></a></span><span>
+</span><span id="line-22"></span><span>        </span><span class="annot"><span class="annottext">(LogicalPlan -&gt; LogicalPlan)
+-&gt; (LogicalPlan -&gt; LogicalPlan) -&gt; LogicalPlan -&gt; LogicalPlan
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span>
+</span><span id="line-23"></span><span>        </span><span class="annot"><span class="annottext">(LogicalPlan -&gt; LogicalPlan)
+-&gt; (LogicalPlan -&gt; LogicalPlan) -&gt; LogicalPlan -&gt; LogicalPlan
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span>
+</span><span id="line-24"></span><span>
+</span><span id="line-25"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-26"></span><span class="hs-comment">-- Rule 1: Filter fusion</span><span>
+</span><span id="line-27"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-28"></span><span>
+</span><span id="line-29"></span><span class="annot"><span class="hs-comment">-- | Merge @Filter p1 (Filter p2 child)@ into @Filter (p1 &amp;&amp; p2) child@.</span></span><span>
+</span><span id="line-30"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-type">fuseFilters</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#LogicalPlan"><span class="hs-identifier hs-type">LogicalPlan</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#LogicalPlan"><span class="hs-identifier hs-type">LogicalPlan</span></a></span><span>
+</span><span id="line-31"></span><span id="fuseFilters"><span class="annot"><span class="annottext">fuseFilters :: LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var hs-var">fuseFilters</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108025"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108025"><span class="hs-identifier hs-var">p1</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108026"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108026"><span class="hs-identifier hs-var">p2</span></a></span></span><span> </span><span id="local-6989586621679108027"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108027"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-32"></span><span>    </span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Bool -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-var">Filter</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Bool -&gt; Expr Bool -&gt; Expr Bool
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#andExpr"><span class="hs-identifier hs-var">andExpr</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108025"><span class="hs-identifier hs-var">p1</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108026"><span class="hs-identifier hs-var">p2</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108027"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-33"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108029"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108029"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span id="local-6989586621679108030"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108030"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr Bool -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-var">Filter</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108029"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108030"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-34"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Project"><span class="hs-identifier hs-type">Project</span></a></span><span> </span><span id="local-6989586621679108032"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108032"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span id="local-6989586621679108033"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108033"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Project"><span class="hs-identifier hs-var">Project</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108032"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108033"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-35"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-type">Derive</span></a></span><span> </span><span id="local-6989586621679108035"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108035"><span class="hs-identifier hs-var">name</span></a></span></span><span> </span><span id="local-6989586621679108036"><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108036"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span id="local-6989586621679108037"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108037"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; UExpr -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-var">Derive</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108035"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108036"><span class="hs-identifier hs-var">expr</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108037"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-36"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Join"><span class="hs-identifier hs-type">Join</span></a></span><span> </span><span id="local-6989586621679108039"><span class="annot"><span class="annottext">JoinType
+</span><a href="#local-6989586621679108039"><span class="hs-identifier hs-var">jt</span></a></span></span><span> </span><span id="local-6989586621679108040"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108040"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span id="local-6989586621679108041"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108041"><span class="hs-identifier hs-var">r</span></a></span></span><span> </span><span id="local-6989586621679108042"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108042"><span class="hs-identifier hs-var">left</span></a></span></span><span> </span><span id="local-6989586621679108043"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108043"><span class="hs-identifier hs-var">right</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-37"></span><span>    </span><span class="annot"><span class="annottext">JoinType
+-&gt; Text -&gt; Text -&gt; LogicalPlan -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Join"><span class="hs-identifier hs-var">Join</span></a></span><span> </span><span class="annot"><span class="annottext">JoinType
+</span><a href="#local-6989586621679108039"><span class="hs-identifier hs-var">jt</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108040"><span class="hs-identifier hs-var">l</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108041"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108042"><span class="hs-identifier hs-var">left</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108043"><span class="hs-identifier hs-var">right</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-38"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Aggregate"><span class="hs-identifier hs-type">Aggregate</span></a></span><span> </span><span id="local-6989586621679108045"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108045"><span class="hs-identifier hs-var">keys</span></a></span></span><span> </span><span id="local-6989586621679108046"><span class="annot"><span class="annottext">[(Text, UExpr)]
+</span><a href="#local-6989586621679108046"><span class="hs-identifier hs-var">aggs</span></a></span></span><span> </span><span id="local-6989586621679108047"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108047"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-39"></span><span>    </span><span class="annot"><span class="annottext">[Text] -&gt; [(Text, UExpr)] -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Aggregate"><span class="hs-identifier hs-var">Aggregate</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108045"><span class="hs-identifier hs-var">keys</span></a></span><span> </span><span class="annot"><span class="annottext">[(Text, UExpr)]
+</span><a href="#local-6989586621679108046"><span class="hs-identifier hs-var">aggs</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108047"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-40"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Sort"><span class="hs-identifier hs-type">Sort</span></a></span><span> </span><span id="local-6989586621679108049"><span class="annot"><span class="annottext">[(Text, SortOrder)]
+</span><a href="#local-6989586621679108049"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span id="local-6989586621679108050"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108050"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(Text, SortOrder)] -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Sort"><span class="hs-identifier hs-var">Sort</span></a></span><span> </span><span class="annot"><span class="annottext">[(Text, SortOrder)]
+</span><a href="#local-6989586621679108049"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108050"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-41"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Limit"><span class="hs-identifier hs-type">Limit</span></a></span><span> </span><span id="local-6989586621679108052"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108052"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679108053"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108053"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Limit"><span class="hs-identifier hs-var">Limit</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108052"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108053"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-42"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#fuseFilters"><span class="hs-identifier hs-var">fuseFilters</span></a></span><span> </span><span id="local-6989586621679108054"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108054"><span class="hs-identifier hs-var">leaf</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108054"><span class="hs-identifier hs-var">leaf</span></a></span><span>
+</span><span id="line-43"></span><span>
+</span><span id="line-44"></span><span class="annot"><span class="hs-comment">-- | Logical AND of two @Bool@ expressions.</span></span><span>
+</span><span id="line-45"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#andExpr"><span class="hs-identifier hs-type">andExpr</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">E.Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">E.Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">E.Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-46"></span><span id="andExpr"><span class="annot"><span class="annottext">andExpr :: Expr Bool -&gt; Expr Bool -&gt; Expr Bool
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#andExpr"><span class="hs-identifier hs-var hs-var">andExpr</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-47"></span><span>    </span><span class="annot"><span class="annottext">BinUDF Bool Bool Bool -&gt; Expr Bool -&gt; Expr Bool -&gt; Expr Bool
+forall (op :: * -&gt; * -&gt; * -&gt; *) c b a.
+(BinaryOp op, Columnable c, Columnable b, Columnable a) =&gt;
+op c b a -&gt; Expr c -&gt; Expr b -&gt; Expr a
+</span><span class="hs-identifier hs-var">E.Binary</span></span><span>
+</span><span id="line-48"></span><span>        </span><span class="hs-special">(</span><span> </span><span class="annot"><span class="hs-identifier hs-type">E.MkBinaryOp</span></span><span>
+</span><span id="line-49"></span><span>            </span><span class="hs-special">{</span><span> </span><span class="annot"><span class="annottext">binaryFn :: Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">E.binaryFn</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">(&amp;&amp;)</span></span><span>
+</span><span id="line-50"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">binaryName :: Text
+</span><span class="hs-identifier hs-var">E.binaryName</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;and&quot;</span></span><span>
+</span><span id="line-51"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">binarySymbol :: Maybe Text
+</span><span class="hs-identifier hs-var">E.binarySymbol</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Maybe Text
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;&amp;&amp;&quot;</span></span><span>
+</span><span id="line-52"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">binaryCommutative :: Bool
+</span><span class="hs-identifier hs-var">E.binaryCommutative</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span>
+</span><span id="line-53"></span><span>            </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">binaryPrecedence :: Int
+</span><span class="hs-identifier hs-var">E.binaryPrecedence</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-54"></span><span>            </span><span class="hs-special">}</span><span>
+</span><span id="line-55"></span><span>        </span><span class="hs-special">)</span><span>
+</span><span id="line-56"></span><span>
+</span><span id="line-57"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-58"></span><span class="hs-comment">-- Rule 2: Predicate pushdown</span><span>
+</span><span id="line-59"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-60"></span><span>
+</span><span id="line-61"></span><span class="annot"><span class="hs-comment">{- | Push Filter nodes as close to the Scan as possible: past a @Derive@ it
+doesn't reference, past a @Project@ that keeps all its columns, and into the
+@Scan@'s pushdown predicate.
+-}</span></span><span>
+</span><span id="line-65"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-type">pushPredicates</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#LogicalPlan"><span class="hs-identifier hs-type">LogicalPlan</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#LogicalPlan"><span class="hs-identifier hs-type">LogicalPlan</span></a></span><span>
+</span><span id="line-66"></span><span id="pushPredicates"><span class="annot"><span class="annottext">pushPredicates :: LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var hs-var">pushPredicates</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108063"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108063"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-type">Derive</span></a></span><span> </span><span id="local-6989586621679108064"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108064"><span class="hs-identifier hs-var">name</span></a></span></span><span> </span><span id="local-6989586621679108065"><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108065"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span id="local-6989586621679108066"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108066"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-67"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108064"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; [Text] -&gt; Bool
+forall (t :: * -&gt; *) a. (Foldable t, Eq a) =&gt; a -&gt; t a -&gt; Bool
+</span><span class="hs-operator hs-var">`notElem`</span></span><span> </span><span class="annot"><span class="annottext">Expr Bool -&gt; [Text]
+forall a. Expr a -&gt; [Text]
+</span><span class="hs-identifier hs-var">E.getColumns</span></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108063"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-68"></span><span>        </span><span class="annot"><span class="annottext">Text -&gt; UExpr -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-var">Derive</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108064"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108065"><span class="hs-identifier hs-var">expr</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Bool -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-var">Filter</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108063"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108066"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-69"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-70"></span><span>        </span><span class="annot"><span class="annottext">Expr Bool -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-var">Filter</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108063"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text -&gt; UExpr -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-var">Derive</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108064"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108065"><span class="hs-identifier hs-var">expr</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108066"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-71"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108069"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108069"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Project"><span class="hs-identifier hs-type">Project</span></a></span><span> </span><span id="local-6989586621679108070"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108070"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span id="local-6989586621679108071"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108071"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-72"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">(Text -&gt; Bool) -&gt; [Text] -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; (a -&gt; Bool) -&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">all</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text -&gt; [Text] -&gt; Bool
+forall a. Eq a =&gt; a -&gt; [a] -&gt; Bool
+forall (t :: * -&gt; *) a. (Foldable t, Eq a) =&gt; a -&gt; t a -&gt; Bool
+</span><span class="hs-operator hs-var">`elem`</span></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108070"><span class="hs-identifier hs-var">cols</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Bool -&gt; [Text]
+forall a. Expr a -&gt; [Text]
+</span><span class="hs-identifier hs-var">E.getColumns</span></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108069"><span class="hs-identifier hs-var">p</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-73"></span><span>        </span><span class="annot"><span class="annottext">[Text] -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Project"><span class="hs-identifier hs-var">Project</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108070"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Bool -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-var">Filter</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108069"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108071"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-74"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-75"></span><span>        </span><span class="annot"><span class="annottext">Expr Bool -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-var">Filter</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108069"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Project"><span class="hs-identifier hs-var">Project</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108070"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108071"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-76"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108074"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108074"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span id="local-6989586621679108075"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108075"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr Bool -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-var">Filter</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108074"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108075"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-77"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Project"><span class="hs-identifier hs-type">Project</span></a></span><span> </span><span id="local-6989586621679108076"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108076"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span id="local-6989586621679108077"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108077"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Project"><span class="hs-identifier hs-var">Project</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108076"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108077"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-78"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-type">Derive</span></a></span><span> </span><span id="local-6989586621679108078"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108078"><span class="hs-identifier hs-var">name</span></a></span></span><span> </span><span id="local-6989586621679108079"><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108079"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span id="local-6989586621679108080"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108080"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; UExpr -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-var">Derive</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108078"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108079"><span class="hs-identifier hs-var">expr</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108080"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-79"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Join"><span class="hs-identifier hs-type">Join</span></a></span><span> </span><span id="local-6989586621679108081"><span class="annot"><span class="annottext">JoinType
+</span><a href="#local-6989586621679108081"><span class="hs-identifier hs-var">jt</span></a></span></span><span> </span><span id="local-6989586621679108082"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108082"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span id="local-6989586621679108083"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108083"><span class="hs-identifier hs-var">r</span></a></span></span><span> </span><span id="local-6989586621679108084"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108084"><span class="hs-identifier hs-var">left</span></a></span></span><span> </span><span id="local-6989586621679108085"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108085"><span class="hs-identifier hs-var">right</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-80"></span><span>    </span><span class="annot"><span class="annottext">JoinType
+-&gt; Text -&gt; Text -&gt; LogicalPlan -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Join"><span class="hs-identifier hs-var">Join</span></a></span><span> </span><span class="annot"><span class="annottext">JoinType
+</span><a href="#local-6989586621679108081"><span class="hs-identifier hs-var">jt</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108082"><span class="hs-identifier hs-var">l</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108083"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108084"><span class="hs-identifier hs-var">left</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108085"><span class="hs-identifier hs-var">right</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-81"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Aggregate"><span class="hs-identifier hs-type">Aggregate</span></a></span><span> </span><span id="local-6989586621679108086"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108086"><span class="hs-identifier hs-var">keys</span></a></span></span><span> </span><span id="local-6989586621679108087"><span class="annot"><span class="annottext">[(Text, UExpr)]
+</span><a href="#local-6989586621679108087"><span class="hs-identifier hs-var">aggs</span></a></span></span><span> </span><span id="local-6989586621679108088"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108088"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-82"></span><span>    </span><span class="annot"><span class="annottext">[Text] -&gt; [(Text, UExpr)] -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Aggregate"><span class="hs-identifier hs-var">Aggregate</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108086"><span class="hs-identifier hs-var">keys</span></a></span><span> </span><span class="annot"><span class="annottext">[(Text, UExpr)]
+</span><a href="#local-6989586621679108087"><span class="hs-identifier hs-var">aggs</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108088"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-83"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Sort"><span class="hs-identifier hs-type">Sort</span></a></span><span> </span><span id="local-6989586621679108089"><span class="annot"><span class="annottext">[(Text, SortOrder)]
+</span><a href="#local-6989586621679108089"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span id="local-6989586621679108090"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108090"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(Text, SortOrder)] -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Sort"><span class="hs-identifier hs-var">Sort</span></a></span><span> </span><span class="annot"><span class="annottext">[(Text, SortOrder)]
+</span><a href="#local-6989586621679108089"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108090"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-84"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Limit"><span class="hs-identifier hs-type">Limit</span></a></span><span> </span><span id="local-6989586621679108091"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108091"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679108092"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108092"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Limit"><span class="hs-identifier hs-var">Limit</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108091"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108092"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-85"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#pushPredicates"><span class="hs-identifier hs-var">pushPredicates</span></a></span><span> </span><span id="local-6989586621679108093"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108093"><span class="hs-identifier hs-var">leaf</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108093"><span class="hs-identifier hs-var">leaf</span></a></span><span>
+</span><span id="line-86"></span><span>
+</span><span id="line-87"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-88"></span><span class="hs-comment">-- Rule 3: Dead column elimination</span><span>
+</span><span id="line-89"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-90"></span><span>
+</span><span id="line-91"></span><span class="annot"><span class="hs-comment">{- | Collect every column name referenced anywhere in the plan (filters, sorts,
+aggregate/join keys, projections, derived expressions). 'Nothing' means all
+columns are needed (no Project restricts the output).
+-}</span></span><span>
+</span><span id="line-95"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-type">referencedCols</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#LogicalPlan"><span class="hs-identifier hs-type">LogicalPlan</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">S.Set</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">)</span><span>
+</span><span id="line-96"></span><span id="referencedCols"><span class="annot"><span class="annottext">referencedCols :: LogicalPlan -&gt; Maybe (Set Text)
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var hs-var">referencedCols</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Scan"><span class="hs-identifier hs-type">Scan</span></a></span><span> </span><span class="annot"><span class="annottext">DataSource
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679108096"><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108096"><span class="hs-identifier hs-var">schema</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Set Text -&gt; Maybe (Set Text)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Map Text SchemaType -&gt; [Text]
+forall k a. Map k a -&gt; [k]
+</span><span class="hs-identifier hs-var">M.keys</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Schema -&gt; Map Text SchemaType
+</span><span class="hs-identifier hs-var">elements</span></span><span> </span><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108096"><span class="hs-identifier hs-var">schema</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-97"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Project"><span class="hs-identifier hs-type">Project</span></a></span><span> </span><span id="local-6989586621679108099"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108099"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Set Text -&gt; Maybe (Set Text)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108099"><span class="hs-identifier hs-var">cols</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-98"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108100"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108100"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span id="local-6989586621679108101"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108101"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-99"></span><span>    </span><span class="annot"><span class="annottext">(Set Text -&gt; Set Text) -&gt; Maybe (Set Text) -&gt; Maybe (Set Text)
+forall a b. (a -&gt; b) -&gt; Maybe a -&gt; Maybe b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Bool -&gt; [Text]
+forall a. Expr a -&gt; [Text]
+</span><span class="hs-identifier hs-var">E.getColumns</span></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108100"><span class="hs-identifier hs-var">p</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; Maybe (Set Text)
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108101"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-100"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-type">Derive</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679108103"><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108103"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span id="local-6989586621679108104"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108104"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-101"></span><span>    </span><span class="annot"><span class="annottext">(Set Text -&gt; Set Text) -&gt; Maybe (Set Text) -&gt; Maybe (Set Text)
+forall a b. (a -&gt; b) -&gt; Maybe a -&gt; Maybe b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">UExpr -&gt; [Text]
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#uExprCols"><span class="hs-identifier hs-var">uExprCols</span></a></span><span> </span><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108103"><span class="hs-identifier hs-var">expr</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; Maybe (Set Text)
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108104"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-102"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Join"><span class="hs-identifier hs-type">Join</span></a></span><span> </span><span class="annot"><span class="annottext">JoinType
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679108106"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108106"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span id="local-6989586621679108107"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108107"><span class="hs-identifier hs-var">r</span></a></span></span><span> </span><span id="local-6989586621679108108"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108108"><span class="hs-identifier hs-var">left</span></a></span></span><span> </span><span id="local-6989586621679108109"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108109"><span class="hs-identifier hs-var">right</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-103"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679108111"><span class="annot"><span class="annottext">keySet :: Set Text
+</span><a href="#local-6989586621679108111"><span class="hs-identifier hs-var hs-var">keySet</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108106"><span class="hs-identifier hs-var">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108107"><span class="hs-identifier hs-var">r</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-104"></span><span>        </span><span id="local-6989586621679108114"><span class="annot"><span class="annottext">lRef :: Maybe (Set Text)
+</span><a href="#local-6989586621679108114"><span class="hs-identifier hs-var hs-var">lRef</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Set Text -&gt; Set Text) -&gt; Maybe (Set Text) -&gt; Maybe (Set Text)
+forall a b. (a -&gt; b) -&gt; Maybe a -&gt; Maybe b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679108111"><span class="hs-identifier hs-var">keySet</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; Maybe (Set Text)
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108108"><span class="hs-identifier hs-var">left</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-105"></span><span>        </span><span id="local-6989586621679108117"><span class="annot"><span class="annottext">rRef :: Maybe (Set Text)
+</span><a href="#local-6989586621679108117"><span class="hs-identifier hs-var hs-var">rRef</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Set Text -&gt; Set Text) -&gt; Maybe (Set Text) -&gt; Maybe (Set Text)
+forall a b. (a -&gt; b) -&gt; Maybe a -&gt; Maybe b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679108111"><span class="hs-identifier hs-var">keySet</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; Maybe (Set Text)
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108109"><span class="hs-identifier hs-var">right</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-106"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">(Set Text -&gt; Set Text -&gt; Set Text)
+-&gt; Maybe (Set Text) -&gt; Maybe (Set Text) -&gt; Maybe (Set Text)
+forall a b c. (a -&gt; b -&gt; c) -&gt; Maybe a -&gt; Maybe b -&gt; Maybe c
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#liftMaybe2"><span class="hs-identifier hs-var">liftMaybe2</span></a></span><span> </span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108114"><span class="hs-identifier hs-var">lRef</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108117"><span class="hs-identifier hs-var">rRef</span></a></span><span>
+</span><span id="line-107"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Aggregate"><span class="hs-identifier hs-type">Aggregate</span></a></span><span> </span><span id="local-6989586621679108119"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108119"><span class="hs-identifier hs-var">keys</span></a></span></span><span> </span><span id="local-6989586621679108120"><span class="annot"><span class="annottext">[(Text, UExpr)]
+</span><a href="#local-6989586621679108120"><span class="hs-identifier hs-var">aggs</span></a></span></span><span> </span><span id="local-6989586621679108121"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108121"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-108"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679108126"><span class="annot"><span class="annottext">aggCols :: Set Text
+</span><a href="#local-6989586621679108126"><span class="hs-identifier hs-var hs-var">aggCols</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108119"><span class="hs-identifier hs-var">keys</span></a></span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; [Text] -&gt; [Text]
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">((Text, UExpr) -&gt; [Text]) -&gt; [(Text, UExpr)] -&gt; [Text]
+forall (t :: * -&gt; *) a b. Foldable t =&gt; (a -&gt; [b]) -&gt; t a -&gt; [b]
+</span><span class="hs-identifier hs-var">concatMap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">UExpr -&gt; [Text]
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#uExprCols"><span class="hs-identifier hs-var">uExprCols</span></a></span><span> </span><span class="annot"><span class="annottext">(UExpr -&gt; [Text])
+-&gt; ((Text, UExpr) -&gt; UExpr) -&gt; (Text, UExpr) -&gt; [Text]
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">(Text, UExpr) -&gt; UExpr
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(Text, UExpr)]
+</span><a href="#local-6989586621679108120"><span class="hs-identifier hs-var">aggs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-109"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">(Set Text -&gt; Set Text) -&gt; Maybe (Set Text) -&gt; Maybe (Set Text)
+forall a b. (a -&gt; b) -&gt; Maybe a -&gt; Maybe b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679108126"><span class="hs-identifier hs-var">aggCols</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; Maybe (Set Text)
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108121"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-110"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Sort"><span class="hs-identifier hs-type">Sort</span></a></span><span> </span><span id="local-6989586621679108129"><span class="annot"><span class="annottext">[(Text, SortOrder)]
+</span><a href="#local-6989586621679108129"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span id="local-6989586621679108130"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108130"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-111"></span><span>    </span><span class="annot"><span class="annottext">(Set Text -&gt; Set Text) -&gt; Maybe (Set Text) -&gt; Maybe (Set Text)
+forall a b. (a -&gt; b) -&gt; Maybe a -&gt; Maybe b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Text, SortOrder) -&gt; Text) -&gt; [(Text, SortOrder)] -&gt; [Text]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="annot"><span class="annottext">(Text, SortOrder) -&gt; Text
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span> </span><span class="annot"><span class="annottext">[(Text, SortOrder)]
+</span><a href="#local-6989586621679108129"><span class="hs-identifier hs-var">cols</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; Maybe (Set Text)
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108130"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-112"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Limit"><span class="hs-identifier hs-type">Limit</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679108132"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108132"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">LogicalPlan -&gt; Maybe (Set Text)
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108132"><span class="hs-identifier hs-var">child</span></a></span><span>
+</span><span id="line-113"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#SourceDF"><span class="hs-identifier hs-type">SourceDF</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-114"></span><span>
+</span><span id="line-115"></span><span id="local-6989586621679107940"><span id="local-6989586621679107941"><span id="local-6989586621679107942"><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#liftMaybe2"><span class="hs-identifier hs-type">liftMaybe2</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679107940"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679107941"><span class="hs-identifier hs-type">b</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679107942"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="#local-6989586621679107940"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="#local-6989586621679107941"><span class="hs-identifier hs-type">b</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="#local-6989586621679107942"><span class="hs-identifier hs-type">c</span></a></span></span></span></span><span>
+</span><span id="line-116"></span><span id="liftMaybe2"><span class="annot"><span class="annottext">liftMaybe2 :: forall a b c. (a -&gt; b -&gt; c) -&gt; Maybe a -&gt; Maybe b -&gt; Maybe c
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#liftMaybe2"><span class="hs-identifier hs-var hs-var">liftMaybe2</span></a></span></span><span> </span><span id="local-6989586621679108134"><span class="annot"><span class="annottext">a -&gt; b -&gt; c
+</span><a href="#local-6989586621679108134"><span class="hs-identifier hs-var">f</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679108135"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679108135"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679108136"><span class="annot"><span class="annottext">b
+</span><a href="#local-6989586621679108136"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">c -&gt; Maybe c
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">a -&gt; b -&gt; c
+</span><a href="#local-6989586621679108134"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679108135"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">b
+</span><a href="#local-6989586621679108136"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-117"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#liftMaybe2"><span class="hs-identifier hs-var">liftMaybe2</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; b -&gt; c
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">Maybe a
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">Maybe b
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe c
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-118"></span><span>
+</span><span id="line-119"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#uExprCols"><span class="hs-identifier hs-type">uExprCols</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">E.UExpr</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">]</span><span>
+</span><span id="line-120"></span><span id="uExprCols"><span class="annot"><span class="annottext">uExprCols :: UExpr -&gt; [Text]
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#uExprCols"><span class="hs-identifier hs-var hs-var">uExprCols</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">E.UExpr</span></span><span> </span><span id="local-6989586621679108139"><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679108139"><span class="hs-identifier hs-var">expr</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Expr a -&gt; [Text]
+forall a. Expr a -&gt; [Text]
+</span><span class="hs-identifier hs-var">E.getColumns</span></span><span> </span><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679108139"><span class="hs-identifier hs-var">expr</span></a></span><span>
+</span><span id="line-121"></span><span>
+</span><span id="line-122"></span><span class="annot"><span class="hs-comment">-- | Drop @Derive@ nodes whose output column is never consumed downstream.</span></span><span>
+</span><span id="line-123"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#eliminateDeadColumns"><span class="hs-identifier hs-type">eliminateDeadColumns</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#LogicalPlan"><span class="hs-identifier hs-type">LogicalPlan</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#LogicalPlan"><span class="hs-identifier hs-type">LogicalPlan</span></a></span><span>
+</span><span id="line-124"></span><span id="eliminateDeadColumns"><span class="annot"><span class="annottext">eliminateDeadColumns :: LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#eliminateDeadColumns"><span class="hs-identifier hs-var hs-var">eliminateDeadColumns</span></a></span></span><span> </span><span id="local-6989586621679108140"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108140"><span class="hs-identifier hs-var">plan</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">LogicalPlan -&gt; Maybe (Set Text)
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#referencedCols"><span class="hs-identifier hs-var">referencedCols</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108140"><span class="hs-identifier hs-var">plan</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108140"><span class="hs-identifier hs-var">plan</span></a></span><span>
+</span><span id="line-125"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-126"></span><span>    </span><span id="local-6989586621679108141"><span class="annot"><span class="annottext">go :: Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span id="local-6989586621679108154"><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108154"><span class="hs-identifier hs-var">needed</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-type">Derive</span></a></span><span> </span><span id="local-6989586621679108155"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108155"><span class="hs-identifier hs-var">name</span></a></span></span><span> </span><span id="local-6989586621679108156"><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108156"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span id="local-6989586621679108157"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108157"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-127"></span><span>        </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108154"><span class="hs-identifier hs-var">needed</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-128"></span><span>            </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text -&gt; UExpr -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-var">Derive</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108155"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108156"><span class="hs-identifier hs-var">expr</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108154"><span class="hs-identifier hs-var">needed</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108157"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-129"></span><span>            </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679108158"><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679108158"><span class="hs-identifier hs-var">cols</span></a></span></span><span>
+</span><span id="line-130"></span><span>                </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108155"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Set Text -&gt; Bool
+forall a. Ord a =&gt; a -&gt; Set a -&gt; Bool
+</span><span class="hs-operator hs-var">`S.notMember`</span></span><span> </span><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679108158"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108154"><span class="hs-identifier hs-var">needed</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108157"><span class="hs-identifier hs-var">child</span></a></span><span>
+</span><span id="line-131"></span><span>                </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-132"></span><span>                    </span><span class="annot"><span class="annottext">Text -&gt; UExpr -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-var">Derive</span></a></span><span>
+</span><span id="line-133"></span><span>                        </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108155"><span class="hs-identifier hs-var">name</span></a></span><span>
+</span><span id="line-134"></span><span>                        </span><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108156"><span class="hs-identifier hs-var">expr</span></a></span><span>
+</span><span id="line-135"></span><span>                        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Maybe (Set Text)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679108158"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">UExpr -&gt; [Text]
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#uExprCols"><span class="hs-identifier hs-var">uExprCols</span></a></span><span> </span><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108156"><span class="hs-identifier hs-var">expr</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108157"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-136"></span><span>    </span><span class="annot"><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679108160"><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108160"><span class="hs-identifier hs-var">needed</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108161"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108161"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span id="local-6989586621679108162"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108162"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-137"></span><span>        </span><span class="annot"><span class="annottext">Expr Bool -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-var">Filter</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108161"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Set Text -&gt; Set Text) -&gt; Maybe (Set Text) -&gt; Maybe (Set Text)
+forall a b. (a -&gt; b) -&gt; Maybe a -&gt; Maybe b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Bool -&gt; [Text]
+forall a. Expr a -&gt; [Text]
+</span><span class="hs-identifier hs-var">E.getColumns</span></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108161"><span class="hs-identifier hs-var">p</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108160"><span class="hs-identifier hs-var">needed</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108162"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-138"></span><span>    </span><span class="annot"><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679108163"><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108163"><span class="hs-identifier hs-var">_needed</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Project"><span class="hs-identifier hs-type">Project</span></a></span><span> </span><span id="local-6989586621679108164"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108164"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span id="local-6989586621679108165"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108165"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-139"></span><span>        </span><span class="annot"><span class="annottext">[Text] -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Project"><span class="hs-identifier hs-var">Project</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108164"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Maybe (Set Text)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108164"><span class="hs-identifier hs-var">cols</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108165"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-140"></span><span>    </span><span class="annot"><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679108166"><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108166"><span class="hs-identifier hs-var">needed</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Join"><span class="hs-identifier hs-type">Join</span></a></span><span> </span><span id="local-6989586621679108167"><span class="annot"><span class="annottext">JoinType
+</span><a href="#local-6989586621679108167"><span class="hs-identifier hs-var">jt</span></a></span></span><span> </span><span id="local-6989586621679108168"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108168"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span id="local-6989586621679108169"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108169"><span class="hs-identifier hs-var">r</span></a></span></span><span> </span><span id="local-6989586621679108170"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108170"><span class="hs-identifier hs-var">left</span></a></span></span><span> </span><span id="local-6989586621679108171"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108171"><span class="hs-identifier hs-var">right</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-141"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679108175"><span class="annot"><span class="annottext">keySet :: Maybe (Set Text)
+</span><a href="#local-6989586621679108175"><span class="hs-identifier hs-var hs-var">keySet</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Set Text -&gt; Set Text) -&gt; Maybe (Set Text) -&gt; Maybe (Set Text)
+forall a b. (a -&gt; b) -&gt; Maybe a -&gt; Maybe b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108168"><span class="hs-identifier hs-var">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108169"><span class="hs-identifier hs-var">r</span></a></span><span class="hs-special">]</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108166"><span class="hs-identifier hs-var">needed</span></a></span><span>
+</span><span id="line-142"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">JoinType
+-&gt; Text -&gt; Text -&gt; LogicalPlan -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Join"><span class="hs-identifier hs-var">Join</span></a></span><span> </span><span class="annot"><span class="annottext">JoinType
+</span><a href="#local-6989586621679108167"><span class="hs-identifier hs-var">jt</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108168"><span class="hs-identifier hs-var">l</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108169"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108175"><span class="hs-identifier hs-var">keySet</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108170"><span class="hs-identifier hs-var">left</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108175"><span class="hs-identifier hs-var">keySet</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108171"><span class="hs-identifier hs-var">right</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-143"></span><span>    </span><span class="annot"><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679108176"><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108176"><span class="hs-identifier hs-var">needed</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Aggregate"><span class="hs-identifier hs-type">Aggregate</span></a></span><span> </span><span id="local-6989586621679108177"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108177"><span class="hs-identifier hs-var">keys</span></a></span></span><span> </span><span id="local-6989586621679108178"><span class="annot"><span class="annottext">[(Text, UExpr)]
+</span><a href="#local-6989586621679108178"><span class="hs-identifier hs-var">aggs</span></a></span></span><span> </span><span id="local-6989586621679108179"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108179"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-144"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679108185"><span class="annot"><span class="annottext">aggCols :: Maybe (Set Text)
+</span><a href="#local-6989586621679108185"><span class="hs-identifier hs-var hs-var">aggCols</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Set Text -&gt; Set Text) -&gt; Maybe (Set Text) -&gt; Maybe (Set Text)
+forall a b. (a -&gt; b) -&gt; Maybe a -&gt; Maybe b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108177"><span class="hs-identifier hs-var">keys</span></a></span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; [Text] -&gt; [Text]
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">((Text, UExpr) -&gt; [Text]) -&gt; [(Text, UExpr)] -&gt; [Text]
+forall (t :: * -&gt; *) a b. Foldable t =&gt; (a -&gt; [b]) -&gt; t a -&gt; [b]
+</span><span class="hs-identifier hs-var">concatMap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">UExpr -&gt; [Text]
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#uExprCols"><span class="hs-identifier hs-var">uExprCols</span></a></span><span> </span><span class="annot"><span class="annottext">(UExpr -&gt; [Text])
+-&gt; ((Text, UExpr) -&gt; UExpr) -&gt; (Text, UExpr) -&gt; [Text]
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">(Text, UExpr) -&gt; UExpr
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(Text, UExpr)]
+</span><a href="#local-6989586621679108178"><span class="hs-identifier hs-var">aggs</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108176"><span class="hs-identifier hs-var">needed</span></a></span><span>
+</span><span id="line-145"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">[Text] -&gt; [(Text, UExpr)] -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Aggregate"><span class="hs-identifier hs-var">Aggregate</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108177"><span class="hs-identifier hs-var">keys</span></a></span><span> </span><span class="annot"><span class="annottext">[(Text, UExpr)]
+</span><a href="#local-6989586621679108178"><span class="hs-identifier hs-var">aggs</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108185"><span class="hs-identifier hs-var">aggCols</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108179"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-146"></span><span>    </span><span class="annot"><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679108186"><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108186"><span class="hs-identifier hs-var">needed</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Sort"><span class="hs-identifier hs-type">Sort</span></a></span><span> </span><span id="local-6989586621679108187"><span class="annot"><span class="annottext">[(Text, SortOrder)]
+</span><a href="#local-6989586621679108187"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span id="local-6989586621679108188"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108188"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-147"></span><span>        </span><span class="annot"><span class="annottext">[(Text, SortOrder)] -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Sort"><span class="hs-identifier hs-var">Sort</span></a></span><span> </span><span class="annot"><span class="annottext">[(Text, SortOrder)]
+</span><a href="#local-6989586621679108187"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Set Text -&gt; Set Text) -&gt; Maybe (Set Text) -&gt; Maybe (Set Text)
+forall a b. (a -&gt; b) -&gt; Maybe a -&gt; Maybe b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Set Text -&gt; Set Text -&gt; Set Text
+forall a. Ord a =&gt; Set a -&gt; Set a -&gt; Set a
+</span><span class="hs-identifier hs-var">S.union</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Text] -&gt; Set Text
+forall a. Ord a =&gt; [a] -&gt; Set a
+</span><span class="hs-identifier hs-var">S.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Text, SortOrder) -&gt; Text) -&gt; [(Text, SortOrder)] -&gt; [Text]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="annot"><span class="annottext">(Text, SortOrder) -&gt; Text
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span> </span><span class="annot"><span class="annottext">[(Text, SortOrder)]
+</span><a href="#local-6989586621679108187"><span class="hs-identifier hs-var">cols</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108186"><span class="hs-identifier hs-var">needed</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108188"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-148"></span><span>    </span><span class="annot"><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679108189"><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108189"><span class="hs-identifier hs-var">needed</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Limit"><span class="hs-identifier hs-type">Limit</span></a></span><span> </span><span id="local-6989586621679108190"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108190"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679108191"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108191"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Limit"><span class="hs-identifier hs-var">Limit</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108190"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (Set Text) -&gt; LogicalPlan -&gt; LogicalPlan
+</span><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108189"><span class="hs-identifier hs-var">needed</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108191"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-149"></span><span>    </span><span class="annot"><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679108192"><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108192"><span class="hs-identifier hs-var">needed</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Scan"><span class="hs-identifier hs-type">Scan</span></a></span><span> </span><span id="local-6989586621679108193"><span class="annot"><span class="annottext">DataSource
+</span><a href="#local-6989586621679108193"><span class="hs-identifier hs-var">ds</span></a></span></span><span> </span><span id="local-6989586621679108194"><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108194"><span class="hs-identifier hs-var">schema</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-150"></span><span>        </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><a href="#local-6989586621679108192"><span class="hs-identifier hs-var">needed</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-151"></span><span>            </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">DataSource -&gt; Schema -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Scan"><span class="hs-identifier hs-var">Scan</span></a></span><span> </span><span class="annot"><span class="annottext">DataSource
+</span><a href="#local-6989586621679108193"><span class="hs-identifier hs-var">ds</span></a></span><span> </span><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108194"><span class="hs-identifier hs-var">schema</span></a></span><span>
+</span><span id="line-152"></span><span>            </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679108195"><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679108195"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-153"></span><span>                </span><span class="annot"><span class="annottext">DataSource -&gt; Schema -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Scan"><span class="hs-identifier hs-var">Scan</span></a></span><span> </span><span class="annot"><span class="annottext">DataSource
+</span><a href="#local-6989586621679108193"><span class="hs-identifier hs-var">ds</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Map Text SchemaType -&gt; Schema
+</span><span class="hs-identifier hs-var">Schema</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Text -&gt; SchemaType -&gt; Bool)
+-&gt; Map Text SchemaType -&gt; Map Text SchemaType
+forall k a. (k -&gt; a -&gt; Bool) -&gt; Map k a -&gt; Map k a
+</span><span class="hs-identifier hs-var">M.filterWithKey</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679108198"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108198"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="annot"><span class="annottext">SchemaType
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108198"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Set Text -&gt; Bool
+forall a. Ord a =&gt; a -&gt; Set a -&gt; Bool
+</span><span class="hs-operator hs-var">`S.member`</span></span><span> </span><span class="annot"><span class="annottext">Set Text
+</span><a href="#local-6989586621679108195"><span class="hs-identifier hs-var">cols</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Schema -&gt; Map Text SchemaType
+</span><span class="hs-identifier hs-var">elements</span></span><span> </span><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108194"><span class="hs-identifier hs-var">schema</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-154"></span><span>    </span><span class="annot"><a href="#local-6989586621679108141"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Set Text)
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#SourceDF"><span class="hs-identifier hs-type">SourceDF</span></a></span><span> </span><span id="local-6989586621679108200"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679108200"><span class="hs-identifier hs-var">df</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">DataFrame -&gt; LogicalPlan
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#SourceDF"><span class="hs-identifier hs-var">SourceDF</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679108200"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-155"></span><span>
+</span><span id="line-156"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-157"></span><span class="hs-comment">-- Logical &#8594; Physical lowering</span><span>
+</span><span id="line-158"></span><span class="hs-comment">-- ---------------------------------------------------------------------------</span><span>
+</span><span id="line-159"></span><span>
+</span><span id="line-160"></span><span class="annot"><span class="hs-comment">{- | Lower the (already-optimised) logical plan to a physical plan. Joins always
+lower to HashJoin; the executor may fall back to SortMerge at runtime.
+-}</span></span><span>
+</span><span id="line-163"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-type">toPhysical</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#LogicalPlan"><span class="hs-identifier hs-type">LogicalPlan</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalPlan"><span class="hs-identifier hs-type">PhysicalPlan</span></a></span><span>
+</span><span id="line-164"></span><span class="hs-comment">-- A Filter directly on a Scan is folded into the scan's pushdown predicate.</span><span>
+</span><span id="line-165"></span><span id="toPhysical"><span class="annot"><span class="annottext">toPhysical :: Int -&gt; LogicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var hs-var">toPhysical</span></a></span></span><span> </span><span id="local-6989586621679108201"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108201"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108202"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108202"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Scan"><span class="hs-identifier hs-type">Scan</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#CsvSource"><span class="hs-identifier hs-type">CsvSource</span></a></span><span> </span><span id="local-6989586621679108204"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108204"><span class="hs-identifier hs-var">path</span></a></span></span><span> </span><span id="local-6989586621679108205"><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108205"><span class="hs-identifier hs-var">sep</span></a></span></span><span> </span><span id="local-6989586621679108206"><span class="annot"><span class="annottext">CsvReader
+</span><a href="#local-6989586621679108206"><span class="hs-identifier hs-var">reader</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679108207"><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108207"><span class="hs-identifier hs-var">schema</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-166"></span><span>    </span><span class="annot"><span class="annottext">DataSource -&gt; ScanConfig -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalScan"><span class="hs-identifier hs-var">PhysicalScan</span></a></span><span>
+</span><span id="line-167"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">String -&gt; Char -&gt; CsvReader -&gt; DataSource
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#CsvSource"><span class="hs-identifier hs-var">CsvSource</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108204"><span class="hs-identifier hs-var">path</span></a></span><span> </span><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108205"><span class="hs-identifier hs-var">sep</span></a></span><span> </span><span class="annot"><span class="annottext">CsvReader
+</span><a href="#local-6989586621679108206"><span class="hs-identifier hs-var">reader</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-168"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Char -&gt; Schema -&gt; Maybe (Expr Bool) -&gt; ScanConfig
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#ScanConfig"><span class="hs-identifier hs-var">ScanConfig</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108201"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108205"><span class="hs-identifier hs-var">sep</span></a></span><span> </span><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108207"><span class="hs-identifier hs-var">schema</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Bool -&gt; Maybe (Expr Bool)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108202"><span class="hs-identifier hs-var">p</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-169"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108210"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108210"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Scan"><span class="hs-identifier hs-type">Scan</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#CsvSource"><span class="hs-identifier hs-type">CsvSource</span></a></span><span> </span><span id="local-6989586621679108211"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108211"><span class="hs-identifier hs-var">path</span></a></span></span><span> </span><span id="local-6989586621679108212"><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108212"><span class="hs-identifier hs-var">sep</span></a></span></span><span> </span><span id="local-6989586621679108213"><span class="annot"><span class="annottext">CsvReader
+</span><a href="#local-6989586621679108213"><span class="hs-identifier hs-var">reader</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679108214"><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108214"><span class="hs-identifier hs-var">schema</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-170"></span><span>    </span><span class="annot"><span class="annottext">DataSource -&gt; ScanConfig -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalScan"><span class="hs-identifier hs-var">PhysicalScan</span></a></span><span>
+</span><span id="line-171"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">String -&gt; Char -&gt; CsvReader -&gt; DataSource
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#CsvSource"><span class="hs-identifier hs-var">CsvSource</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108211"><span class="hs-identifier hs-var">path</span></a></span><span> </span><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108212"><span class="hs-identifier hs-var">sep</span></a></span><span> </span><span class="annot"><span class="annottext">CsvReader
+</span><a href="#local-6989586621679108213"><span class="hs-identifier hs-var">reader</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-172"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Char -&gt; Schema -&gt; Maybe (Expr Bool) -&gt; ScanConfig
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#ScanConfig"><span class="hs-identifier hs-var">ScanConfig</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108210"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108212"><span class="hs-identifier hs-var">sep</span></a></span><span> </span><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108214"><span class="hs-identifier hs-var">schema</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Expr Bool)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span>
+</span><span id="line-173"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108215"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108215"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108216"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108216"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Scan"><span class="hs-identifier hs-type">Scan</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#CsvSourceStreaming"><span class="hs-identifier hs-type">CsvSourceStreaming</span></a></span><span> </span><span id="local-6989586621679108218"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108218"><span class="hs-identifier hs-var">path</span></a></span></span><span> </span><span id="local-6989586621679108219"><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108219"><span class="hs-identifier hs-var">sep</span></a></span></span><span> </span><span id="local-6989586621679108220"><span class="annot"><span class="annottext">CsvReader
+</span><a href="#local-6989586621679108220"><span class="hs-identifier hs-var">reader</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679108221"><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108221"><span class="hs-identifier hs-var">schema</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-174"></span><span>    </span><span class="annot"><span class="annottext">DataSource -&gt; ScanConfig -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalScan"><span class="hs-identifier hs-var">PhysicalScan</span></a></span><span>
+</span><span id="line-175"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">String -&gt; Char -&gt; CsvReader -&gt; DataSource
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#CsvSourceStreaming"><span class="hs-identifier hs-var">CsvSourceStreaming</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108218"><span class="hs-identifier hs-var">path</span></a></span><span> </span><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108219"><span class="hs-identifier hs-var">sep</span></a></span><span> </span><span class="annot"><span class="annottext">CsvReader
+</span><a href="#local-6989586621679108220"><span class="hs-identifier hs-var">reader</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-176"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Char -&gt; Schema -&gt; Maybe (Expr Bool) -&gt; ScanConfig
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#ScanConfig"><span class="hs-identifier hs-var">ScanConfig</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108215"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108219"><span class="hs-identifier hs-var">sep</span></a></span><span> </span><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108221"><span class="hs-identifier hs-var">schema</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Bool -&gt; Maybe (Expr Bool)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108216"><span class="hs-identifier hs-var">p</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-177"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108222"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108222"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Scan"><span class="hs-identifier hs-type">Scan</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#CsvSourceStreaming"><span class="hs-identifier hs-type">CsvSourceStreaming</span></a></span><span> </span><span id="local-6989586621679108223"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108223"><span class="hs-identifier hs-var">path</span></a></span></span><span> </span><span id="local-6989586621679108224"><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108224"><span class="hs-identifier hs-var">sep</span></a></span></span><span> </span><span id="local-6989586621679108225"><span class="annot"><span class="annottext">CsvReader
+</span><a href="#local-6989586621679108225"><span class="hs-identifier hs-var">reader</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679108226"><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108226"><span class="hs-identifier hs-var">schema</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-178"></span><span>    </span><span class="annot"><span class="annottext">DataSource -&gt; ScanConfig -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalScan"><span class="hs-identifier hs-var">PhysicalScan</span></a></span><span>
+</span><span id="line-179"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">String -&gt; Char -&gt; CsvReader -&gt; DataSource
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#CsvSourceStreaming"><span class="hs-identifier hs-var">CsvSourceStreaming</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108223"><span class="hs-identifier hs-var">path</span></a></span><span> </span><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108224"><span class="hs-identifier hs-var">sep</span></a></span><span> </span><span class="annot"><span class="annottext">CsvReader
+</span><a href="#local-6989586621679108225"><span class="hs-identifier hs-var">reader</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-180"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Char -&gt; Schema -&gt; Maybe (Expr Bool) -&gt; ScanConfig
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#ScanConfig"><span class="hs-identifier hs-var">ScanConfig</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108222"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">Char
+</span><a href="#local-6989586621679108224"><span class="hs-identifier hs-var">sep</span></a></span><span> </span><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108226"><span class="hs-identifier hs-var">schema</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Expr Bool)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span>
+</span><span id="line-181"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108227"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108227"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108228"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108228"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Scan"><span class="hs-identifier hs-type">Scan</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#ParquetSource"><span class="hs-identifier hs-type">ParquetSource</span></a></span><span> </span><span id="local-6989586621679108230"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108230"><span class="hs-identifier hs-var">path</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679108231"><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108231"><span class="hs-identifier hs-var">schema</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-182"></span><span>    </span><span class="annot"><span class="annottext">DataSource -&gt; ScanConfig -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalScan"><span class="hs-identifier hs-var">PhysicalScan</span></a></span><span>
+</span><span id="line-183"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">String -&gt; DataSource
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#ParquetSource"><span class="hs-identifier hs-var">ParquetSource</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108230"><span class="hs-identifier hs-var">path</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-184"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Char -&gt; Schema -&gt; Maybe (Expr Bool) -&gt; ScanConfig
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#ScanConfig"><span class="hs-identifier hs-var">ScanConfig</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108227"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">Char
+</span><span class="hs-char">','</span></span><span> </span><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108231"><span class="hs-identifier hs-var">schema</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Bool -&gt; Maybe (Expr Bool)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108228"><span class="hs-identifier hs-var">p</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-185"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108232"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108232"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Scan"><span class="hs-identifier hs-type">Scan</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#ParquetSource"><span class="hs-identifier hs-type">ParquetSource</span></a></span><span> </span><span id="local-6989586621679108233"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108233"><span class="hs-identifier hs-var">path</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679108234"><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108234"><span class="hs-identifier hs-var">schema</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-186"></span><span>    </span><span class="annot"><span class="annottext">DataSource -&gt; ScanConfig -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalScan"><span class="hs-identifier hs-var">PhysicalScan</span></a></span><span>
+</span><span id="line-187"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">String -&gt; DataSource
+</span><a href="DataFrame.Lazy.Internal.LogicalPlan.html#ParquetSource"><span class="hs-identifier hs-var">ParquetSource</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679108233"><span class="hs-identifier hs-var">path</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-188"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Char -&gt; Schema -&gt; Maybe (Expr Bool) -&gt; ScanConfig
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#ScanConfig"><span class="hs-identifier hs-var">ScanConfig</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108232"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">Char
+</span><span class="hs-char">','</span></span><span> </span><span class="annot"><span class="annottext">Schema
+</span><a href="#local-6989586621679108234"><span class="hs-identifier hs-var">schema</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Expr Bool)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span>
+</span><span id="line-189"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108235"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108235"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Project"><span class="hs-identifier hs-type">Project</span></a></span><span> </span><span id="local-6989586621679108236"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108236"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span id="local-6989586621679108237"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108237"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-190"></span><span>    </span><span class="annot"><span class="annottext">[Text] -&gt; PhysicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalProject"><span class="hs-identifier hs-var">PhysicalProject</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108236"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108235"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108237"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-191"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108239"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108239"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Filter"><span class="hs-identifier hs-type">Filter</span></a></span><span> </span><span id="local-6989586621679108240"><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108240"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span id="local-6989586621679108241"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108241"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-192"></span><span>    </span><span class="annot"><span class="annottext">Expr Bool -&gt; PhysicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalFilter"><span class="hs-identifier hs-var">PhysicalFilter</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Bool
+</span><a href="#local-6989586621679108240"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108239"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108241"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-193"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108243"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108243"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Derive"><span class="hs-identifier hs-type">Derive</span></a></span><span> </span><span id="local-6989586621679108244"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108244"><span class="hs-identifier hs-var">name</span></a></span></span><span> </span><span id="local-6989586621679108245"><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108245"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span id="local-6989586621679108246"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108246"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-194"></span><span>    </span><span class="annot"><span class="annottext">Text -&gt; UExpr -&gt; PhysicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalDerive"><span class="hs-identifier hs-var">PhysicalDerive</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108244"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="annot"><span class="annottext">UExpr
+</span><a href="#local-6989586621679108245"><span class="hs-identifier hs-var">expr</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108243"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108246"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-195"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108248"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108248"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Join"><span class="hs-identifier hs-type">Join</span></a></span><span> </span><span id="local-6989586621679108249"><span class="annot"><span class="annottext">JoinType
+</span><a href="#local-6989586621679108249"><span class="hs-identifier hs-var">jt</span></a></span></span><span> </span><span id="local-6989586621679108250"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108250"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span id="local-6989586621679108251"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108251"><span class="hs-identifier hs-var">r</span></a></span></span><span> </span><span id="local-6989586621679108252"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108252"><span class="hs-identifier hs-var">left</span></a></span></span><span> </span><span id="local-6989586621679108253"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108253"><span class="hs-identifier hs-var">right</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-196"></span><span>    </span><span class="annot"><span class="annottext">JoinType
+-&gt; Text -&gt; Text -&gt; PhysicalPlan -&gt; PhysicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalHashJoin"><span class="hs-identifier hs-var">PhysicalHashJoin</span></a></span><span>
+</span><span id="line-197"></span><span>        </span><span class="annot"><span class="annottext">JoinType
+</span><a href="#local-6989586621679108249"><span class="hs-identifier hs-var">jt</span></a></span><span>
+</span><span id="line-198"></span><span>        </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108250"><span class="hs-identifier hs-var">l</span></a></span><span>
+</span><span id="line-199"></span><span>        </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679108251"><span class="hs-identifier hs-var">r</span></a></span><span>
+</span><span id="line-200"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108248"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108252"><span class="hs-identifier hs-var">left</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-201"></span><span>        </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108248"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108253"><span class="hs-identifier hs-var">right</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-202"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108255"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108255"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Aggregate"><span class="hs-identifier hs-type">Aggregate</span></a></span><span> </span><span id="local-6989586621679108256"><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108256"><span class="hs-identifier hs-var">keys</span></a></span></span><span> </span><span id="local-6989586621679108257"><span class="annot"><span class="annottext">[(Text, UExpr)]
+</span><a href="#local-6989586621679108257"><span class="hs-identifier hs-var">aggs</span></a></span></span><span> </span><span id="local-6989586621679108258"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108258"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-203"></span><span>    </span><span class="annot"><span class="annottext">[Text] -&gt; [(Text, UExpr)] -&gt; PhysicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalHashAggregate"><span class="hs-identifier hs-var">PhysicalHashAggregate</span></a></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679108256"><span class="hs-identifier hs-var">keys</span></a></span><span> </span><span class="annot"><span class="annottext">[(Text, UExpr)]
+</span><a href="#local-6989586621679108257"><span class="hs-identifier hs-var">aggs</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108255"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108258"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-204"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108260"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108260"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Sort"><span class="hs-identifier hs-type">Sort</span></a></span><span> </span><span id="local-6989586621679108261"><span class="annot"><span class="annottext">[(Text, SortOrder)]
+</span><a href="#local-6989586621679108261"><span class="hs-identifier hs-var">cols</span></a></span></span><span> </span><span id="local-6989586621679108262"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108262"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-205"></span><span>    </span><span class="annot"><span class="annottext">[(Text, SortOrder)] -&gt; PhysicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalSort"><span class="hs-identifier hs-var">PhysicalSort</span></a></span><span> </span><span class="annot"><span class="annottext">[(Text, SortOrder)]
+</span><a href="#local-6989586621679108261"><span class="hs-identifier hs-var">cols</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108260"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108262"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-206"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108264"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108264"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#Limit"><span class="hs-identifier hs-type">Limit</span></a></span><span> </span><span id="local-6989586621679108265"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108265"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679108266"><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108266"><span class="hs-identifier hs-var">child</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-207"></span><span>    </span><span class="annot"><span class="annottext">Int -&gt; PhysicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalLimit"><span class="hs-identifier hs-var">PhysicalLimit</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108265"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; LogicalPlan -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108264"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">LogicalPlan
+</span><a href="#local-6989586621679108266"><span class="hs-identifier hs-var">child</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-208"></span><span class="annot"><a href="DataFrame.Lazy.Internal.Optimizer.html#toPhysical"><span class="hs-identifier hs-var">toPhysical</span></a></span><span> </span><span id="local-6989586621679108268"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108268"><span class="hs-identifier hs-var">batchSz</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Lazy.Internal.LogicalPlan.html#SourceDF"><span class="hs-identifier hs-type">SourceDF</span></a></span><span> </span><span id="local-6989586621679108269"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679108269"><span class="hs-identifier hs-var">df</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; DataFrame -&gt; PhysicalPlan
+</span><a href="DataFrame.Lazy.Internal.PhysicalPlan.html#PhysicalSourceDF"><span class="hs-identifier hs-var">PhysicalSourceDF</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679108268"><span class="hs-identifier hs-var">batchSz</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679108269"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-209"></span></pre></body></html>

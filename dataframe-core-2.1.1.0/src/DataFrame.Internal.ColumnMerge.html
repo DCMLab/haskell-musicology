@@ -1,0 +1,692 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE GADTs #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-5"></span><span class="hs-pragma">{-# LANGUAGE TypeApplications #-}</span><span>
+</span><span id="line-6"></span><span>
+</span><span id="line-7"></span><span class="annot"><span class="hs-comment">{- | Concatenation of per-chunk 'Column's (e.g. from parallel CSV chunks). Text
+columns merge at the byte level via 'TextChunk' \/ 'mergeTextChunks', so no
+per-chunk 'Data.Text.Text' values are ever materialized.
+-}</span></span><span>
+</span><span id="line-11"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html"><span class="hs-identifier">DataFrame.Internal.ColumnMerge</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#TextChunk"><span class="hs-identifier">TextChunk</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#mergeColumns"><span class="hs-identifier">mergeColumns</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#mergeTextChunks"><span class="hs-identifier">mergeTextChunks</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#packedFromTextChunk"><span class="hs-identifier">packedFromTextChunk</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#packValidity"><span class="hs-identifier">packValidity</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#spliceBitmaps"><span class="hs-identifier">spliceBitmaps</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#tcRows"><span class="hs-identifier">tcRows</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-19"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-20"></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text.Array</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">A</span></span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VB</span></span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VUM</span></span><span>
+</span><span id="line-25"></span><span>
+</span><span id="line-26"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">foldM_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">forM_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">when</span></span><span class="hs-special">)</span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.ST</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">ST</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">runST</span></span><span class="hs-special">)</span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Bits</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">shiftL</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">shiftR</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-operator">(.&amp;.)</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-operator">(.|.)</span></span><span class="hs-special">)</span><span>
+</span><span id="line-29"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">fromMaybe</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">isNothing</span></span><span class="hs-special">)</span><span>
+</span><span id="line-30"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Type.Equality</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">testEquality</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-operator">(:~:)</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Refl</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-31"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Word</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Word8</span></span><span class="hs-special">)</span><span>
+</span><span id="line-32"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html"><span class="hs-identifier">DataFrame.Internal.Column</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-33"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Column.html#Bitmap"><span class="hs-identifier">Bitmap</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-34"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Column.html#Column"><span class="hs-identifier">Column</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-35"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Column.html#Columnable"><span class="hs-identifier">Columnable</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-36"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Column.html#allValidBitmap"><span class="hs-identifier">allValidBitmap</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-37"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Column.html#materializePacked"><span class="hs-identifier">materializePacked</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-38"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-39"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.PackedText.html"><span class="hs-identifier">DataFrame.Internal.PackedText</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.PackedText.html#mkPackedContiguous"><span class="hs-identifier">mkPackedContiguous</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-40"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Type.Reflection</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">typeRep</span></span><span class="hs-special">)</span><span>
+</span><span id="line-41"></span><span>
+</span><span id="line-42"></span><span class="annot"><span class="hs-comment">{- | A frozen text-builder chunk: raw UTF-8 bytes plus row offsets (row @i@
+spans bytes @[offsets!i, offsets!(i+1))@) and an optional validity bitmap.
+'Data.Text.Text' values are only created when chunks merge into a 'Column'.
+-}</span></span><span>
+</span><span id="line-46"></span><span class="hs-keyword">data</span><span> </span><span id="TextChunk"><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#TextChunk"><span class="hs-identifier hs-var">TextChunk</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="TextChunk"><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#TextChunk"><span class="hs-identifier hs-var">TextChunk</span></a></span></span><span>
+</span><span id="line-47"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="tcBytes"><span class="annot"><span class="annottext">TextChunk -&gt; Array
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcBytes"><span class="hs-identifier hs-var hs-var">tcBytes</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">A.Array</span></span><span>
+</span><span id="line-48"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="tcUsed"><span class="annot"><span class="annottext">TextChunk -&gt; Int
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcUsed"><span class="hs-identifier hs-var hs-var">tcUsed</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-49"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="tcOffsets"><span class="annot"><span class="annottext">TextChunk -&gt; Vector Int
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcOffsets"><span class="hs-identifier hs-var hs-var">tcOffsets</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-50"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="tcBitmap"><span class="annot"><span class="annottext">TextChunk -&gt; Maybe Bitmap
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcBitmap"><span class="hs-identifier hs-var hs-var">tcBitmap</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-51"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-52"></span><span>
+</span><span id="line-53"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#tcRows"><span class="hs-identifier hs-type">tcRows</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#TextChunk"><span class="hs-identifier hs-type">TextChunk</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-54"></span><span id="tcRows"><span class="annot"><span class="annottext">tcRows :: TextChunk -&gt; Int
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcRows"><span class="hs-identifier hs-var hs-var">tcRows</span></a></span></span><span> </span><span id="local-6989586621679182743"><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182743"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextChunk -&gt; Vector Int
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcOffsets"><span class="hs-identifier hs-var">tcOffsets</span></a></span><span> </span><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182743"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-55"></span><span>
+</span><span id="line-56"></span><span class="annot"><span class="hs-comment">{- | Freeze a builder chunk directly into a packed-text column: no
+'Data.Text.Text' materialization, no UTF-8 validation pass (deferred to decode).
+Not yet called by any reader.
+-}</span></span><span>
+</span><span id="line-60"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#packedFromTextChunk"><span class="hs-identifier hs-type">packedFromTextChunk</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#TextChunk"><span class="hs-identifier hs-type">TextChunk</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html#Column"><span class="hs-identifier hs-type">Column</span></a></span><span>
+</span><span id="line-61"></span><span id="packedFromTextChunk"><span class="annot"><span class="annottext">packedFromTextChunk :: TextChunk -&gt; Column
+</span><a href="DataFrame.Internal.ColumnMerge.html#packedFromTextChunk"><span class="hs-identifier hs-var hs-var">packedFromTextChunk</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#TextChunk"><span class="hs-identifier hs-type">TextChunk</span></a></span><span> </span><span id="local-6989586621679182745"><span class="annot"><span class="annottext">Array
+</span><a href="#local-6989586621679182745"><span class="hs-identifier hs-var">arr</span></a></span></span><span> </span><span id="local-6989586621679182746"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182746"><span class="hs-identifier hs-var">_used</span></a></span></span><span> </span><span id="local-6989586621679182747"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679182747"><span class="hs-identifier hs-var">offs</span></a></span></span><span> </span><span id="local-6989586621679182748"><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182748"><span class="hs-identifier hs-var">bm</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-62"></span><span>    </span><span class="annot"><span class="annottext">Maybe Bitmap -&gt; PackedTextData -&gt; Column
+</span><a href="DataFrame.Internal.Column.html#PackedText"><span class="hs-identifier hs-var">PackedText</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182748"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Array -&gt; Vector Int -&gt; PackedTextData
+</span><a href="DataFrame.Internal.PackedText.html#mkPackedContiguous"><span class="hs-identifier hs-var">mkPackedContiguous</span></a></span><span> </span><span class="annot"><span class="annottext">Array
+</span><a href="#local-6989586621679182745"><span class="hs-identifier hs-var">arr</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679182747"><span class="hs-identifier hs-var">offs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-63"></span><span>
+</span><span id="line-64"></span><span class="annot"><span class="hs-comment">{- | Merge text chunks into one packed-text 'Column': one byte-array copy per
+chunk, one offset rebase, then wrap the shared buffer + offsets as 'PackedText'
+(no per-row header, decode deferred).
+-}</span></span><span>
+</span><span id="line-68"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#mergeTextChunks"><span class="hs-identifier hs-type">mergeTextChunks</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#TextChunk"><span class="hs-identifier hs-type">TextChunk</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html#Column"><span class="hs-identifier hs-type">Column</span></a></span><span>
+</span><span id="line-69"></span><span id="mergeTextChunks"><span class="annot"><span class="annottext">mergeTextChunks :: [TextChunk] -&gt; Column
+</span><a href="DataFrame.Internal.ColumnMerge.html#mergeTextChunks"><span class="hs-identifier hs-var hs-var">mergeTextChunks</span></a></span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; Column
+forall a. HasCallStack =&gt; [Char] -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">[Char]
+</span><span class="hs-string">&quot;DataFrame.Internal.ColumnMerge.mergeTextChunks: empty list&quot;</span></span><span>
+</span><span id="line-70"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#mergeTextChunks"><span class="hs-identifier hs-var">mergeTextChunks</span></a></span><span> </span><span class="hs-special">[</span><span id="local-6989586621679182751"><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182751"><span class="hs-identifier hs-var">c</span></a></span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">TextChunk -&gt; Column
+</span><a href="DataFrame.Internal.ColumnMerge.html#packedFromTextChunk"><span class="hs-identifier hs-var">packedFromTextChunk</span></a></span><span> </span><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182751"><span class="hs-identifier hs-var">c</span></a></span><span>
+</span><span id="line-71"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#mergeTextChunks"><span class="hs-identifier hs-var">mergeTextChunks</span></a></span><span> </span><span id="local-6989586621679182752"><span class="annot"><span class="annottext">[TextChunk]
+</span><a href="#local-6989586621679182752"><span class="hs-identifier hs-var">cs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s Column) -&gt; Column
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s Column) -&gt; Column)
+-&gt; (forall s. ST s Column) -&gt; Column
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-72"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679182798"><span class="annot"><span class="annottext">totalBytes :: Int
+</span><a href="#local-6989586621679182798"><span class="hs-identifier hs-var hs-var hs-var">totalBytes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Int
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(TextChunk -&gt; Int) -&gt; [TextChunk] -&gt; [Int]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">TextChunk -&gt; Int
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcUsed"><span class="hs-identifier hs-var">tcUsed</span></a></span><span> </span><span class="annot"><span class="annottext">[TextChunk]
+</span><a href="#local-6989586621679182752"><span class="hs-identifier hs-var">cs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-73"></span><span>        </span><span id="local-6989586621679182800"><span class="annot"><span class="annottext">totalRows :: Int
+</span><a href="#local-6989586621679182800"><span class="hs-identifier hs-var hs-var hs-var">totalRows</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Int
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(TextChunk -&gt; Int) -&gt; [TextChunk] -&gt; [Int]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">TextChunk -&gt; Int
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcRows"><span class="hs-identifier hs-var">tcRows</span></a></span><span> </span><span class="annot"><span class="annottext">[TextChunk]
+</span><a href="#local-6989586621679182752"><span class="hs-identifier hs-var">cs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-74"></span><span>    </span><span id="local-6989586621679182801"><span class="annot"><a href="#local-6989586621679182801"><span class="hs-identifier hs-var">arr</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ST s (MArray s)
+forall s. Int -&gt; ST s (MArray s)
+</span><span class="hs-identifier hs-var">A.new</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">max</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182798"><span class="hs-identifier hs-var">totalBytes</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-75"></span><span>    </span><span id="local-6989586621679182804"><span class="annot"><a href="#local-6989586621679182804"><span class="hs-identifier hs-var">offs</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeNew</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679182800"><span class="hs-identifier hs-type">totalRows</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-76"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeWrite</span></span><span> </span><span class="annot"><a href="#local-6989586621679182804"><span class="hs-identifier hs-type">offs</span></a></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span>
+</span><span id="line-77"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679182808"><span class="annot"><a href="#local-6989586621679182808"><span class="hs-identifier hs-var hs-var">splice</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679182809"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182809"><span class="hs-identifier hs-var">byteBase</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679182810"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182810"><span class="hs-identifier hs-var">rowBase</span></a></span></span><span> </span><span id="local-6989586621679182811"><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182811"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-78"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679182812"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679182812"><span class="hs-identifier hs-var hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">TextChunk -&gt; Int
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcRows"><span class="hs-identifier hs-var">tcRows</span></a></span><span> </span><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182811"><span class="hs-identifier hs-var">c</span></a></span><span>
+</span><span id="line-79"></span><span>                </span><span id="local-6989586621679182813"><span class="annot"><span class="annottext">co :: Vector Int
+</span><a href="#local-6989586621679182813"><span class="hs-identifier hs-var hs-var hs-var">co</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">TextChunk -&gt; Vector Int
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcOffsets"><span class="hs-identifier hs-var">tcOffsets</span></a></span><span> </span><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182811"><span class="hs-identifier hs-var">c</span></a></span><span>
+</span><span id="line-80"></span><span>            </span><span class="annot"><span class="annottext">Int -&gt; MArray s -&gt; Int -&gt; Array -&gt; Int -&gt; ST s ()
+forall s. Int -&gt; MArray s -&gt; Int -&gt; Array -&gt; Int -&gt; ST s ()
+</span><span class="hs-identifier hs-var">A.copyI</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextChunk -&gt; Int
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcUsed"><span class="hs-identifier hs-var">tcUsed</span></a></span><span> </span><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182811"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">MArray s
+</span><a href="#local-6989586621679182801"><span class="hs-identifier hs-var">arr</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182809"><span class="hs-identifier hs-var">byteBase</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextChunk -&gt; Array
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcBytes"><span class="hs-identifier hs-var">tcBytes</span></a></span><span> </span><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182811"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-81"></span><span>            </span><span class="annot"><span class="annottext">[Int] -&gt; (Int -&gt; ST s ()) -&gt; ST s ()
+forall (t :: * -&gt; *) (m :: * -&gt; *) a b.
+(Foldable t, Monad m) =&gt;
+t a -&gt; (a -&gt; m b) -&gt; m ()
+</span><span class="hs-identifier hs-var">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182812"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">((Int -&gt; ST s ()) -&gt; ST s ()) -&gt; (Int -&gt; ST s ()) -&gt; ST s ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679182815"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182815"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-82"></span><span>                </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Int -&gt; Int -&gt; Int -&gt; ST s ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">MVector s Int
+MVector (PrimState (ST s)) Int
+</span><a href="#local-6989586621679182804"><span class="hs-identifier hs-var">offs</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182810"><span class="hs-identifier hs-var">rowBase</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182815"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182809"><span class="hs-identifier hs-var">byteBase</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679182813"><span class="hs-identifier hs-var">co</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182815"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-83"></span><span>            </span><span class="annot"><span class="annottext">(Int, Int) -&gt; ST s (Int, Int)
+forall a. a -&gt; ST s a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182809"><span class="hs-identifier hs-var">byteBase</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">TextChunk -&gt; Int
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcUsed"><span class="hs-identifier hs-var">tcUsed</span></a></span><span> </span><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182811"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182810"><span class="hs-identifier hs-var">rowBase</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182812"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-84"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">foldM_</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span class="hs-special">(</span><span id="local-6989586621679182817"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182817"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679182818"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182818"><span class="hs-identifier hs-var">r</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679182819"><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182819"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; TextChunk -&gt; ST s (Int, Int)
+</span><a href="#local-6989586621679182808"><span class="hs-identifier hs-var">splice</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182817"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182818"><span class="hs-identifier hs-var">r</span></a></span><span> </span><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182819"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-number">0</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679182752"><span class="hs-identifier hs-type">cs</span></a></span><span>
+</span><span id="line-85"></span><span>    </span><span id="local-6989586621679182820"><span class="annot"><a href="#local-6989586621679182820"><span class="hs-identifier hs-var">farr</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">A.unsafeFreeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679182801"><span class="hs-identifier hs-type">arr</span></a></span><span>
+</span><span id="line-86"></span><span>    </span><span id="local-6989586621679182822"><span class="annot"><a href="#local-6989586621679182822"><span class="hs-identifier hs-var">foffs</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.unsafeFreeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679182804"><span class="hs-identifier hs-type">offs</span></a></span><span>
+</span><span id="line-87"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679182824"><span class="annot"><a href="#local-6989586621679182824"><span class="hs-identifier hs-var hs-var">bm</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(Maybe Bitmap, Int)] -&gt; Maybe Bitmap
+</span><a href="DataFrame.Internal.ColumnMerge.html#spliceBitmaps"><span class="hs-identifier hs-var">spliceBitmaps</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">TextChunk -&gt; Maybe Bitmap
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcBitmap"><span class="hs-identifier hs-var">tcBitmap</span></a></span><span> </span><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182825"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">TextChunk -&gt; Int
+</span><a href="DataFrame.Internal.ColumnMerge.html#tcRows"><span class="hs-identifier hs-var">tcRows</span></a></span><span> </span><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182825"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679182825"><span class="annot"><span class="annottext">TextChunk
+</span><a href="#local-6989586621679182825"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[TextChunk]
+</span><a href="#local-6989586621679182752"><span class="hs-identifier hs-var">cs</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-88"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.html#PackedText"><span class="hs-identifier hs-type">PackedText</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679182824"><span class="hs-identifier hs-type">bm</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.PackedText.html#mkPackedContiguous"><span class="hs-identifier hs-type">mkPackedContiguous</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679182820"><span class="hs-identifier hs-type">farr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679182822"><span class="hs-identifier hs-type">foffs</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-89"></span><span>
+</span><span id="line-90"></span><span class="annot"><span class="hs-comment">{- | Merge per-chunk columns into one column: one allocation + memcpy per
+payload, with bitmaps spliced across non-byte-aligned chunk boundaries.
+All chunks must have the same element type.
+-}</span></span><span>
+</span><span id="line-94"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#mergeColumns"><span class="hs-identifier hs-type">mergeColumns</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.Internal.Column.html#Column"><span class="hs-identifier hs-type">Column</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html#Column"><span class="hs-identifier hs-type">Column</span></a></span><span>
+</span><span id="line-95"></span><span id="mergeColumns"><span class="annot"><span class="annottext">mergeColumns :: [Column] -&gt; Column
+</span><a href="DataFrame.Internal.ColumnMerge.html#mergeColumns"><span class="hs-identifier hs-var hs-var">mergeColumns</span></a></span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; Column
+forall a. HasCallStack =&gt; [Char] -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">[Char]
+</span><span class="hs-string">&quot;DataFrame.Internal.ColumnBuilder.mergeColumns: empty list&quot;</span></span><span>
+</span><span id="line-96"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#mergeColumns"><span class="hs-identifier hs-var">mergeColumns</span></a></span><span> </span><span class="hs-special">[</span><span id="local-6989586621679182826"><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679182826"><span class="hs-identifier hs-var">c</span></a></span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679182826"><span class="hs-identifier hs-var">c</span></a></span><span>
+</span><span id="line-97"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#mergeColumns"><span class="hs-identifier hs-var">mergeColumns</span></a></span><span> </span><span id="local-6989586621679182827"><span class="annot"><span class="annottext">cols :: [Column]
+</span><a href="#local-6989586621679182827"><span class="hs-identifier hs-var">cols</span></a></span></span><span class="hs-glyph">@</span><span class="hs-special">(</span><span id="local-6989586621679182828"><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679182828"><span class="hs-identifier hs-var">c0</span></a></span></span><span> </span><span class="annot"><span class="hs-glyph hs-type">:</span></span><span> </span><span class="annot"><span class="annottext">[Column]
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679182828"><span class="hs-identifier hs-var">c0</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-98"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Column.html#PackedText"><span class="hs-identifier hs-type">PackedText</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">PackedTextData
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Column] -&gt; Column
+</span><a href="DataFrame.Internal.ColumnMerge.html#mergeColumns"><span class="hs-identifier hs-var">mergeColumns</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Column -&gt; Column) -&gt; [Column] -&gt; [Column]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">Column -&gt; Column
+</span><a href="DataFrame.Internal.Column.html#materializePacked"><span class="hs-identifier hs-var">materializePacked</span></a></span><span> </span><span class="annot"><span class="annottext">[Column]
+</span><a href="#local-6989586621679182827"><span class="hs-identifier hs-var">cols</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-99"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Column.html#UnboxedColumn"><span class="hs-identifier hs-type">UnboxedColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679182838"><span class="annot"><span class="annottext">Vector a
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679182838"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-100"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679182839"><span class="annot"><span class="annottext">parts :: [(Maybe Bitmap, Vector a)]
+</span><a href="#local-6989586621679182839"><span class="hs-identifier hs-var hs-var">parts</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Column -&gt; (Maybe Bitmap, Vector a))
+-&gt; [Column] -&gt; [(Maybe Bitmap, Vector a)]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a.
+(Columnable a, Unbox a) =&gt;
+Column -&gt; (Maybe Bitmap, Vector a)
+</span><a href="DataFrame.Internal.ColumnMerge.html#unboxedPart"><span class="hs-identifier hs-var">unboxedPart</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679182838"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Column]
+</span><a href="#local-6989586621679182827"><span class="hs-identifier hs-var">cols</span></a></span><span>
+</span><span id="line-101"></span><span>            </span><span class="hs-glyph">!</span><span id="local-6989586621679182841"><span class="annot"><span class="annottext">merged :: Vector a
+</span><a href="#local-6989586621679182841"><span class="hs-identifier hs-var hs-var">merged</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Vector a] -&gt; Vector a
+forall a. Unbox a =&gt; [Vector a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.concat</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Maybe Bitmap, Vector a) -&gt; Vector a)
+-&gt; [(Maybe Bitmap, Vector a)] -&gt; [Vector a]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">(Maybe Bitmap, Vector a) -&gt; Vector a
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span> </span><span class="annot"><span class="annottext">[(Maybe Bitmap, Vector a)]
+</span><a href="#local-6989586621679182839"><span class="hs-identifier hs-var">parts</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-102"></span><span>            </span><span class="hs-glyph">!</span><span id="local-6989586621679182844"><span class="annot"><span class="annottext">bm :: Maybe Bitmap
+</span><a href="#local-6989586621679182844"><span class="hs-identifier hs-var hs-var">bm</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(Maybe Bitmap, Int)] -&gt; Maybe Bitmap
+</span><a href="DataFrame.Internal.ColumnMerge.html#spliceBitmaps"><span class="hs-identifier hs-var">spliceBitmaps</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182845"><span class="hs-identifier hs-var">mb</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679182846"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679182845"><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182845"><span class="hs-identifier hs-var">mb</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679182846"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679182846"><span class="hs-identifier hs-var">v</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Maybe Bitmap, Vector a)]
+</span><a href="#local-6989586621679182839"><span class="hs-identifier hs-var">parts</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-103"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap -&gt; Vector a -&gt; Column
+forall a.
+(Columnable a, Unbox a) =&gt;
+Maybe Bitmap -&gt; Vector a -&gt; Column
+</span><a href="DataFrame.Internal.Column.html#UnboxedColumn"><span class="hs-identifier hs-var">UnboxedColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182844"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679182841"><span class="hs-identifier hs-var">merged</span></a></span><span>
+</span><span id="line-104"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Column.html#BoxedColumn"><span class="hs-identifier hs-type">BoxedColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679182851"><span class="annot"><span class="annottext">Vector a
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VB.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679182851"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-105"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679182852"><span class="annot"><span class="annottext">parts :: [(Maybe Bitmap, Vector a)]
+</span><a href="#local-6989586621679182852"><span class="hs-identifier hs-var hs-var">parts</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Column -&gt; (Maybe Bitmap, Vector a))
+-&gt; [Column] -&gt; [(Maybe Bitmap, Vector a)]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Columnable a =&gt; Column -&gt; (Maybe Bitmap, Vector a)
+</span><a href="DataFrame.Internal.ColumnMerge.html#boxedPart"><span class="hs-identifier hs-var">boxedPart</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679182851"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Column]
+</span><a href="#local-6989586621679182827"><span class="hs-identifier hs-var">cols</span></a></span><span>
+</span><span id="line-106"></span><span>            </span><span class="hs-glyph">!</span><span id="local-6989586621679182854"><span class="annot"><span class="annottext">merged :: Vector a
+</span><a href="#local-6989586621679182854"><span class="hs-identifier hs-var hs-var">merged</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Vector a] -&gt; Vector a
+forall a. [Vector a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">VB.concat</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Maybe Bitmap, Vector a) -&gt; Vector a)
+-&gt; [(Maybe Bitmap, Vector a)] -&gt; [Vector a]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">(Maybe Bitmap, Vector a) -&gt; Vector a
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span> </span><span class="annot"><span class="annottext">[(Maybe Bitmap, Vector a)]
+</span><a href="#local-6989586621679182852"><span class="hs-identifier hs-var">parts</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-107"></span><span>            </span><span class="hs-glyph">!</span><span id="local-6989586621679182856"><span class="annot"><span class="annottext">bm :: Maybe Bitmap
+</span><a href="#local-6989586621679182856"><span class="hs-identifier hs-var hs-var">bm</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(Maybe Bitmap, Int)] -&gt; Maybe Bitmap
+</span><a href="DataFrame.Internal.ColumnMerge.html#spliceBitmaps"><span class="hs-identifier hs-var">spliceBitmaps</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182857"><span class="hs-identifier hs-var">mb</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector a -&gt; Int
+forall a. Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VB.length</span></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679182859"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679182857"><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182857"><span class="hs-identifier hs-var">mb</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679182859"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679182859"><span class="hs-identifier hs-var">v</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Maybe Bitmap, Vector a)]
+</span><a href="#local-6989586621679182852"><span class="hs-identifier hs-var">parts</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-108"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap -&gt; Vector a -&gt; Column
+forall a. Columnable a =&gt; Maybe Bitmap -&gt; Vector a -&gt; Column
+</span><a href="DataFrame.Internal.Column.html#BoxedColumn"><span class="hs-identifier hs-var">BoxedColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182856"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679182854"><span class="hs-identifier hs-var">merged</span></a></span><span>
+</span><span id="line-109"></span><span>
+</span><span id="line-110"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#unboxedPart"><span class="hs-identifier hs-type">unboxedPart</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-111"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679182637"><span class="annot"><a href="#local-6989586621679182637"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.html#Columnable"><span class="hs-identifier hs-type">Columnable</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679182637"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Unbox</span></span><span> </span><span class="annot"><a href="#local-6989586621679182637"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html#Column"><span class="hs-identifier hs-type">Column</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679182637"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-112"></span><span id="unboxedPart"><span class="annot"><span class="annottext">unboxedPart :: forall a.
+(Columnable a, Unbox a) =&gt;
+Column -&gt; (Maybe Bitmap, Vector a)
+</span><a href="DataFrame.Internal.ColumnMerge.html#unboxedPart"><span class="hs-identifier hs-var hs-var">unboxedPart</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.html#UnboxedColumn"><span class="hs-identifier hs-type">UnboxedColumn</span></a></span><span> </span><span id="local-6989586621679182872"><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182872"><span class="hs-identifier hs-var">mb</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679182873"><span id="local-6989586621679182874"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679182874"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679182873"><span class="hs-identifier hs-type">b</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-113"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">TypeRep a -&gt; TypeRep a -&gt; Maybe (a :~: a)
+forall a b. TypeRep a -&gt; TypeRep b -&gt; Maybe (a :~: b)
+forall {k} (f :: k -&gt; *) (a :: k) (b :: k).
+TestEquality f =&gt;
+f a -&gt; f b -&gt; Maybe (a :~: b)
+</span><span class="hs-identifier hs-var">testEquality</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679182637"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679182873"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-114"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="annot"><span class="annottext">a :~: a
+</span><span class="hs-identifier hs-var">Refl</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182872"><span class="hs-identifier hs-var">mb</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector a
+Vector a
+</span><a href="#local-6989586621679182874"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-115"></span><span>        </span><span class="annot"><span class="annottext">Maybe (a :~: a)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Maybe Bitmap, Vector a)
+forall a. a
+</span><a href="DataFrame.Internal.ColumnMerge.html#mergeMismatch"><span class="hs-identifier hs-var">mergeMismatch</span></a></span><span>
+</span><span id="line-116"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#unboxedPart"><span class="hs-identifier hs-var">unboxedPart</span></a></span><span> </span><span class="annot"><span class="annottext">Column
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Maybe Bitmap, Vector a)
+forall a. a
+</span><a href="DataFrame.Internal.ColumnMerge.html#mergeMismatch"><span class="hs-identifier hs-var">mergeMismatch</span></a></span><span>
+</span><span id="line-117"></span><span>
+</span><span id="line-118"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#boxedPart"><span class="hs-identifier hs-type">boxedPart</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-119"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679182644"><span class="annot"><a href="#local-6989586621679182644"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.html#Columnable"><span class="hs-identifier hs-type">Columnable</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679182644"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html#Column"><span class="hs-identifier hs-type">Column</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VB.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679182644"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-120"></span><span id="boxedPart"><span class="annot"><span class="annottext">boxedPart :: forall a. Columnable a =&gt; Column -&gt; (Maybe Bitmap, Vector a)
+</span><a href="DataFrame.Internal.ColumnMerge.html#boxedPart"><span class="hs-identifier hs-var hs-var">boxedPart</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.html#BoxedColumn"><span class="hs-identifier hs-type">BoxedColumn</span></a></span><span> </span><span id="local-6989586621679182886"><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182886"><span class="hs-identifier hs-var">mb</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679182887"><span id="local-6989586621679182888"><span class="annot"><span class="annottext">Vector a
+</span><a href="#local-6989586621679182888"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VB.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679182887"><span class="hs-identifier hs-type">b</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-121"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">TypeRep a -&gt; TypeRep a -&gt; Maybe (a :~: a)
+forall a b. TypeRep a -&gt; TypeRep b -&gt; Maybe (a :~: b)
+forall {k} (f :: k -&gt; *) (a :: k) (b :: k).
+TestEquality f =&gt;
+f a -&gt; f b -&gt; Maybe (a :~: b)
+</span><span class="hs-identifier hs-var">testEquality</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679182644"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679182887"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-122"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="annot"><span class="annottext">a :~: a
+</span><span class="hs-identifier hs-var">Refl</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182886"><span class="hs-identifier hs-var">mb</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Vector a
+Vector a
+</span><a href="#local-6989586621679182888"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-123"></span><span>        </span><span class="annot"><span class="annottext">Maybe (a :~: a)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Maybe Bitmap, Vector a)
+forall a. a
+</span><a href="DataFrame.Internal.ColumnMerge.html#mergeMismatch"><span class="hs-identifier hs-var">mergeMismatch</span></a></span><span>
+</span><span id="line-124"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#boxedPart"><span class="hs-identifier hs-var">boxedPart</span></a></span><span> </span><span class="annot"><span class="annottext">Column
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Maybe Bitmap, Vector a)
+forall a. a
+</span><a href="DataFrame.Internal.ColumnMerge.html#mergeMismatch"><span class="hs-identifier hs-var">mergeMismatch</span></a></span><span>
+</span><span id="line-125"></span><span>
+</span><span id="line-126"></span><span id="local-6989586621679182669"><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#mergeMismatch"><span class="hs-identifier hs-type">mergeMismatch</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="#local-6989586621679182669"><span class="hs-identifier hs-type">a</span></a></span></span><span>
+</span><span id="line-127"></span><span id="mergeMismatch"><span class="annot"><span class="annottext">mergeMismatch :: forall a. a
+</span><a href="DataFrame.Internal.ColumnMerge.html#mergeMismatch"><span class="hs-identifier hs-var hs-var">mergeMismatch</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-128"></span><span>    </span><span class="annot"><span class="annottext">[Char] -&gt; a
+forall a. HasCallStack =&gt; [Char] -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">[Char]
+</span><span class="hs-string">&quot;DataFrame.Internal.ColumnBuilder.mergeColumns: chunk column types differ&quot;</span></span><span>
+</span><span id="line-129"></span><span>
+</span><span id="line-130"></span><span class="annot"><span class="hs-comment">{- | Splice chunk bitmaps end to end at the bit level. 'Nothing' if no chunk
+carries a bitmap; chunks without one count as all-valid otherwise.
+-}</span></span><span>
+</span><span id="line-133"></span><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#spliceBitmaps"><span class="hs-identifier hs-type">spliceBitmaps</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span>
+</span><span id="line-134"></span><span id="spliceBitmaps"><span class="annot"><span class="annottext">spliceBitmaps :: [(Maybe Bitmap, Int)] -&gt; Maybe Bitmap
+</span><a href="DataFrame.Internal.ColumnMerge.html#spliceBitmaps"><span class="hs-identifier hs-var hs-var">spliceBitmaps</span></a></span></span><span> </span><span id="local-6989586621679182892"><span class="annot"><span class="annottext">[(Maybe Bitmap, Int)]
+</span><a href="#local-6989586621679182892"><span class="hs-identifier hs-var">parts</span></a></span></span><span>
+</span><span id="line-135"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">((Maybe Bitmap, Int) -&gt; Bool) -&gt; [(Maybe Bitmap, Int)] -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; (a -&gt; Bool) -&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">all</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe Bitmap -&gt; Bool
+forall a. Maybe a -&gt; Bool
+</span><span class="hs-identifier hs-var">isNothing</span></span><span> </span><span class="annot"><span class="annottext">(Maybe Bitmap -&gt; Bool)
+-&gt; ((Maybe Bitmap, Int) -&gt; Maybe Bitmap)
+-&gt; (Maybe Bitmap, Int)
+-&gt; Bool
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">(Maybe Bitmap, Int) -&gt; Maybe Bitmap
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(Maybe Bitmap, Int)]
+</span><a href="#local-6989586621679182892"><span class="hs-identifier hs-var">parts</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-136"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Maybe Bitmap
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">(Bitmap -&gt; Maybe Bitmap) -&gt; Bitmap -&gt; Maybe Bitmap
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">(forall s. ST s (MVector s Word8)) -&gt; Bitmap
+forall a. Unbox a =&gt; (forall s. ST s (MVector s a)) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.create</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s (MVector s Word8)) -&gt; Bitmap)
+-&gt; (forall s. ST s (MVector s Word8)) -&gt; Bitmap
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-137"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679182975"><span class="annot"><span class="annottext">total :: Int
+</span><a href="#local-6989586621679182975"><span class="hs-identifier hs-var hs-var hs-var">total</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Int
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">((Maybe Bitmap, Int) -&gt; Int) -&gt; [(Maybe Bitmap, Int)] -&gt; [Int]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">(Maybe Bitmap, Int) -&gt; Int
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span> </span><span class="annot"><span class="annottext">[(Maybe Bitmap, Int)]
+</span><a href="#local-6989586621679182892"><span class="hs-identifier hs-var">parts</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-138"></span><span>            </span><span id="local-6989586621679182976"><span class="annot"><span class="annottext">outBytes :: Int
+</span><a href="#local-6989586621679182976"><span class="hs-identifier hs-var hs-var hs-var">outBytes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182975"><span class="hs-identifier hs-var">total</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-139"></span><span>        </span><span id="local-6989586621679182977"><span class="annot"><a href="#local-6989586621679182977"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Word8 -&gt; ST s (MVector (PrimState (ST s)) Word8)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; a -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.replicate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182976"><span class="hs-identifier hs-var">outBytes</span></a></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-140"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679182979"><span class="annot"><a href="#local-6989586621679182979"><span class="hs-identifier hs-var hs-var">orInto</span></a></span></span><span> </span><span id="local-6989586621679182980"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182980"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679182981"><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679182981"><span class="hs-identifier hs-var">w</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-141"></span><span>                </span><span class="annot"><span class="annottext">Bool -&gt; ST s () -&gt; ST s ()
+forall (f :: * -&gt; *). Applicative f =&gt; Bool -&gt; f () -&gt; f ()
+</span><span class="hs-identifier hs-var">when</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182980"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182976"><span class="hs-identifier hs-var">outBytes</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679182981"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(ST s () -&gt; ST s ()) -&gt; ST s () -&gt; ST s ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-142"></span><span>                    </span><span id="local-6989586621679182985"><span class="annot"><a href="#local-6989586621679182985"><span class="hs-identifier hs-var">old</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Word8 -&gt; Int -&gt; ST s Word8
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.unsafeRead</span></span><span> </span><span class="annot"><span class="annottext">MVector s Word8
+MVector (PrimState (ST s)) Word8
+</span><a href="#local-6989586621679182977"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182980"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-143"></span><span>                    </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeWrite</span></span><span> </span><span class="annot"><a href="#local-6989586621679182977"><span class="hs-identifier hs-type">mv</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679182980"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679182985"><span class="hs-identifier hs-type">old</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">.|.</span></span><span> </span><span class="annot"><a href="#local-6989586621679182981"><span class="hs-identifier hs-type">w</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-144"></span><span>            </span><span id="local-6989586621679182987"><span class="annot"><a href="#local-6989586621679182987"><span class="hs-identifier hs-var hs-var">splice</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679182988"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182988"><span class="hs-identifier hs-var">bitPos</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679182989"><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182989"><span class="hs-identifier hs-var">mb</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679182990"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182990"><span class="hs-identifier hs-var">len</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-145"></span><span>                </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679182991"><span class="annot"><span class="annottext">bm :: Bitmap
+</span><a href="#local-6989586621679182991"><span class="hs-identifier hs-var hs-var hs-var">bm</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Maybe Bitmap -&gt; Bitmap
+forall a. a -&gt; Maybe a -&gt; a
+</span><span class="hs-identifier hs-var">fromMaybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.html#allValidBitmap"><span class="hs-identifier hs-var">allValidBitmap</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182990"><span class="hs-identifier hs-var">len</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679182989"><span class="hs-identifier hs-var">mb</span></a></span><span>
+</span><span id="line-146"></span><span>                    </span><span id="local-6989586621679182992"><span class="annot"><span class="annottext">sh :: Int
+</span><a href="#local-6989586621679182992"><span class="hs-identifier hs-var hs-var hs-var">sh</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182988"><span class="hs-identifier hs-var">bitPos</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span>
+</span><span id="line-147"></span><span>                    </span><span id="local-6989586621679182993"><span class="annot"><span class="annottext">byte0 :: Int
+</span><a href="#local-6989586621679182993"><span class="hs-identifier hs-var hs-var hs-var">byte0</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182988"><span class="hs-identifier hs-var">bitPos</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-148"></span><span>                    </span><span id="local-6989586621679182994"><span class="annot"><span class="annottext">lastIdx :: Int
+</span><a href="#local-6989586621679182994"><span class="hs-identifier hs-var hs-var hs-var">lastIdx</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182990"><span class="hs-identifier hs-var">len</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-149"></span><span>                    </span><span id="local-6989586621679182995"><span class="annot"><span class="annottext">tailBits :: Int
+</span><a href="#local-6989586621679182995"><span class="hs-identifier hs-var hs-var hs-var">tailBits</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182990"><span class="hs-identifier hs-var">len</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span>
+</span><span id="line-150"></span><span>                    </span><span id="local-6989586621679182996"><span class="annot"><span class="annottext">lastMask :: Word8
+</span><a href="#local-6989586621679182996"><span class="hs-identifier hs-var hs-var hs-var">lastMask</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-151"></span><span>                        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182995"><span class="hs-identifier hs-var">tailBits</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0xFF</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Word8
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182995"><span class="hs-identifier hs-var">tailBits</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-152"></span><span>                </span><span class="annot"><span class="annottext">[Int] -&gt; (Int -&gt; ST s ()) -&gt; ST s ()
+forall (t :: * -&gt; *) (m :: * -&gt; *) a b.
+(Foldable t, Monad m) =&gt;
+t a -&gt; (a -&gt; m b) -&gt; m ()
+</span><span class="hs-identifier hs-var">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182994"><span class="hs-identifier hs-var">lastIdx</span></a></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">((Int -&gt; ST s ()) -&gt; ST s ()) -&gt; (Int -&gt; ST s ()) -&gt; ST s ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679182997"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182997"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-153"></span><span>                    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679182998"><span class="annot"><span class="annottext">raw :: Word8
+</span><a href="#local-6989586621679182998"><span class="hs-identifier hs-var hs-var hs-var">raw</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Word8
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679182991"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182997"><span class="hs-identifier hs-var">k</span></a></span><span>
+</span><span id="line-154"></span><span>                        </span><span id="local-6989586621679182999"><span class="annot"><span class="annottext">masked :: Word8
+</span><a href="#local-6989586621679182999"><span class="hs-identifier hs-var hs-var hs-var">masked</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182997"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182994"><span class="hs-identifier hs-var">lastIdx</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679182998"><span class="hs-identifier hs-var">raw</span></a></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679182996"><span class="hs-identifier hs-var">lastMask</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679182998"><span class="hs-identifier hs-var">raw</span></a></span><span>
+</span><span id="line-155"></span><span>                        </span><span id="local-6989586621679183000"><span class="annot"><span class="annottext">w :: Word
+</span><a href="#local-6989586621679183000"><span class="hs-identifier hs-var hs-var hs-var">w</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679182999"><span class="hs-identifier hs-var">masked</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word</span></span><span>
+</span><span id="line-156"></span><span>                    </span><span class="annot"><span class="annottext">Int -&gt; Word8 -&gt; ST s ()
+</span><a href="#local-6989586621679182979"><span class="hs-identifier hs-var">orInto</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182993"><span class="hs-identifier hs-var">byte0</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182997"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word -&gt; Word8
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word
+</span><a href="#local-6989586621679183000"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Word -&gt; Int -&gt; Word
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182992"><span class="hs-identifier hs-var">sh</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-157"></span><span>                    </span><span class="annot"><span class="annottext">Bool -&gt; ST s () -&gt; ST s ()
+forall (f :: * -&gt; *). Applicative f =&gt; Bool -&gt; f () -&gt; f ()
+</span><span class="hs-identifier hs-var">when</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182992"><span class="hs-identifier hs-var">sh</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(ST s () -&gt; ST s ()) -&gt; ST s () -&gt; ST s ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span>
+</span><span id="line-158"></span><span>                        </span><span class="annot"><span class="annottext">Int -&gt; Word8 -&gt; ST s ()
+</span><a href="#local-6989586621679182979"><span class="hs-identifier hs-var">orInto</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182993"><span class="hs-identifier hs-var">byte0</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182997"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word -&gt; Word8
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word
+</span><a href="#local-6989586621679183000"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Word -&gt; Int -&gt; Word
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182992"><span class="hs-identifier hs-var">sh</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-159"></span><span>                </span><span class="annot"><span class="annottext">Int -&gt; ST s Int
+forall a. a -&gt; ST s a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182988"><span class="hs-identifier hs-var">bitPos</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679182990"><span class="hs-identifier hs-var">len</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-160"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">foldM_</span></span><span> </span><span class="annot"><a href="#local-6989586621679182987"><span class="hs-identifier hs-type">splice</span></a></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><a href="#local-6989586621679182892"><span class="hs-identifier hs-type">parts</span></a></span><span>
+</span><span id="line-161"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><a href="#local-6989586621679182977"><span class="hs-identifier hs-type">mv</span></a></span><span>
+</span><span id="line-162"></span><span>
+</span><span id="line-163"></span><span class="annot"><span class="hs-comment">-- | Pack a 0\/1 byte-per-row validity prefix into a bit-packed 'Bitmap'.</span></span><span>
+</span><span id="line-164"></span><span id="local-6989586621679182695"><span class="annot"><a href="DataFrame.Internal.ColumnMerge.html#packValidity"><span class="hs-identifier hs-type">packValidity</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.MVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679182695"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">ST</span></span><span> </span><span class="annot"><a href="#local-6989586621679182695"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span></span><span>
+</span><span id="line-165"></span><span id="packValidity"><span class="annot"><span class="annottext">packValidity :: forall s. Int -&gt; MVector s Word8 -&gt; ST s Bitmap
+</span><a href="DataFrame.Internal.ColumnMerge.html#packValidity"><span class="hs-identifier hs-var hs-var">packValidity</span></a></span></span><span> </span><span id="local-6989586621679183028"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183028"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679183029"><span class="annot"><span class="annottext">MVector s Word8
+</span><a href="#local-6989586621679183029"><span class="hs-identifier hs-var">val</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-166"></span><span>    </span><span id="local-6989586621679183030"><span class="annot"><a href="#local-6989586621679183030"><span class="hs-identifier hs-var">bytes</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Word8 -&gt; ST s Bitmap
+forall a (m :: * -&gt; *).
+(Unbox a, PrimMonad m) =&gt;
+MVector (PrimState m) a -&gt; m (Vector a)
+</span><span class="hs-identifier hs-var">VU.unsafeFreeze</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; MVector s Word8 -&gt; MVector s Word8
+forall a s. Unbox a =&gt; Int -&gt; Int -&gt; MVector s a -&gt; MVector s a
+</span><span class="hs-identifier hs-var">VUM.slice</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183028"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">MVector s Word8
+</span><a href="#local-6989586621679183029"><span class="hs-identifier hs-var">val</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-167"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679183032"><span class="annot"><a href="#local-6989586621679183032"><span class="hs-identifier hs-var hs-var">assemble</span></a></span></span><span> </span><span id="local-6989586621679183033"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183033"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-168"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679183034"><span class="annot"><span class="annottext">base :: Int
+</span><a href="#local-6989586621679183034"><span class="hs-identifier hs-var hs-var">base</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183033"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-169"></span><span>                </span><span id="local-6989586621679183035"><span class="annot"><span class="annottext">m :: Int
+</span><a href="#local-6989586621679183035"><span class="hs-identifier hs-var hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183028"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183034"><span class="hs-identifier hs-var">base</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-170"></span><span>                </span><span id="local-6989586621679183037"><span class="annot"><span class="annottext">go :: Word8 -&gt; Int -&gt; Word8
+</span><a href="#local-6989586621679183037"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679183038"><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679183038"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679183039"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183039"><span class="hs-identifier hs-var">k</span></a></span></span><span>
+</span><span id="line-171"></span><span>                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183039"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183035"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679183038"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-172"></span><span>                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Word8
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679183030"><span class="hs-identifier hs-var">bytes</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183034"><span class="hs-identifier hs-var">base</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183039"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-173"></span><span>                        </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Word8
+</span><a href="#local-6989586621679183037"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679183038"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.|.</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Word8
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183039"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183039"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-174"></span><span>                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Word8
+</span><a href="#local-6989586621679183037"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679183038"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679183039"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-175"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Word8
+</span><a href="#local-6989586621679183037"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-176"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$!</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.generate</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679183028"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">7</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">`shiftR`</span></span><span> </span><span class="annot"><span class="hs-number">3</span></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679183032"><span class="hs-identifier hs-type">assemble</span></a></span><span>
+</span><span id="line-177"></span></pre></body></html>

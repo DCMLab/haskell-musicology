@@ -1,0 +1,373 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE FlexibleInstances #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE MultiParamTypeClasses #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE OverloadedStrings #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-5"></span><span class="hs-pragma">{-# LANGUAGE TypeApplications #-}</span><span>
+</span><span id="line-6"></span><span class="hs-pragma">{-# LANGUAGE TypeFamilies #-}</span><span>
+</span><span id="line-7"></span><span>
+</span><span id="line-8"></span><span class="annot"><span class="hs-comment">{- | Density-based clustering (DBSCAN). Brute-force @O(n&#178;)@ region queries, no
+spatial index &#8212; suitable for the in-memory scales this library targets. DBSCAN
+is transductive: it has a 'Fit' instance but deliberately no 'Predict' instance
+(there is no honest single prediction expression). 'dbscanSurrogateExpr' fits an
+interpretable decision-tree surrogate on the cluster labels instead.
+-}</span></span><span>
+</span><span id="line-14"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.DBSCAN.html"><span class="hs-identifier">DataFrame.DBSCAN</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-15"></span><span>    </span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span>    </span><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANConfig"><span class="hs-identifier">DBSCANConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-17"></span><span>    </span><span class="annot"><a href="DataFrame.DBSCAN.html#defaultDBSCANConfig"><span class="hs-identifier">defaultDBSCANConfig</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-18"></span><span>    </span><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANModel"><span class="hs-identifier">DBSCANModel</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-19"></span><span>    </span><span class="annot"><a href="DataFrame.DBSCAN.html#dbscanSurrogateExpr"><span class="hs-identifier">dbscanSurrogateExpr</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-20"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-21"></span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.ST</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">runST</span></span><span class="hs-special">)</span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">V</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-25"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VUM</span></span><span>
+</span><span id="line-26"></span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.DecisionTree.Fit</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">fitDecisionTree</span></span><span class="hs-special">)</span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.DecisionTree.Types</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">TreeConfig</span></span><span class="hs-special">)</span><span>
+</span><span id="line-29"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Featurize.Internal</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-30"></span><span>    </span><span class="annot"><span class="hs-identifier">Features</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-31"></span><span>    </span><span class="annot"><span class="hs-identifier">columnExprName</span></span><span class="hs-special">,</span><span>
+</span><span id="line-32"></span><span>    </span><span class="annot"><span class="hs-identifier">extractFeatures</span></span><span class="hs-special">,</span><span>
+</span><span id="line-33"></span><span>    </span><span class="annot"><span class="hs-identifier">materializeColumn</span></span><span class="hs-special">,</span><span>
+</span><span id="line-34"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Functions</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">F</span></span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Column</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">DI</span></span><span>
+</span><span id="line-37"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">DataFrame</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">fromNamedColumns</span></span><span class="hs-special">)</span><span>
+</span><span id="line-38"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span class="hs-special">)</span><span>
+</span><span id="line-39"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.LinearAlgebra</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">epsNeighbors</span></span><span class="hs-special">)</span><span>
+</span><span id="line-40"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Model.html"><span class="hs-identifier">DataFrame.Model</span></a></span><span>
+</span><span id="line-41"></span><span>
+</span><span id="line-42"></span><span class="hs-keyword">data</span><span> </span><span id="DBSCANConfig"><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANConfig"><span class="hs-identifier hs-var">DBSCANConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="DBSCANConfig"><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANConfig"><span class="hs-identifier hs-var">DBSCANConfig</span></a></span></span><span>
+</span><span id="line-43"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="dbEps"><span class="annot"><span class="annottext">DBSCANConfig -&gt; Double
+</span><a href="DataFrame.DBSCAN.html#dbEps"><span class="hs-identifier hs-var hs-var">dbEps</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span>
+</span><span id="line-44"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="dbMinSamples"><span class="annot"><span class="annottext">DBSCANConfig -&gt; Int
+</span><a href="DataFrame.DBSCAN.html#dbMinSamples"><span class="hs-identifier hs-var hs-var">dbMinSamples</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-45"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-46"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679131614"><span id="local-6989586621679131618"><span class="annot"><span class="annottext">DBSCANConfig -&gt; DBSCANConfig -&gt; Bool
+(DBSCANConfig -&gt; DBSCANConfig -&gt; Bool)
+-&gt; (DBSCANConfig -&gt; DBSCANConfig -&gt; Bool) -&gt; Eq DBSCANConfig
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: DBSCANConfig -&gt; DBSCANConfig -&gt; Bool
+== :: DBSCANConfig -&gt; DBSCANConfig -&gt; Bool
+$c/= :: DBSCANConfig -&gt; DBSCANConfig -&gt; Bool
+/= :: DBSCANConfig -&gt; DBSCANConfig -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679131623"><span id="local-6989586621679131628"><span id="local-6989586621679131632"><span class="annot"><span class="annottext">Int -&gt; DBSCANConfig -&gt; ShowS
+[DBSCANConfig] -&gt; ShowS
+DBSCANConfig -&gt; String
+(Int -&gt; DBSCANConfig -&gt; ShowS)
+-&gt; (DBSCANConfig -&gt; String)
+-&gt; ([DBSCANConfig] -&gt; ShowS)
+-&gt; Show DBSCANConfig
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; DBSCANConfig -&gt; ShowS
+showsPrec :: Int -&gt; DBSCANConfig -&gt; ShowS
+$cshow :: DBSCANConfig -&gt; String
+show :: DBSCANConfig -&gt; String
+$cshowList :: [DBSCANConfig] -&gt; ShowS
+showList :: [DBSCANConfig] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-47"></span><span>
+</span><span id="line-48"></span><span class="annot"><a href="DataFrame.DBSCAN.html#defaultDBSCANConfig"><span class="hs-identifier hs-type">defaultDBSCANConfig</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANConfig"><span class="hs-identifier hs-type">DBSCANConfig</span></a></span><span>
+</span><span id="line-49"></span><span id="defaultDBSCANConfig"><span class="annot"><span class="annottext">defaultDBSCANConfig :: DBSCANConfig
+</span><a href="DataFrame.DBSCAN.html#defaultDBSCANConfig"><span class="hs-identifier hs-var hs-var">defaultDBSCANConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANConfig"><span class="hs-identifier hs-type">DBSCANConfig</span></a></span><span class="hs-special">{</span><span class="annot"><span class="annottext">dbEps :: Double
+</span><a href="DataFrame.DBSCAN.html#dbEps"><span class="hs-identifier hs-var">dbEps</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Double
+</span><span class="hs-number">0.5</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">dbMinSamples :: Int
+</span><a href="DataFrame.DBSCAN.html#dbMinSamples"><span class="hs-identifier hs-var">dbMinSamples</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">5</span></span><span class="hs-special">}</span><span>
+</span><span id="line-50"></span><span>
+</span><span id="line-51"></span><span class="annot"><span class="hs-comment">{- | A fitted DBSCAN labelling. 'dbLabels' uses @-1@ for noise (sklearn's
+@labels_@); 'dbCoreSampleIndices' are the core points.
+-}</span></span><span>
+</span><span id="line-54"></span><span class="hs-keyword">data</span><span> </span><span id="DBSCANModel"><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANModel"><span class="hs-identifier hs-var">DBSCANModel</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="DBSCANModel"><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANModel"><span class="hs-identifier hs-var">DBSCANModel</span></a></span></span><span>
+</span><span id="line-55"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="dbLabels"><span class="annot"><span class="annottext">DBSCANModel -&gt; Vector Int
+</span><a href="DataFrame.DBSCAN.html#dbLabels"><span class="hs-identifier hs-var hs-var">dbLabels</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-56"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="dbCoreSampleIndices"><span class="annot"><span class="annottext">DBSCANModel -&gt; Vector Int
+</span><a href="DataFrame.DBSCAN.html#dbCoreSampleIndices"><span class="hs-identifier hs-var hs-var">dbCoreSampleIndices</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-57"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="dbNClusters"><span class="annot"><span class="annottext">DBSCANModel -&gt; Int
+</span><a href="DataFrame.DBSCAN.html#dbNClusters"><span class="hs-identifier hs-var hs-var">dbNClusters</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-58"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-59"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679131641"><span id="local-6989586621679131647"><span class="annot"><span class="annottext">DBSCANModel -&gt; DBSCANModel -&gt; Bool
+(DBSCANModel -&gt; DBSCANModel -&gt; Bool)
+-&gt; (DBSCANModel -&gt; DBSCANModel -&gt; Bool) -&gt; Eq DBSCANModel
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: DBSCANModel -&gt; DBSCANModel -&gt; Bool
+== :: DBSCANModel -&gt; DBSCANModel -&gt; Bool
+$c/= :: DBSCANModel -&gt; DBSCANModel -&gt; Bool
+/= :: DBSCANModel -&gt; DBSCANModel -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679131651"><span id="local-6989586621679131658"><span id="local-6989586621679131662"><span class="annot"><span class="annottext">Int -&gt; DBSCANModel -&gt; ShowS
+[DBSCANModel] -&gt; ShowS
+DBSCANModel -&gt; String
+(Int -&gt; DBSCANModel -&gt; ShowS)
+-&gt; (DBSCANModel -&gt; String)
+-&gt; ([DBSCANModel] -&gt; ShowS)
+-&gt; Show DBSCANModel
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; DBSCANModel -&gt; ShowS
+showsPrec :: Int -&gt; DBSCANModel -&gt; ShowS
+$cshow :: DBSCANModel -&gt; String
+show :: DBSCANModel -&gt; String
+$cshowList :: [DBSCANModel] -&gt; ShowS
+showList :: [DBSCANModel] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-60"></span><span>
+</span><span id="line-61"></span><span class="hs-keyword">instance</span><span> </span><span class="annot"><a href="DataFrame.Model.html#Fit"><span class="hs-identifier hs-type">Fit</span></a></span><span> </span><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANConfig"><span class="hs-identifier hs-type">DBSCANConfig</span></a></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-62"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span id="ModelOf"><span class="annot"><a href="DataFrame.Model.html#ModelOf"><span class="hs-identifier hs-var">ModelOf</span></a></span></span><span> </span><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANConfig"><span class="hs-identifier hs-type">DBSCANConfig</span></a></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANModel"><span class="hs-identifier hs-type">DBSCANModel</span></a></span><span>
+</span><span id="line-63"></span><span>    </span><span id="local-6989586621679131668"><span class="annot"><span class="annottext">fit :: CheckFrame
+  (FrameReq DBSCANConfig [Expr Double]) (FrameFor [Expr Double]) =&gt;
+DBSCANConfig
+-&gt; [Expr Double]
+-&gt; FrameFor [Expr Double]
+-&gt; FitResult
+     (FrameFor [Expr Double]) (ModelOf DBSCANConfig [Expr Double])
+</span><a href="#local-6989586621679131668"><span class="hs-identifier hs-var hs-var hs-var">fit</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">DBSCANConfig -&gt; [Expr Double] -&gt; DataFrame -&gt; DBSCANModel
+DBSCANConfig
+-&gt; [Expr Double]
+-&gt; FrameFor [Expr Double]
+-&gt; FitResult
+     (FrameFor [Expr Double]) (ModelOf DBSCANConfig [Expr Double])
+</span><a href="DataFrame.DBSCAN.html#fitDBSCAN"><span class="hs-identifier hs-var">fitDBSCAN</span></a></span><span>
+</span><span id="line-64"></span><span>
+</span><span id="line-65"></span><span class="annot"><span class="hs-comment">-- | Cluster the feature columns with DBSCAN.</span></span><span>
+</span><span id="line-66"></span><span class="annot"><a href="DataFrame.DBSCAN.html#fitDBSCAN"><span class="hs-identifier hs-type">fitDBSCAN</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANConfig"><span class="hs-identifier hs-type">DBSCANConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANModel"><span class="hs-identifier hs-type">DBSCANModel</span></a></span><span>
+</span><span id="line-67"></span><span id="fitDBSCAN"><span class="annot"><span class="annottext">fitDBSCAN :: DBSCANConfig -&gt; [Expr Double] -&gt; DataFrame -&gt; DBSCANModel
+</span><a href="DataFrame.DBSCAN.html#fitDBSCAN"><span class="hs-identifier hs-var hs-var">fitDBSCAN</span></a></span></span><span> </span><span id="local-6989586621679131671"><span class="annot"><span class="annottext">DBSCANConfig
+</span><a href="#local-6989586621679131671"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679131672"><span class="annot"><span class="annottext">[Expr Double]
+</span><a href="#local-6989586621679131672"><span class="hs-identifier hs-var">features</span></a></span></span><span> </span><span id="local-6989586621679131673"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679131673"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-68"></span><span>    </span><span class="annot"><span class="annottext">Vector Int -&gt; Vector Int -&gt; Int -&gt; DBSCANModel
+</span><a href="DataFrame.DBSCAN.html#DBSCANModel"><span class="hs-identifier hs-var">DBSCANModel</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679131674"><span class="hs-identifier hs-var">labels</span></a></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679131675"><span class="hs-identifier hs-var">coreIdx</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131676"><span class="hs-identifier hs-var">nClusters</span></a></span><span>
+</span><span id="line-69"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-70"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Features</span></span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">[Vector Double]
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679131678"><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679131678"><span class="hs-identifier hs-var">rows</span></a></span></span><span> </span><span id="local-6989586621679131679"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131679"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Expr Double] -&gt; DataFrame -&gt; Features
+</span><span class="hs-identifier hs-var">extractFeatures</span></span><span> </span><span class="annot"><span class="annottext">[Expr Double]
+</span><a href="#local-6989586621679131672"><span class="hs-identifier hs-var">features</span></a></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679131673"><span class="hs-identifier hs-var">df</span></a></span><span>
+</span><span id="line-71"></span><span>    </span><span id="local-6989586621679131680"><span class="annot"><span class="annottext">nbrs :: Vector (Vector Int)
+</span><a href="#local-6989586621679131680"><span class="hs-identifier hs-var hs-var">nbrs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Vector Int) -&gt; Vector (Vector Int)
+forall a. Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">V.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131679"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Double -&gt; Matrix -&gt; Int -&gt; Vector Int
+</span><span class="hs-identifier hs-var">epsNeighbors</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DBSCANConfig -&gt; Double
+</span><a href="DataFrame.DBSCAN.html#dbEps"><span class="hs-identifier hs-var">dbEps</span></a></span><span> </span><span class="annot"><span class="annottext">DBSCANConfig
+</span><a href="#local-6989586621679131671"><span class="hs-identifier hs-var">cfg</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Matrix
+</span><a href="#local-6989586621679131678"><span class="hs-identifier hs-var">rows</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-72"></span><span>    </span><span id="local-6989586621679131682"><span class="annot"><span class="annottext">isCore :: Int -&gt; Bool
+</span><a href="#local-6989586621679131682"><span class="hs-identifier hs-var hs-var">isCore</span></a></span></span><span> </span><span id="local-6989586621679131683"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131683"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679131680"><span class="hs-identifier hs-var">nbrs</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Int) -&gt; Int -&gt; Vector Int
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131683"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">DBSCANConfig -&gt; Int
+</span><a href="DataFrame.DBSCAN.html#dbMinSamples"><span class="hs-identifier hs-var">dbMinSamples</span></a></span><span> </span><span class="annot"><span class="annottext">DBSCANConfig
+</span><a href="#local-6989586621679131671"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-73"></span><span>    </span><span id="local-6989586621679131675"><span class="annot"><span class="annottext">coreIdx :: Vector Int
+</span><a href="#local-6989586621679131675"><span class="hs-identifier hs-var hs-var">coreIdx</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Vector Int
+forall a. Unbox a =&gt; [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.fromList</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131688"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-glyph">|</span><span> </span><span id="local-6989586621679131688"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131688"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131679"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">]</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Bool
+</span><a href="#local-6989586621679131682"><span class="hs-identifier hs-var">isCore</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131688"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-74"></span><span>    </span><span id="local-6989586621679131674"><span class="annot"><span class="annottext">labels :: Vector Int
+</span><a href="#local-6989586621679131674"><span class="hs-identifier hs-var hs-var">labels</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Vector (Vector Int) -&gt; (Int -&gt; Bool) -&gt; Vector Int
+</span><a href="DataFrame.DBSCAN.html#clusterLabels"><span class="hs-identifier hs-var">clusterLabels</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131679"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679131680"><span class="hs-identifier hs-var">nbrs</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Bool
+</span><a href="#local-6989586621679131682"><span class="hs-identifier hs-var">isCore</span></a></span><span>
+</span><span id="line-75"></span><span>    </span><span id="local-6989586621679131676"><span class="annot"><span class="annottext">nClusters :: Int
+</span><a href="#local-6989586621679131676"><span class="hs-identifier hs-var hs-var">nClusters</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; Bool
+forall a. Unbox a =&gt; Vector a -&gt; Bool
+</span><span class="hs-identifier hs-var">VU.null</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679131674"><span class="hs-identifier hs-var">labels</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Int
+forall a. Ord a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Ord a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">maximum</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">-</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; [Int] -&gt; [Int]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; [Int]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679131674"><span class="hs-identifier hs-var">labels</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-76"></span><span>
+</span><span id="line-77"></span><span class="annot"><a href="DataFrame.DBSCAN.html#clusterLabels"><span class="hs-identifier hs-type">clusterLabels</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-78"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">V.Vector</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-79"></span><span id="clusterLabels"><span class="annot"><span class="annottext">clusterLabels :: Int -&gt; Vector (Vector Int) -&gt; (Int -&gt; Bool) -&gt; Vector Int
+</span><a href="DataFrame.DBSCAN.html#clusterLabels"><span class="hs-identifier hs-var hs-var">clusterLabels</span></a></span></span><span> </span><span id="local-6989586621679131693"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131693"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679131694"><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679131694"><span class="hs-identifier hs-var">nbrs</span></a></span></span><span> </span><span id="local-6989586621679131695"><span class="annot"><span class="annottext">Int -&gt; Bool
+</span><a href="#local-6989586621679131695"><span class="hs-identifier hs-var">isCore</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s (Vector Int)) -&gt; Vector Int
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s (Vector Int)) -&gt; Vector Int)
+-&gt; (forall s. ST s (Vector Int)) -&gt; Vector Int
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-80"></span><span>    </span><span id="local-6989586621679131752"><span class="annot"><a href="#local-6989586621679131752"><span class="hs-identifier hs-var">lab</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; ST s (MVector (PrimState (ST s)) Int)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; a -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.replicate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131693"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">-</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">2</span></span><span class="hs-special">)</span><span>
+</span><span id="line-81"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679131754"><span class="annot"><a href="#local-6989586621679131754"><span class="hs-identifier hs-var hs-var">seedLoop</span></a></span></span><span> </span><span id="local-6989586621679131755"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131755"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span id="local-6989586621679131756"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131756"><span class="hs-identifier hs-var">i</span></a></span></span><span>
+</span><span id="line-82"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131756"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131693"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">() -&gt; ST s ()
+forall a. a -&gt; ST s a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-83"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-84"></span><span>                </span><span id="local-6989586621679131757"><span class="annot"><a href="#local-6989586621679131757"><span class="hs-identifier hs-var">li</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Int -&gt; Int -&gt; ST s Int
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">MVector s Int
+MVector (PrimState (ST s)) Int
+</span><a href="#local-6989586621679131752"><span class="hs-identifier hs-var">lab</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131756"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-85"></span><span>                </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="#local-6989586621679131757"><span class="hs-identifier hs-type">li</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">/=</span></span><span> </span><span class="hs-glyph">-</span><span class="annot"><span class="hs-number">2</span></span><span>
+</span><span id="line-86"></span><span>                    </span><span class="hs-keyword">then</span><span> </span><span class="annot"><a href="#local-6989586621679131754"><span class="hs-identifier hs-type">seedLoop</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131755"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679131756"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-87"></span><span>                    </span><span class="hs-keyword">else</span><span>
+</span><span id="line-88"></span><span>                        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="hs-identifier hs-type">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679131695"><span class="hs-identifier hs-type">isCore</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131756"><span class="hs-identifier hs-type">i</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-89"></span><span>                            </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679131752"><span class="hs-identifier hs-type">lab</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131756"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">-</span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">&gt;&gt;</span></span><span> </span><span class="annot"><a href="#local-6989586621679131754"><span class="hs-identifier hs-type">seedLoop</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131755"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679131756"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-90"></span><span>                            </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-91"></span><span>                                </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679131752"><span class="hs-identifier hs-type">lab</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131756"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131755"><span class="hs-identifier hs-type">c</span></a></span><span>
+</span><span id="line-92"></span><span>                                </span><span class="annot"><a href="#local-6989586621679131762"><span class="hs-identifier hs-type">expand</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131752"><span class="hs-identifier hs-type">lab</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131755"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679131694"><span class="hs-identifier hs-type">nbrs</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">V.!</span></span><span> </span><span class="annot"><a href="#local-6989586621679131756"><span class="hs-identifier hs-type">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-93"></span><span>                                </span><span class="annot"><a href="#local-6989586621679131754"><span class="hs-identifier hs-type">seedLoop</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679131755"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679131756"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-94"></span><span>        </span><span id="local-6989586621679131762"><span class="annot"><a href="#local-6989586621679131762"><span class="hs-identifier hs-var hs-var">expand</span></a></span></span><span> </span><span class="annot"><span class="annottext">MVector s Int
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">() -&gt; ST s ()
+forall a. a -&gt; ST s a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-95"></span><span>        </span><span class="annot"><a href="#local-6989586621679131762"><span class="hs-identifier hs-var">expand</span></a></span><span> </span><span id="local-6989586621679131763"><span class="annot"><span class="annottext">MVector s Int
+</span><a href="#local-6989586621679131763"><span class="hs-identifier hs-var">lab</span></a></span></span><span> </span><span id="local-6989586621679131764"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131764"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679131765"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131765"><span class="hs-identifier hs-var">q</span></a></span></span><span> </span><span class="annot"><span class="hs-glyph hs-type">:</span></span><span> </span><span id="local-6989586621679131766"><span class="annot"><span class="annottext">[Int]
+</span><a href="#local-6989586621679131766"><span class="hs-identifier hs-var">qs</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-96"></span><span>            </span><span id="local-6989586621679131767"><span class="annot"><a href="#local-6989586621679131767"><span class="hs-identifier hs-var">lq</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Int -&gt; Int -&gt; ST s Int
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.read</span></span><span> </span><span class="annot"><span class="annottext">MVector s Int
+MVector (PrimState (ST s)) Int
+</span><a href="#local-6989586621679131763"><span class="hs-identifier hs-var">lab</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131765"><span class="hs-identifier hs-var">q</span></a></span><span>
+</span><span id="line-97"></span><span>            </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="#local-6989586621679131767"><span class="hs-identifier hs-type">lq</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">==</span></span><span> </span><span class="hs-glyph">-</span><span class="annot"><span class="hs-number">1</span></span><span>
+</span><span id="line-98"></span><span>                </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679131763"><span class="hs-identifier hs-type">lab</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131765"><span class="hs-identifier hs-type">q</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131764"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&gt;&gt;</span></span><span> </span><span class="annot"><a href="#local-6989586621679131762"><span class="hs-identifier hs-type">expand</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131763"><span class="hs-identifier hs-type">lab</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131764"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131766"><span class="hs-identifier hs-type">qs</span></a></span><span>
+</span><span id="line-99"></span><span>                </span><span class="hs-keyword">else</span><span>
+</span><span id="line-100"></span><span>                    </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="#local-6989586621679131767"><span class="hs-identifier hs-type">lq</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">/=</span></span><span> </span><span class="hs-glyph">-</span><span class="annot"><span class="hs-number">2</span></span><span>
+</span><span id="line-101"></span><span>                        </span><span class="hs-keyword">then</span><span> </span><span class="annot"><a href="#local-6989586621679131762"><span class="hs-identifier hs-type">expand</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131763"><span class="hs-identifier hs-type">lab</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131764"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131766"><span class="hs-identifier hs-type">qs</span></a></span><span>
+</span><span id="line-102"></span><span>                        </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-103"></span><span>                            </span><span class="annot"><span class="hs-identifier hs-type">VUM.write</span></span><span> </span><span class="annot"><a href="#local-6989586621679131763"><span class="hs-identifier hs-type">lab</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131765"><span class="hs-identifier hs-type">q</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131764"><span class="hs-identifier hs-type">c</span></a></span><span>
+</span><span id="line-104"></span><span>                            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679131768"><span class="annot"><a href="#local-6989586621679131768"><span class="hs-identifier hs-var hs-var">extra</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Bool
+</span><a href="#local-6989586621679131695"><span class="hs-identifier hs-var">isCore</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131765"><span class="hs-identifier hs-var">q</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Vector Int -&gt; [Int]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector (Vector Int)
+</span><a href="#local-6989586621679131694"><span class="hs-identifier hs-var">nbrs</span></a></span><span> </span><span class="annot"><span class="annottext">Vector (Vector Int) -&gt; Int -&gt; Vector Int
+forall a. Vector a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">V.!</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679131765"><span class="hs-identifier hs-var">q</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">else</span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>
+</span><span id="line-105"></span><span>                            </span><span class="annot"><a href="#local-6989586621679131762"><span class="hs-identifier hs-type">expand</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131763"><span class="hs-identifier hs-type">lab</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679131764"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679131768"><span class="hs-identifier hs-type">extra</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">++</span></span><span> </span><span class="annot"><a href="#local-6989586621679131766"><span class="hs-identifier hs-type">qs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-106"></span><span>    </span><span class="annot"><a href="#local-6989586621679131754"><span class="hs-identifier hs-type">seedLoop</span></a></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span>
+</span><span id="line-107"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.freeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679131752"><span class="hs-identifier hs-type">lab</span></a></span><span>
+</span><span id="line-108"></span><span>
+</span><span id="line-109"></span><span class="annot"><span class="hs-comment">{- | Fit a decision-tree surrogate on the DBSCAN labels so new rows can be
+assigned an (approximate) cluster. Noise (@-1@) is its own class.
+-}</span></span><span>
+</span><span id="line-112"></span><span class="annot"><a href="DataFrame.DBSCAN.html#dbscanSurrogateExpr"><span class="hs-identifier hs-type">dbscanSurrogateExpr</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-113"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">TreeConfig</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.DBSCAN.html#DBSCANModel"><span class="hs-identifier hs-type">DBSCANModel</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">DataFrame</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-114"></span><span id="dbscanSurrogateExpr"><span class="annot"><span class="annottext">dbscanSurrogateExpr :: TreeConfig -&gt; [Expr Double] -&gt; DBSCANModel -&gt; DataFrame -&gt; Expr Int
+</span><a href="DataFrame.DBSCAN.html#dbscanSurrogateExpr"><span class="hs-identifier hs-var hs-var">dbscanSurrogateExpr</span></a></span></span><span> </span><span id="local-6989586621679131770"><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679131770"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span id="local-6989586621679131771"><span class="annot"><span class="annottext">[Expr Double]
+</span><a href="#local-6989586621679131771"><span class="hs-identifier hs-var">features</span></a></span></span><span> </span><span id="local-6989586621679131772"><span class="annot"><span class="annottext">DBSCANModel
+</span><a href="#local-6989586621679131772"><span class="hs-identifier hs-var">model</span></a></span></span><span> </span><span id="local-6989586621679131773"><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679131773"><span class="hs-identifier hs-var">df</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-115"></span><span>    </span><span class="annot"><span class="annottext">TreeConfig -&gt; Expr Int -&gt; DataFrame -&gt; Expr Int
+forall a.
+(Columnable a, Ord a) =&gt;
+TreeConfig -&gt; Expr a -&gt; DataFrame -&gt; Expr a
+</span><span class="hs-identifier hs-var">fitDecisionTree</span></span><span> </span><span class="annot"><span class="annottext">TreeConfig
+</span><a href="#local-6989586621679131770"><span class="hs-identifier hs-var">cfg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Columnable a =&gt; Text -&gt; Expr a
+</span><span class="hs-identifier hs-var">F.col</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679131775"><span class="hs-identifier hs-var">clusterCol</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679131776"><span class="hs-identifier hs-var">augmented</span></a></span><span>
+</span><span id="line-116"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-117"></span><span>    </span><span id="local-6989586621679131775"><span class="annot"><span class="annottext">clusterCol :: Text
+</span><a href="#local-6989586621679131775"><span class="hs-identifier hs-var hs-var">clusterCol</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text
+</span><span class="hs-string">&quot;__cluster__&quot;</span></span><span>
+</span><span id="line-118"></span><span>    </span><span id="local-6989586621679131779"><span class="annot"><span class="annottext">cols :: [(Text, Vector Double)]
+</span><a href="#local-6989586621679131779"><span class="hs-identifier hs-var hs-var">cols</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Expr Double -&gt; (Text, Vector Double))
+-&gt; [Expr Double] -&gt; [(Text, Vector Double)]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679131780"><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679131780"><span class="hs-identifier hs-var">e</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr Double -&gt; Text
+</span><span class="hs-identifier hs-var">columnExprName</span></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679131780"><span class="hs-identifier hs-var">e</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">DataFrame -&gt; Expr Double -&gt; Vector Double
+</span><span class="hs-identifier hs-var">materializeColumn</span></span><span> </span><span class="annot"><span class="annottext">DataFrame
+</span><a href="#local-6989586621679131773"><span class="hs-identifier hs-var">df</span></a></span><span> </span><span class="annot"><span class="annottext">Expr Double
+</span><a href="#local-6989586621679131780"><span class="hs-identifier hs-var">e</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Expr Double]
+</span><a href="#local-6989586621679131771"><span class="hs-identifier hs-var">features</span></a></span><span>
+</span><span id="line-119"></span><span>    </span><span id="local-6989586621679131776"><span class="annot"><span class="annottext">augmented :: DataFrame
+</span><a href="#local-6989586621679131776"><span class="hs-identifier hs-var hs-var">augmented</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-120"></span><span>        </span><span class="annot"><span class="annottext">[(Text, Column)] -&gt; DataFrame
+</span><span class="hs-identifier hs-var">fromNamedColumns</span></span><span> </span><span class="annot"><span class="annottext">([(Text, Column)] -&gt; DataFrame) -&gt; [(Text, Column)] -&gt; DataFrame
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span>
+</span><span id="line-121"></span><span>            </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679131781"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">[Double] -&gt; Column
+forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">DI.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Double -&gt; [Double]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679131783"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679131781"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679131781"><span class="hs-identifier hs-var">n</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679131783"><span class="annot"><span class="annottext">Vector Double
+</span><a href="#local-6989586621679131783"><span class="hs-identifier hs-var">v</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Text, Vector Double)]
+</span><a href="#local-6989586621679131779"><span class="hs-identifier hs-var">cols</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-122"></span><span>                </span><span class="annot"><span class="annottext">[(Text, Column)] -&gt; [(Text, Column)] -&gt; [(Text, Column)]
+forall a. [a] -&gt; [a] -&gt; [a]
+</span><span class="hs-operator hs-var">++</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679131775"><span class="hs-identifier hs-var">clusterCol</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Column
+forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+[a] -&gt; Column
+</span><span class="hs-identifier hs-var">DI.fromList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Vector Int -&gt; [Int]
+forall a. Unbox a =&gt; Vector a -&gt; [a]
+</span><span class="hs-identifier hs-var">VU.toList</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">DBSCANModel -&gt; Vector Int
+</span><a href="DataFrame.DBSCAN.html#dbLabels"><span class="hs-identifier hs-var">dbLabels</span></a></span><span> </span><span class="annot"><span class="annottext">DBSCANModel
+</span><a href="#local-6989586621679131772"><span class="hs-identifier hs-var">model</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">]</span><span>
+</span><span id="line-123"></span></pre></body></html>
