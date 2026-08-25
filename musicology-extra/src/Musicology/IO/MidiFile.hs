@@ -19,13 +19,6 @@ import qualified Data.HashMap.Strict as M
 import Data.List (mapAccumL, sortOn)
 import Data.Ord (comparing)
 
-import Frames hiding ((:&))
-import Frames.InCore (VectorFor)
-import Frames.TH (declareColumn)
-import Data.Vinyl.Core (Rec(..))
-import qualified Data.Vector as V
--- import Pipes
-
 import GHC.Generics (Generic)
 import Control.DeepSeq (NFData)
 
@@ -63,38 +56,6 @@ asSecs :: MidiNote -> Note MidiInterval Double
 asSecs (MidiNote _ _ _ _ on off pitch _ _ _ _ _ _ _ _) = Note pitch on off
 
 instance NFData MidiNote
-
-type instance VectorFor (Ratio Int) = V.Vector
-
-type MidiRecord = Record '[ "onsetTicks" :-> Int, "offsetTicks" :-> Int
-                          , "onsetWholes" :-> Ratio Int, "offsetWholes" :-> Ratio Int
-                          , "onsetSecs" :-> Double, "offsetSecs" :-> Double
-                          , "pitch" :-> Int, "velocity" :-> Int, "trackNum" :-> Int
-                          , "channel" :-> Int, "keySharps" :-> Int, "keyMajor" :-> Bool
-                          , "bar" :-> Int, "beat" :-> Int, "subbeat" :-> Ratio Int
-                          ]
-type RatioInt = Ratio Int
-
-declareColumn "onsetTicks" ''Int
-declareColumn "offsetTicks" ''Int
-declareColumn "onsetWholes" ''RatioInt
-declareColumn "offsetWholes" ''RatioInt
-declareColumn "onsetSecs" ''Int
-declareColumn "offsetSecs" ''Int
-declareColumn "pitch" ''Int
-declareColumn "velocity" ''Int
-declareColumn "trackNum" ''Int
-declareColumn "channel" ''Int
-declareColumn "keySharps" ''Int
-declareColumn "keyMajor" ''Bool
-declareColumn "bar" ''Int
-declareColumn "beat" ''Int
-declareColumn "subbeat" ''RatioInt
-
-midiNoteToRecord :: MidiNote -> MidiRecord
-midiNoteToRecord (MidiNote ont oft onw ofw ons ofs p v t c s m bar beat sub) =
-  ont &: oft &: onw &: ofw &: ons &: ofs &:
-  toInterval p &: v &: t &: c &: s &: m &: bar &: beat &: sub &: RNil
 
 printNote :: MidiNote -> IO ()
 printNote (MidiNote ont offt onw offw ons offs p vel id ch sh maj bar beat subb) =
@@ -225,9 +186,6 @@ eventsToNotes evs tdiv insNote = sortOn sorting notes
 
 -- processNotes :: Monad m => TimeDiv -> Resolver OnVal -> Pipe (PrepEv Ticks) MidiNote m ()
 -- processNotes = undefined
-
-notesToFrame :: [MidiNote] -> Frame MidiRecord
-notesToFrame notes = toFrame $ map midiNoteToRecord notes
 
 midiTracks :: FilePath -> IO [Track Ticks]
 midiTracks fp = do

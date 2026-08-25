@@ -30,7 +30,7 @@ import DataFrame.Typed qualified as DT
 import DataFrame.Typed.Types (TypedDataFrame (..))
 import GHC.Generics (Generic)
 import GHC.TypeLits (ErrorMessage (..), KnownSymbol, Symbol, TypeError, symbolVal)
-import Text.Megaparsec hiding (Token)
+import Text.Megaparsec qualified as MPsc
 import Data.Void (Void)
 
 data HDTokenContent a
@@ -163,10 +163,10 @@ parseKernTokensDf df =
     |> filterDataTokens
     |> DT.filterWhere (DT.col @"exclusive" DT..==. DT.lit (Just @Text "kern"))
     |> getKernTokens
-    |> first (Txt.pack . errorBundlePretty)
+    |> first (Txt.pack . MPsc.errorBundlePretty)
  where
-  parseToken :: Text -> Either (ParseErrorBundle Text Void) KernToken
-  parseToken = parse parseBasicNote ""
+  parseToken :: Text -> Either (MPsc.ParseErrorBundle Text Void) KernToken
+  parseToken = MPsc.parse parseBasicNote ""
   getKernTokens df = do
     notes <- traverse parseToken $ DT.columnAsList @"token" df
     pure $ DT.insert @"kern" notes df

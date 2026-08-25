@@ -1,37 +1,35 @@
+{-# LANGUAGE TemplateHaskell #-}
 {-# LANGUAGE TypeFamilies #-}
 
 module Musicology.MusicXML.DataFrame
-  ( XmlRecord
-  , xmlNoteToRecord
-  , notesToFrame
+  ( notesToFrame
   ) where
 
 import Data.Ratio
-import Data.Vector qualified as V
-import Data.Vinyl.Core (Rec (..))
-import Frames
-import Frames.InCore (VectorFor)
+import DataFrame.Typed qualified as DT
 import Musicology.MusicXML
 import Musicology.Pitch.Spelled
 
-type instance VectorFor (Ratio Int) = V.Vector
-type instance VectorFor (Maybe String) = V.Vector
-type instance VectorFor SPitch = V.Vector
+$(DT.deriveSchemaFromTypeWith DT.defaultSchemaOptions{DT.nameTransform = drop 1} ''XmlNote)
 
-type XmlRecord =
-  Record
-    '[ "onsetWritten" :-> Ratio Int
-     , "offsetWritten" :-> Ratio Int
-     , "onsetHeard" :-> Ratio Int
-     , "offsetHeard" :-> Ratio Int
-     , "pitch" :-> SPitch
-     , "part" :-> Int
-     , "id" :-> Maybe String
-     ]
+notesToFrame :: [XmlNote] -> DT.TypedDataFrame XmlNoteSchema
+notesToFrame notes = DT.fromRecordsTyped notes -- toFrame $ map xmlNoteToRecord notes
 
-xmlNoteToRecord :: XmlNote -> XmlRecord
-xmlNoteToRecord (XmlNote onW offW onH offH p part id) =
-  onW &: offW &: onH &: offH &: p &: part &: id &: RNil
+-- import Data.Vector qualified as V
+-- import Data.Vinyl.Core (Rec (..))
+-- import Frames
+-- import Frames.InCore (VectorFor)
 
-notesToFrame :: [XmlNote] -> Frame XmlRecord
-notesToFrame notes = toFrame $ map xmlNoteToRecord notes
+-- type XmlSchema =
+--   '[ DT.Column "onsetWritten" (Ratio Int)
+--    , DT.Column "offsetWritten" (Ratio Int)
+--    , DT.Column "onsetHeard" (Ratio Int)
+--    , DT.Column "offsetHeard" (Ratio Int)
+--    , DT.Column "pitch" SPitch
+--    , DT.Column "part" Int
+--    , DT.Column "id" (Maybe String)
+--    ]
+
+-- xmlNoteToRecord :: XmlNote -> XmlRecord
+-- xmlNoteToRecord (XmlNote onW offW onH offH p part id) =
+--   onW &: offW &: onH &: offH &: p &: part &: id &: RNil

@@ -7,15 +7,6 @@ module Musicology.Internal.Helpers where
 
 import Musicology.Core
 
-import Frames
-import qualified Data.Vinyl.Functor
-import Data.Vinyl.Class.Method (RecMapMethod)
-import Data.Vinyl.Core (RecordToList)
-import Data.Proxy
-
--- import Data.VectorSpace
-
--- import qualified Data.Sequence as S
 import qualified Data.List as L
 import qualified Data.Map as M
 
@@ -36,35 +27,6 @@ processFoldable xs p = run $ source xs ~> p
 
 processFoldableT :: (Monad m, Foldable t) => t a -> ProcessT m a b -> m [b]
 processFoldableT xs p = runT $ source xs ~> p
-
--- frames helpers
-
-showRow :: (RecMapMethod Show ElField a, RecordToList a)
-         => Record a -> String
-showRow row = L.intercalate "\t" $ showFields row
-
-showHeader :: forall a . (ColumnHeaders a) => Frame (Record a) -> String
-showHeader frame = L.intercalate "\t" $ columnHeaders (Proxy :: Proxy (Record a))
-
-previewFrame :: (RecMapMethod Show ElField a, RecordToList a, ColumnHeaders a)
-             => Int -> Frame (Record a) -> IO ()
-previewFrame n fr = do
-  putStrLn $ showHeader fr
-  preview [0..n-1]
-  putStrLn "..."
-  preview [l-n..l-1]
-  where l = frameLength fr
-        preview is = mapM_ (putStrLn . showRow . frameRow fr) is
-
-viewFrame :: (RecMapMethod Show ElField a, RecordToList a, ColumnHeaders a)
-          => Frame (Record a) -> IO ()
-viewFrame frame = do
-  putStrLn $ showHeader frame
-  mapM_ (putStrLn . showRow) frame
-
--- release :: Ord k => M.Map k v -> k -> (M.Map k v, [v])
--- release q gate = (q', M.elems rels)
---   where (rels, q') = M.spanAntitone (<=gate) q
 
 mergeBy :: (a -> a -> Ordering) -> [a] -> [a] -> [a]
 mergeBy _cmp [] ys = ys
