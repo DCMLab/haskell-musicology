@@ -7,27 +7,26 @@
 
 module Musicology.Humdrum.DataFrame where
 
+import Musicology.Core (Tied)
 import Musicology.Humdrum
 import Musicology.Humdrum.Kern
 
+import Control.Arrow ((>>>))
 import Data.Bifunctor (first)
 import Data.Foldable (Foldable (toList))
 import Data.Functor ((<&>))
 import Data.Kind (Type)
 import Data.List.NonEmpty qualified as NE
 import Data.Maybe (listToMaybe)
+import Data.Ratio (Ratio)
 import Data.Text (Text)
 import Data.Text qualified as Txt
 import Data.Text.IO qualified as Txt
 import Data.Typeable (Proxy (..), Typeable)
-import DataFrame ((|>))
-import DataFrame qualified as D
-import DataFrame.Functions qualified as DF
-import DataFrame.Core (Columnable)
--- import DataFrame.Internal.DataFrame (columns)
-import DataFrame.Typed (TypedDataFrame)
-import DataFrame.Typed qualified as DT
-import DataFrame.Typed.Types (TypedDataFrame (..))
+import DataFrame.Typed.Base (Append, Columnable, TypedDataFrame, (|>))
+import DataFrame.Typed.Base qualified as DT
+import DataFrame.Typed.Functions qualified as TF
+import DataFrame.Typed.TH.Records qualified as DT
 import GHC.Generics (Generic)
 import GHC.TypeLits (ErrorMessage (..), KnownSymbol, Symbol, TypeError, symbolVal)
 import Text.Megaparsec qualified as MPsc
@@ -77,56 +76,63 @@ data HDToken a = HDToken
   }
   deriving (Generic, Show)
 
-type HDSchema a =
-  '[ DT.Column "token" a
-   , DT.Column "global" Bool
-   , DT.Column "spine" (Maybe Int)
-   , DT.Column "path" (Maybe SpinePath)
-   , DT.Column "record" Int
-   , DT.Column "dataRecord" (Maybe Int)
-   , DT.Column "stop" (Maybe Int)
-   , DT.Column "exclusive" (Maybe Text)
-   , DT.Column "interpretations" (Maybe [Interpretation])
-   , DT.Column "bar" (Maybe Int)
-   , DT.Column "doubleBar" (Maybe Int)
-   ]
+$(DT.deriveSchemaFromTypeWith DT.defaultSchemaOptions{DT.nameTransform = id} ''HDToken)
 
-type HDDataFrame a = DT.TypedDataFrame (HDSchema a)
+type HDSchema a = DT.SetColumnType "token" a (HDTokenSchema ())
 
-instance (Typeable a, Show a, Eq a) => DT.HasSchema (HDToken a) where
-  type Schema (HDToken a) = HDSchema (HDTokenContent a)
-  toColumns = DT.genericToColumns
-  fromColumns = DT.genericFromColumns
+type HDDataFrame a = TypedDataFrame (HDSchema a)
 
 tokensToDf
   :: forall a t
    . (Typeable a, Show a, Eq a, Foldable t)
   => t (Token a) -> HDDataFrame (HDTokenContent a)
-tokensToDf tokens = DT.fromRecordsTyped $ concatMap toRecords $ toList tokens
+tokensToDf = DT.fromRecords . concatMap toRecords . toList
  where
   toRecords :: Token a -> [HDToken a]
-  toRecords (Token r tk) = case tk of
-    TokenGlobalComment txt ->
-      [HDToken (HTCComment txt) True Nothing Nothing r Nothing Nothing Nothing Nothing Nothing Nothing]
-    TokenLocal (LocalToken c sp p ex ints bar dbar) ->
-      let contents = contentToContents c
-          mkRecord :: HDTokenContent a -> Int -> HDToken a
-          mkRecord content stpi = HDToken content False (Just sp) (Just p) r dr stp (Just ex) (Just ints) (Just bar) (Just dbar)
-           where
-            (dr, stp) = case content of
-              HTCNullData dr -> (Just dr, Nothing)
-              HTCData dr _ -> (Just dr, Just stpi)
-              _ -> (Nothing, Nothing)
-       in zipWith mkRecord contents [0 ..]
-  contentToContents = \case
-    TCComment c -> [HTCComment c]
-    TCPathIndicator pi -> [HTCPathIndicator pi]
-    TCExclusive ex -> [HTCExclusive ex]
-    TCTandem td -> [HTCTandem td]
-    TCNullInterpretation -> [HTCNullInterpretation]
-    TCBarLine bar -> [HTCBarLine bar]
-    TCNullData drec -> [HTCNullData drec]
-    TCData drec d -> HTCData drec <$> NE.toList d
+  toRecords (Token r (TokenGlobalComment txt)) =
+    [ HDToken
+        { token = HTCComment txt
+        , global = True
+        , spine = Nothing
+        , path = Nothing
+        , record = r
+        , dataRecord = Nothing
+        , stop = Nothing
+        , exclusive = Nothing
+        , interpretations = Nothing
+        , bar = Nothing
+        , doubleBar = Nothing
+        }
+    ]
+  toRecords (Token r (TokenLocal (LocalToken c sp p ex ints bar dbar))) =
+    [ HDToken
+        { token = content
+        , global = False
+        , spine = Just sp
+        , path = Just p
+        , record = r
+        , dataRecord = dr
+        , stop = stp
+        , exclusive = Just ex
+        , interpretations = Just ints
+        , bar = Just bar
+        , doubleBar = Just dbar
+        }
+    | (content, dr, stp) <- expandContent c
+    ]
+
+  expandContent = \case
+    TCComment c -> plain (HTCComment c)
+    TCPathIndicator pi -> plain (HTCPathIndicator pi)
+    TCExclusive ex -> plain (HTCExclusive ex)
+    TCTandem td -> plain (HTCTandem td)
+    TCNullInterpretation -> plain HTCNullInterpretation
+    TCBarLine bar -> plain (HTCBarLine bar)
+    TCNullData drec -> [(HTCNullData drec, Just drec, Nothing)]
+    TCData drec ds ->
+      [(HTCData drec d, Just drec, Just stp) | (stp, d) <- zip [0 ..] (NE.toList ds)]
+   where
+    plain x = [(x, Nothing, Nothing)]
 
 readHdDfTest :: FilePath -> IO ()
 readHdDfTest fn = do
@@ -151,35 +157,55 @@ parseHumdrumDf fn str = do
 filterDataTokens :: forall a. (Columnable a) => HDDataFrame (HDTokenContent a) -> HDDataFrame a
 filterDataTokens df =
   df
-    D.|> DT.applyColumn @"token" getData
-    D.|> DT.filterJust @"token"
+    |> DT.apply @"token" getData
+    |> DT.filterJust @"token"
 
 -- Dataframe Utilities for **kern
 -- ==============================
 
 -- | Parses the tokens in a dataframe as kern and adds a "kern" column
+parseKernTokensDf
+  :: HDDataFrame (HDTokenContent Text)
+  -> Either Text (TypedDataFrame ('("kern", KernToken) ': HDSchema Text))
 parseKernTokensDf df =
   df
     |> filterDataTokens
-    |> DT.filterWhere (DT.col @"exclusive" DT..==. DT.lit (Just @Text "kern"))
+    |> DT.filter (TF.col @"exclusive" TF..==. TF.lit (Just @Text "kern"))
     |> getKernTokens
     |> first (Txt.pack . MPsc.errorBundlePretty)
  where
   parseToken :: Text -> Either (MPsc.ParseErrorBundle Text Void) KernToken
   parseToken = MPsc.parse parseBasicNote ""
   getKernTokens df = do
-    notes <- traverse parseToken $ DT.columnAsList @"token" df
-    pure $ DT.insert @"kern" notes df
+    notes <- traverse parseToken $ DT.columnAsVector @"token" df
+    pure $ DT.insertVector @"kern" notes df
+
+type KernFeatureCols =
+  '[ '("pitch", KernPitch)
+   , '("duration", Maybe (Ratio Int))
+   , '("tie", Tied)
+   , '("grace", Maybe GraceMarker)
+   , '("perc", Maybe PercMarker)
+   ]
 
 {- | Adds columns for individual kern note features.
 Requires a "kern" column in the input.
 -}
-addKernColumns df =
-  df
-    |> DT.derive @"pitch" (DT.lift kernTokenPitch $ DT.col @"kern")
-    |> DT.derive @"duration" (DT.lift kernTokenDuration $ DT.col @"kern")
-    |> DT.derive @"tie" (DT.lift kernTokenTie $ DT.col @"kern")
-    |> DT.derive @"grace" (DT.lift kernTokenGrace $ DT.col @"kern")
-    |> DT.derive @"perc" (DT.lift kernTokenPerc $ DT.col @"kern")
+addKernColumns
+  :: TypedDataFrame ('("kern", KernToken) ': HDSchema Text)
+  -> TypedDataFrame (Append ('("kern", KernToken) ': HDSchema Text) KernFeatureCols)
+addKernColumns =
+  DT.deriveMany
+    ( DT.as @"pitch" (TF.lift kernTokenPitch $ TF.col @"kern") >>>
+      DT.as @"duration" (TF.lift kernTokenDuration $ TF.col @"kern") >>>
+      DT.as @"tie" (TF.lift kernTokenTie $ TF.col @"kern") >>>
+      DT.as @"grace" (TF.lift kernTokenGrace $ TF.col @"kern") >>>
+      DT.as @"perc" (TF.lift kernTokenPerc $ TF.col @"kern")
+    )
 
-kernBySpine df = df |> DT.select @["kern", "spine"] |> DT.groupBy @'["spine"] |> DT.aggregate (DT.as @"kern_notes" (DT.collect (DT.col @"kern")))
+kernBySpine
+  :: TypedDataFrame ('("kern", KernToken) ': HDSchema Text)
+  -> TypedDataFrame '[ '("spine", Maybe Int), '("kern_notes", [KernToken])]
+kernBySpine df = df |> DT.select @'["kern", "spine"]
+                    |> DT.groupBy @'["spine"]
+                    |> DT.aggregate (DT.as @"kern_notes" (TF.collect (TF.col @"kern")))
