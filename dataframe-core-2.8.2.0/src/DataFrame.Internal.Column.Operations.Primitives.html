@@ -1,0 +1,374 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE GADTs #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE PatternSynonyms #-}</span><span>
+</span><span id="line-5"></span><span class="hs-pragma">{-# LANGUAGE RankNTypes #-}</span><span>
+</span><span id="line-6"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-7"></span><span class="hs-pragma">{-# LANGUAGE TypeApplications #-}</span><span>
+</span><span id="line-8"></span><span class="hs-pragma">{-# LANGUAGE TypeOperators #-}</span><span>
+</span><span id="line-9"></span><span>
+</span><span id="line-10"></span><span class="annot"><span class="hs-comment">-- | Shared parallel-generation and validity-bitmap helpers for column ops.</span></span><span>
+</span><span id="line-11"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html"><span class="hs-identifier">DataFrame.Internal.Column.Operations.Primitives</span></a></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-12"></span><span>
+</span><span id="line-13"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VB</span></span><span>
+</span><span id="line-14"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-15"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VUM</span></span><span>
+</span><span id="line-16"></span><span>
+</span><span id="line-17"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Type.Equality</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">TestEquality</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Base.html"><span class="hs-identifier">DataFrame.Internal.Column.Base</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.Base.html#Column"><span class="hs-identifier">Column</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.Base.html#BoxedColumn"><span class="hs-identifier">BoxedColumn</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Base.html#Columnable"><span class="hs-identifier">Columnable</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html"><span class="hs-identifier">DataFrame.Internal.Column.Bitmap</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier">Bitmap</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#bitmapHasNulls"><span class="hs-identifier">bitmapHasNulls</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#bitmapTestBit"><span class="hs-identifier">bitmapTestBit</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Conversion.html"><span class="hs-identifier">DataFrame.Internal.Column.Conversion</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.Conversion.html#fromVector"><span class="hs-identifier">fromVector</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html"><span class="hs-identifier">DataFrame.Internal.Control.Concurrent</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-22"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html#parThreshold"><span class="hs-identifier">parThreshold</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-23"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html#parallelChunks_"><span class="hs-identifier">parallelChunks_</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-24"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html#shouldParallelize"><span class="hs-identifier">shouldParallelize</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-25"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-26"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">System.IO.Unsafe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">unsafePerformIO</span></span><span class="hs-special">)</span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Type.Reflection</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-28"></span><span>    </span><span class="annot"><span class="hs-identifier">Typeable</span></span><span class="hs-special">,</span><span>
+</span><span id="line-29"></span><span>    </span><span class="annot"><span class="hs-identifier">eqTypeRep</span></span><span class="hs-special">,</span><span>
+</span><span id="line-30"></span><span>    </span><span class="annot"><span class="hs-identifier">typeRep</span></span><span class="hs-special">,</span><span>
+</span><span id="line-31"></span><span>    </span><span class="hs-keyword">pattern</span><span> </span><span class="annot"><span class="hs-identifier">App</span></span><span class="hs-special">,</span><span>
+</span><span id="line-32"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span class="annot"><span class="hs-operator">(:~:)</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Refl</span></span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-33"></span><span>    </span><span class="hs-keyword">type</span><span> </span><span class="annot"><span class="hs-operator">(:~~:)</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">HRefl</span></span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-34"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-35"></span><span>
+</span><span id="line-36"></span><span class="annot"><span class="hs-comment">-- | Parallel unboxed 'VU.generate', one contiguous chunk per capability.</span></span><span>
+</span><span id="line-37"></span><span id="local-6989586621679261455"><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#parGenerateUnboxed"><span class="hs-identifier hs-type">parGenerateUnboxed</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Unbox</span></span><span> </span><span class="annot"><a href="#local-6989586621679261455"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679261455"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679261455"><span class="hs-identifier hs-type">c</span></a></span></span><span>
+</span><span id="line-38"></span><span id="parGenerateUnboxed"><span class="annot"><span class="annottext">parGenerateUnboxed :: forall c. Unbox c =&gt; Int -&gt; (Int -&gt; c) -&gt; Vector c
+</span><a href="DataFrame.Internal.Column.Operations.Primitives.html#parGenerateUnboxed"><span class="hs-identifier hs-var hs-var">parGenerateUnboxed</span></a></span></span><span> </span><span id="local-6989586621679261566"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261566"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679261567"><span class="annot"><span class="annottext">Int -&gt; c
+</span><a href="#local-6989586621679261567"><span class="hs-identifier hs-var">f</span></a></span></span><span>
+</span><span id="line-39"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Control.Concurrent.html#shouldParallelize"><span class="hs-identifier hs-var">shouldParallelize</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="DataFrame.Internal.Control.Concurrent.html#parThreshold"><span class="hs-identifier hs-var">parThreshold</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261566"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; c) -&gt; Vector c
+forall c. Unbox c =&gt; Int -&gt; (Int -&gt; c) -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261566"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; c
+</span><a href="#local-6989586621679261567"><span class="hs-identifier hs-var">f</span></a></span><span>
+</span><span id="line-40"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IO (Vector c) -&gt; Vector c
+forall a. IO a -&gt; a
+</span><span class="hs-identifier hs-var">unsafePerformIO</span></span><span> </span><span class="annot"><span class="annottext">(IO (Vector c) -&gt; Vector c) -&gt; IO (Vector c) -&gt; Vector c
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-41"></span><span>        </span><span id="local-6989586621679261569"><span class="annot"><a href="#local-6989586621679261569"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; IO (MVector (PrimState IO) c)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.unsafeNew</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261566"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-42"></span><span>        </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html#parallelChunks_"><span class="hs-identifier hs-type">parallelChunks_</span></a></span><span> </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html#parThreshold"><span class="hs-identifier hs-type">parThreshold</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679261566"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#fillGenerate"><span class="hs-identifier hs-type">fillGenerate</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679261569"><span class="hs-identifier hs-type">mv</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679261567"><span class="hs-identifier hs-type">f</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-43"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">VU.unsafeFreeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679261569"><span class="hs-identifier hs-type">mv</span></a></span><span>
+</span><span id="line-44"></span><span class="hs-pragma">{-# NOINLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#parGenerateUnboxed"><span class="hs-pragma hs-type">parGenerateUnboxed</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-45"></span><span>
+</span><span id="line-46"></span><span class="annot"><span class="hs-comment">-- | The chunk body shared by 'parGenerateUnboxed' and its inline variant.</span></span><span>
+</span><span id="line-47"></span><span id="local-6989586621679261470"><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#fillGenerate"><span class="hs-identifier hs-type">fillGenerate</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-48"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Unbox</span></span><span> </span><span class="annot"><a href="#local-6989586621679261470"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.IOVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679261470"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679261470"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IO</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span></span><span>
+</span><span id="line-49"></span><span id="fillGenerate"><span class="annot"><span class="annottext">fillGenerate :: forall c.
+Unbox c =&gt;
+IOVector c -&gt; (Int -&gt; c) -&gt; Int -&gt; Int -&gt; IO ()
+</span><a href="DataFrame.Internal.Column.Operations.Primitives.html#fillGenerate"><span class="hs-identifier hs-var hs-var">fillGenerate</span></a></span></span><span> </span><span id="local-6989586621679261584"><span class="annot"><span class="annottext">IOVector c
+</span><a href="#local-6989586621679261584"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span id="local-6989586621679261585"><span class="annot"><span class="annottext">Int -&gt; c
+</span><a href="#local-6989586621679261585"><span class="hs-identifier hs-var">f</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679261586"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261586"><span class="hs-identifier hs-var">lo</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679261587"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261587"><span class="hs-identifier hs-var">hi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-50"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679261588"><span class="annot"><span class="annottext">go :: Int -&gt; IO ()
+</span><a href="#local-6989586621679261588"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679261589"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261589"><span class="hs-identifier hs-var">i</span></a></span></span><span>
+</span><span id="line-51"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261589"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261587"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">() -&gt; IO ()
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-52"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState IO) c -&gt; Int -&gt; c -&gt; IO ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">IOVector c
+MVector (PrimState IO) c
+</span><a href="#local-6989586621679261584"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261589"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; c
+</span><a href="#local-6989586621679261585"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261589"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">IO () -&gt; IO () -&gt; IO ()
+forall a b. IO a -&gt; IO b -&gt; IO b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; m b -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; IO ()
+</span><a href="#local-6989586621679261588"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261589"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-53"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Int -&gt; IO ()
+</span><a href="#local-6989586621679261588"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261586"><span class="hs-identifier hs-var">lo</span></a></span><span>
+</span><span id="line-54"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#fillGenerate"><span class="hs-pragma hs-type">fillGenerate</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-55"></span><span>
+</span><span id="line-56"></span><span class="annot"><span class="hs-comment">-- | 'parGenerateUnboxed' with an INLINE body for monomorphic wrappers.</span></span><span>
+</span><span id="line-57"></span><span id="local-6989586621679261592"><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#parGenerateUnboxedInline"><span class="hs-identifier hs-type">parGenerateUnboxedInline</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Unbox</span></span><span> </span><span class="annot"><a href="#local-6989586621679261592"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679261592"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679261592"><span class="hs-identifier hs-type">c</span></a></span></span><span>
+</span><span id="line-58"></span><span id="parGenerateUnboxedInline"><span class="annot"><span class="annottext">parGenerateUnboxedInline :: forall c. Unbox c =&gt; Int -&gt; (Int -&gt; c) -&gt; Vector c
+</span><a href="DataFrame.Internal.Column.Operations.Primitives.html#parGenerateUnboxedInline"><span class="hs-identifier hs-var hs-var">parGenerateUnboxedInline</span></a></span></span><span> </span><span id="local-6989586621679261603"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261603"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679261604"><span class="annot"><span class="annottext">Int -&gt; c
+</span><a href="#local-6989586621679261604"><span class="hs-identifier hs-var">f</span></a></span></span><span>
+</span><span id="line-59"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Control.Concurrent.html#shouldParallelize"><span class="hs-identifier hs-var">shouldParallelize</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="DataFrame.Internal.Control.Concurrent.html#parThreshold"><span class="hs-identifier hs-var">parThreshold</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261603"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; c) -&gt; Vector c
+forall c. Unbox c =&gt; Int -&gt; (Int -&gt; c) -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261603"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; c
+</span><a href="#local-6989586621679261604"><span class="hs-identifier hs-var">f</span></a></span><span>
+</span><span id="line-60"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IO (Vector c) -&gt; Vector c
+forall a. IO a -&gt; a
+</span><span class="hs-identifier hs-var">unsafePerformIO</span></span><span> </span><span class="annot"><span class="annottext">(IO (Vector c) -&gt; Vector c) -&gt; IO (Vector c) -&gt; Vector c
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-61"></span><span>        </span><span id="local-6989586621679261605"><span class="annot"><a href="#local-6989586621679261605"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; IO (MVector (PrimState IO) c)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.unsafeNew</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261603"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-62"></span><span>        </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html#parallelChunks_"><span class="hs-identifier hs-type">parallelChunks_</span></a></span><span> </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html#parThreshold"><span class="hs-identifier hs-type">parThreshold</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679261603"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#fillGenerate"><span class="hs-identifier hs-type">fillGenerate</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679261605"><span class="hs-identifier hs-type">mv</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679261604"><span class="hs-identifier hs-type">f</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-63"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">VU.unsafeFreeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679261605"><span class="hs-identifier hs-type">mv</span></a></span><span>
+</span><span id="line-64"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#parGenerateUnboxedInline"><span class="hs-pragma hs-type">parGenerateUnboxedInline</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-65"></span><span>
+</span><span id="line-66"></span><span class="annot"><span class="hs-comment">-- | Run @k@ with the element type known, or 'Nothing' for other types.</span></span><span>
+</span><span id="line-67"></span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#withKnownElem"><span class="hs-identifier hs-type">withKnownElem</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-68"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679261484"><span class="annot"><a href="#local-6989586621679261484"><span class="hs-identifier hs-type">a</span></a></span></span><span> </span><span id="local-6989586621679261487"><span class="annot"><a href="#local-6989586621679261487"><span class="hs-identifier hs-type">r</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Typeable</span></span><span> </span><span class="annot"><a href="#local-6989586621679261484"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="hs-special">(</span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679261485"><span class="annot"><a href="#local-6989586621679261485"><span class="hs-identifier hs-type">x</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Unbox</span></span><span> </span><span class="annot"><a href="#local-6989586621679261485"><span class="hs-identifier hs-type">x</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679261484"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">:~:</span></span><span> </span><span class="annot"><a href="#local-6989586621679261485"><span class="hs-identifier hs-type">x</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679261487"><span class="hs-identifier hs-type">r</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="#local-6989586621679261487"><span class="hs-identifier hs-type">r</span></a></span><span>
+</span><span id="line-69"></span><span id="withKnownElem"><span class="annot"><span class="annottext">withKnownElem :: forall a r.
+Typeable a =&gt;
+(forall x. Unbox x =&gt; (a :~: x) -&gt; r) -&gt; Maybe r
+</span><a href="DataFrame.Internal.Column.Operations.Primitives.html#withKnownElem"><span class="hs-identifier hs-var hs-var">withKnownElem</span></a></span></span><span> </span><span id="local-6989586621679261618"><span class="annot"><span class="annottext">forall x. Unbox x =&gt; (a :~: x) -&gt; r
+</span><a href="#local-6989586621679261618"><span class="hs-identifier hs-var">k</span></a></span></span><span>
+</span><span id="line-70"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="annot"><span class="annottext">a :~: Double
+</span><span class="hs-identifier hs-var">Refl</span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">TypeRep a -&gt; TypeRep Double -&gt; Maybe (a :~: Double)
+forall a b. TypeRep a -&gt; TypeRep b -&gt; Maybe (a :~: b)
+forall {k} (f :: k -&gt; *) (a :: k) (b :: k).
+TestEquality f =&gt;
+f a -&gt; f b -&gt; Maybe (a :~: b)
+</span><span class="hs-identifier hs-var">testEquality</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679261484"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-71"></span><span>        </span><span class="annot"><span class="annottext">r -&gt; Maybe r
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall x. Unbox x =&gt; (a :~: x) -&gt; r
+</span><a href="#local-6989586621679261618"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="annot"><span class="annottext">a :~: a
+a :~: Double
+forall {k} (a :: k). a :~: a
+</span><span class="hs-identifier hs-var">Refl</span></span><span class="hs-special">)</span><span>
+</span><span id="line-72"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="annot"><span class="annottext">a :~: Int
+</span><span class="hs-identifier hs-var">Refl</span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">TypeRep a -&gt; TypeRep Int -&gt; Maybe (a :~: Int)
+forall a b. TypeRep a -&gt; TypeRep b -&gt; Maybe (a :~: b)
+forall {k} (f :: k -&gt; *) (a :: k) (b :: k).
+TestEquality f =&gt;
+f a -&gt; f b -&gt; Maybe (a :~: b)
+</span><span class="hs-identifier hs-var">testEquality</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679261484"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">r -&gt; Maybe r
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall x. Unbox x =&gt; (a :~: x) -&gt; r
+</span><a href="#local-6989586621679261618"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="annot"><span class="annottext">a :~: a
+a :~: Int
+forall {k} (a :: k). a :~: a
+</span><span class="hs-identifier hs-var">Refl</span></span><span class="hs-special">)</span><span>
+</span><span id="line-73"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="annot"><span class="annottext">a :~: Bool
+</span><span class="hs-identifier hs-var">Refl</span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">TypeRep a -&gt; TypeRep Bool -&gt; Maybe (a :~: Bool)
+forall a b. TypeRep a -&gt; TypeRep b -&gt; Maybe (a :~: b)
+forall {k} (f :: k -&gt; *) (a :: k) (b :: k).
+TestEquality f =&gt;
+f a -&gt; f b -&gt; Maybe (a :~: b)
+</span><span class="hs-identifier hs-var">testEquality</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679261484"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">r -&gt; Maybe r
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall x. Unbox x =&gt; (a :~: x) -&gt; r
+</span><a href="#local-6989586621679261618"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span> </span><span class="annot"><span class="annottext">a :~: a
+a :~: Bool
+forall {k} (a :: k). a :~: a
+</span><span class="hs-identifier hs-var">Refl</span></span><span class="hs-special">)</span><span>
+</span><span id="line-74"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe r
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-75"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#withKnownElem"><span class="hs-pragma hs-type">withKnownElem</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-76"></span><span>
+</span><span id="line-77"></span><span class="annot"><span class="hs-comment">-- | The bitmap, if it marks any of the first @n@ rows null.</span></span><span>
+</span><span id="line-78"></span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#nullsIn"><span class="hs-identifier hs-type">nullsIn</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span>
+</span><span id="line-79"></span><span id="nullsIn"><span class="annot"><span class="annottext">nullsIn :: Int -&gt; Maybe Bitmap -&gt; Maybe Bitmap
+</span><a href="DataFrame.Internal.Column.Operations.Primitives.html#nullsIn"><span class="hs-identifier hs-var hs-var">nullsIn</span></a></span></span><span> </span><span id="local-6989586621679261633"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261633"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679261634"><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679261634"><span class="hs-identifier hs-var">bm</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Bitmap -&gt; Bool
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapHasNulls"><span class="hs-identifier hs-var">bitmapHasNulls</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261633"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679261634"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Maybe Bitmap
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679261634"><span class="hs-identifier hs-var">bm</span></a></span><span>
+</span><span id="line-80"></span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#nullsIn"><span class="hs-identifier hs-var">nullsIn</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-81"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#nullsIn"><span class="hs-pragma hs-type">nullsIn</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-82"></span><span>
+</span><span id="line-83"></span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#validAt"><span class="hs-identifier hs-type">validAt</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-84"></span><span id="validAt"><span class="annot"><span class="annottext">validAt :: Maybe Bitmap -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Column.Operations.Primitives.html#validAt"><span class="hs-identifier hs-var hs-var">validAt</span></a></span></span><span> </span><span id="local-6989586621679261636"><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679261636"><span class="hs-identifier hs-var">bm</span></a></span></span><span> </span><span id="local-6989586621679261637"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261637"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; (Bitmap -&gt; Bool) -&gt; Maybe Bitmap -&gt; Bool
+forall b a. b -&gt; (a -&gt; b) -&gt; Maybe a -&gt; b
+</span><span class="hs-identifier hs-var">maybe</span></span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapTestBit"><span class="hs-operator hs-var">`bitmapTestBit`</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261637"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679261636"><span class="hs-identifier hs-var">bm</span></a></span><span>
+</span><span id="line-85"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#validAt"><span class="hs-pragma hs-type">validAt</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-86"></span><span>
+</span><span id="line-87"></span><span class="annot"><span class="hs-comment">-- | @g i@ for the valid rows only; null rows hold zero.</span></span><span>
+</span><span id="line-88"></span><span id="local-6989586621679261504"><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#generateValidUnboxed"><span class="hs-identifier hs-type">generateValidUnboxed</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-89"></span><span>    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VU.Unbox</span></span><span> </span><span class="annot"><a href="#local-6989586621679261504"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679261504"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679261504"><span class="hs-identifier hs-type">c</span></a></span></span><span>
+</span><span id="line-90"></span><span id="generateValidUnboxed"><span class="annot"><span class="annottext">generateValidUnboxed :: forall c. Unbox c =&gt; Bitmap -&gt; Int -&gt; (Int -&gt; c) -&gt; Vector c
+</span><a href="DataFrame.Internal.Column.Operations.Primitives.html#generateValidUnboxed"><span class="hs-identifier hs-var hs-var">generateValidUnboxed</span></a></span></span><span> </span><span id="local-6989586621679261657"><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679261657"><span class="hs-identifier hs-var">bm</span></a></span></span><span> </span><span id="local-6989586621679261658"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261658"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679261659"><span class="annot"><span class="annottext">Int -&gt; c
+</span><a href="#local-6989586621679261659"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IO (Vector c) -&gt; Vector c
+forall a. IO a -&gt; a
+</span><span class="hs-identifier hs-var">unsafePerformIO</span></span><span> </span><span class="annot"><span class="annottext">(IO (Vector c) -&gt; Vector c) -&gt; IO (Vector c) -&gt; Vector c
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-91"></span><span>    </span><span id="local-6989586621679261660"><span class="annot"><a href="#local-6989586621679261660"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; IO (MVector (PrimState IO) c)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.new</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261658"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-92"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679261662"><span class="annot"><a href="#local-6989586621679261662"><span class="hs-identifier hs-var hs-var">fill</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679261663"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261663"><span class="hs-identifier hs-var">lo</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679261664"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261664"><span class="hs-identifier hs-var">hi</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-93"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679261665"><span class="annot"><span class="annottext">go :: Int -&gt; IO ()
+</span><a href="#local-6989586621679261665"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679261666"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261666"><span class="hs-identifier hs-var">i</span></a></span></span><span>
+</span><span id="line-94"></span><span>                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261666"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261664"><span class="hs-identifier hs-var">hi</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">() -&gt; IO ()
+forall a. a -&gt; IO a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-95"></span><span>                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapTestBit"><span class="hs-identifier hs-var">bitmapTestBit</span></a></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679261657"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261666"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState IO) c -&gt; Int -&gt; c -&gt; IO ()
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; a -&gt; m ()
+</span><span class="hs-identifier hs-var">VUM.unsafeWrite</span></span><span> </span><span class="annot"><span class="annottext">MVector RealWorld c
+MVector (PrimState IO) c
+</span><a href="#local-6989586621679261660"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261666"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; c
+</span><a href="#local-6989586621679261659"><span class="hs-identifier hs-var">g</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261666"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">IO () -&gt; IO () -&gt; IO ()
+forall a b. IO a -&gt; IO b -&gt; IO b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; m b -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; IO ()
+</span><a href="#local-6989586621679261665"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261666"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-96"></span><span>                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; IO ()
+</span><a href="#local-6989586621679261665"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261666"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-97"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Int -&gt; IO ()
+</span><a href="#local-6989586621679261665"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261663"><span class="hs-identifier hs-var">lo</span></a></span><span>
+</span><span id="line-98"></span><span>    </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html#shouldParallelize"><span class="hs-identifier hs-type">shouldParallelize</span></a></span><span> </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html#parThreshold"><span class="hs-identifier hs-type">parThreshold</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679261658"><span class="hs-identifier hs-type">n</span></a></span><span>
+</span><span id="line-99"></span><span>        </span><span class="hs-keyword">then</span><span> </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html#parallelChunks_"><span class="hs-identifier hs-type">parallelChunks_</span></a></span><span> </span><span class="annot"><a href="DataFrame.Internal.Control.Concurrent.html#parThreshold"><span class="hs-identifier hs-type">parThreshold</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679261658"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679261662"><span class="hs-identifier hs-type">fill</span></a></span><span>
+</span><span id="line-100"></span><span>        </span><span class="hs-keyword">else</span><span> </span><span class="annot"><a href="#local-6989586621679261662"><span class="hs-identifier hs-type">fill</span></a></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><a href="#local-6989586621679261658"><span class="hs-identifier hs-type">n</span></a></span><span>
+</span><span id="line-101"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.unsafeFreeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679261660"><span class="hs-identifier hs-type">mv</span></a></span><span>
+</span><span id="line-102"></span><span class="hs-pragma">{-# NOINLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#generateValidUnboxed"><span class="hs-pragma hs-type">generateValidUnboxed</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-103"></span><span>
+</span><span id="line-104"></span><span class="annot"><span class="hs-comment">-- | A boxed column of @g i@ for the valid rows only; null rows stay null.</span></span><span>
+</span><span id="line-105"></span><span class="annot"><a href="DataFrame.Internal.Column.Operations.Primitives.html#generateValidBoxed"><span class="hs-identifier hs-type">generateValidBoxed</span></a></span><span> </span><span class="hs-glyph">::</span><span>
+</span><span id="line-106"></span><span>    </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679261506"><span class="annot"><a href="#local-6989586621679261506"><span class="hs-identifier hs-type">c</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.Base.html#Columnable"><span class="hs-identifier hs-type">Columnable</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679261506"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679261506"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Base.html#Column"><span class="hs-identifier hs-type">Column</span></a></span><span>
+</span><span id="line-107"></span><span id="generateValidBoxed"><span class="annot"><span class="annottext">generateValidBoxed :: forall c. Columnable c =&gt; Bitmap -&gt; Int -&gt; (Int -&gt; c) -&gt; Column
+</span><a href="DataFrame.Internal.Column.Operations.Primitives.html#generateValidBoxed"><span class="hs-identifier hs-var hs-var">generateValidBoxed</span></a></span></span><span> </span><span id="local-6989586621679261674"><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679261674"><span class="hs-identifier hs-var">bm</span></a></span></span><span> </span><span id="local-6989586621679261675"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261675"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679261676"><span class="annot"><span class="annottext">Int -&gt; c
+</span><a href="#local-6989586621679261676"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679261506"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-108"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">App</span></span><span> </span><span id="local-6989586621679261682"><span class="annot"><span class="annottext">TypeRep a
+</span><a href="#local-6989586621679261682"><span class="hs-identifier hs-var">tMaybe</span></a></span></span><span> </span><span class="annot"><span class="annottext">TypeRep b
+</span><span class="hs-identifier">_</span></span><span>
+</span><span id="line-109"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="annot"><span class="annottext">a :~~: Maybe
+</span><span class="hs-identifier hs-var">HRefl</span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">TypeRep a -&gt; TypeRep Maybe -&gt; Maybe (a :~~: Maybe)
+forall k1 k2 (a :: k1) (b :: k2).
+TypeRep a -&gt; TypeRep b -&gt; Maybe (a :~~: b)
+</span><span class="hs-identifier hs-var">eqTypeRep</span></span><span> </span><span class="annot"><span class="annottext">TypeRep a
+</span><a href="#local-6989586621679261682"><span class="hs-identifier hs-var">tMaybe</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall {k} (a :: k). Typeable a =&gt; TypeRep a
+forall (a :: * -&gt; *). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-110"></span><span>            </span><span class="annot"><span class="annottext">forall a.
+(Columnable a, ColumnifyRep (KindOf a) a) =&gt;
+Vector a -&gt; Column
+</span><a href="DataFrame.Internal.Column.Conversion.html#fromVector"><span class="hs-identifier hs-var">fromVector</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679261506"><span class="hs-identifier hs-type">c</span></a></span><span>
+</span><span id="line-111"></span><span>                </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; c) -&gt; Vector c
+forall a. Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VB.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261675"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679261694"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261694"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapTestBit"><span class="hs-identifier hs-var">bitmapTestBit</span></a></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679261674"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261694"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Int -&gt; c
+</span><a href="#local-6989586621679261676"><span class="hs-identifier hs-var">g</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261694"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">c
+Maybe b
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-112"></span><span>    </span><span class="annot"><span class="annottext">TypeRep c
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-113"></span><span>        </span><span class="annot"><span class="annottext">Maybe Bitmap -&gt; Vector c -&gt; Column
+forall a. Columnable a =&gt; Maybe Bitmap -&gt; Vector a -&gt; Column
+</span><a href="DataFrame.Internal.Column.Base.html#BoxedColumn"><span class="hs-identifier hs-var">BoxedColumn</span></a></span><span>
+</span><span id="line-114"></span><span>            </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bitmap -&gt; Maybe Bitmap
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679261674"><span class="hs-identifier hs-var">bm</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-115"></span><span>            </span><span class="hs-special">(</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; c) -&gt; Vector c
+forall a. Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VB.generate</span></span><span>
+</span><span id="line-116"></span><span>                </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261675"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-117"></span><span>                </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679261695"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261695"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapTestBit"><span class="hs-identifier hs-var">bitmapTestBit</span></a></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679261674"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261695"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Int -&gt; c
+</span><a href="#local-6989586621679261676"><span class="hs-identifier hs-var">g</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679261695"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; c
+forall a. [Char] -&gt; a
+</span><span class="hs-identifier hs-var">errorWithoutStackTrace</span></span><span> </span><span class="annot"><span class="annottext">[Char]
+</span><span class="hs-string">&quot;null slot&quot;</span></span><span class="hs-special">)</span><span>
+</span><span id="line-118"></span><span>            </span><span class="hs-special">)</span><span>
+</span><span id="line-119"></span></pre></body></html>

@@ -1,0 +1,747 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE AllowAmbiguousTypes #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE ExplicitNamespaces #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE GADTs #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE LambdaCase #-}</span><span>
+</span><span id="line-5"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-6"></span><span class="hs-pragma">{-# LANGUAGE TypeApplications #-}</span><span>
+</span><span id="line-7"></span><span>
+</span><span id="line-8"></span><span class="annot"><span class="hs-comment">-- | The aggregation fast-path planner: recognises supported aggregate shapes.</span></span><span>
+</span><span id="line-9"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html"><span class="hs-identifier">DataFrame.Internal.Aggregation.Plan</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#AggPlan"><span class="hs-identifier">AggPlan</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#planAgg"><span class="hs-identifier">planAgg</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#MomentPlan"><span class="hs-identifier">MomentPlan</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#planMoments"><span class="hs-identifier">planMoments</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-15"></span><span>
+</span><span id="line-16"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Map.Strict</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">M</span></span><span>
+</span><span id="line-17"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Text</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">T</span></span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Type.Equality</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">TestEquality</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="hs-keyword">type</span><span> </span><span class="annot"><span class="hs-operator">(:~:)</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Refl</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-20"></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Kernel.Distinct.html"><span class="hs-identifier">DataFrame.Internal.Aggregation.Kernel.Distinct</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Aggregation.Kernel.Distinct.html#distinctSupported"><span class="hs-identifier">distinctSupported</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-22"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Reduction.html"><span class="hs-identifier">DataFrame.Internal.Aggregation.Reduction</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Aggregation.Reduction.html#Reduction"><span class="hs-identifier">Reduction</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Base.html"><span class="hs-identifier">DataFrame.Internal.Column.Base</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.Base.html#Column"><span class="hs-identifier">Column</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.DataFrame.html"><span class="hs-identifier">DataFrame.Internal.DataFrame</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-25"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.DataFrame.html#DataFrame"><span class="hs-identifier">DataFrame</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.DataFrame.html#derivingExpressions"><span class="hs-identifier">derivingExpressions</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-26"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.DataFrame.html#GroupedDataFrame"><span class="hs-identifier">GroupedDataFrame</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-27"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.DataFrame.html#getColumn"><span class="hs-identifier">getColumn</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-28"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-29"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.html"><span class="hs-identifier">DataFrame.Internal.Expression</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-30"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#AggId"><span class="hs-identifier">AggId</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-31"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.html#AggStrategy"><span class="hs-identifier">AggStrategy</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-32"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#BinOpId"><span class="hs-identifier">BinOpId</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-33"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.html#BinaryOp"><span class="hs-identifier">BinaryOp</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#binaryId"><span class="hs-identifier">binaryId</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-34"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.html#Expr"><span class="hs-identifier">Expr</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-35"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#OpRef"><span class="hs-identifier">OpRef</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-36"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier">SomeExpr</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-37"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#UnOpId"><span class="hs-identifier">UnOpId</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-38"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.html#UnaryOp"><span class="hs-identifier">UnaryOp</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#unaryId"><span class="hs-identifier">unaryId</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-39"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-40"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Type.Reflection</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Typeable</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">typeRep</span></span><span class="hs-special">)</span><span>
+</span><span id="line-41"></span><span>
+</span><span id="line-42"></span><span class="annot"><span class="hs-comment">-- | The plan 'planAgg' produces for a recognised output expression.</span></span><span>
+</span><span id="line-43"></span><span class="hs-keyword">data</span><span> </span><span id="AggPlan"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#AggPlan"><span class="hs-identifier hs-var">AggPlan</span></a></span></span><span>
+</span><span id="line-44"></span><span>    </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-comment">-- | A single scatter reduction over one named column.</span></span><span>
+</span><span id="line-45"></span><span>      </span><span id="PlanScatter"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#PlanScatter"><span class="hs-identifier hs-var">PlanScatter</span></a></span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Reduction.html#Reduction"><span class="hs-identifier hs-type">Reduction</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-46"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-comment">-- | @max a - min b@ (Q7): two scatters then a vectorized combine.</span></span><span>
+</span><span id="line-47"></span><span>      </span><span id="PlanMaxMinusMin"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#PlanMaxMinusMin"><span class="hs-identifier hs-var">PlanMaxMinusMin</span></a></span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-48"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-comment">-- | Holistic median over one named column.</span></span><span>
+</span><span id="line-49"></span><span>      </span><span id="PlanMedian"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#PlanMedian"><span class="hs-identifier hs-var">PlanMedian</span></a></span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-50"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-comment">-- | Exact distinct count over one named column.</span></span><span>
+</span><span id="line-51"></span><span>      </span><span id="PlanCountDistinct"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#PlanCountDistinct"><span class="hs-identifier hs-var">PlanCountDistinct</span></a></span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-52"></span><span>
+</span><span id="line-53"></span><span class="annot"><span class="hs-comment">-- | Plan a named output expression, or 'Nothing' if the shape is unsupported.</span></span><span>
+</span><span id="line-54"></span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#planAgg"><span class="hs-identifier hs-type">planAgg</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Internal.DataFrame.html#GroupedDataFrame"><span class="hs-identifier hs-type">GroupedDataFrame</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-type">SomeExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#AggPlan"><span class="hs-identifier hs-type">AggPlan</span></a></span><span>
+</span><span id="line-55"></span><span id="planAgg"><span class="annot"><span class="annottext">planAgg :: GroupedDataFrame -&gt; SomeExpr -&gt; Maybe AggPlan
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#planAgg"><span class="hs-identifier hs-var hs-var">planAgg</span></a></span></span><span> </span><span id="local-6989586621679285630"><span class="annot"><span class="annottext">GroupedDataFrame
+</span><a href="#local-6989586621679285630"><span class="hs-identifier hs-var">gdf</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-type">SomeExpr</span></a></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679285645"><span id="local-6989586621679285646"><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679285646"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.html#Expr"><span class="hs-identifier hs-type">Expr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285645"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679285646"><span class="hs-identifier hs-var">expr</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-56"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.html#Agg"><span class="hs-identifier hs-type">Agg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#FoldAgg"><span class="hs-identifier hs-type">FoldAgg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#Builtin"><span class="hs-identifier hs-type">Builtin</span></a></span><span> </span><span id="local-6989586621679285652"><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285652"><span class="hs-identifier hs-var">tag</span></a></span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe a
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; b -&gt; a
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#Col"><span class="hs-identifier hs-type">Col</span></a></span><span> </span><span id="local-6989586621679285655"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285655"><span class="hs-identifier hs-var">name</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">AggId -&gt; Text -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285656"><span class="hs-identifier hs-var">foldPlan</span></a></span><span> </span><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285652"><span class="hs-identifier hs-var">tag</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285655"><span class="hs-identifier hs-var">name</span></a></span><span>
+</span><span id="line-57"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.html#Agg"><span class="hs-identifier hs-type">Agg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#MergeAgg"><span class="hs-identifier hs-type">MergeAgg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#Builtin"><span class="hs-identifier hs-type">Builtin</span></a></span><span> </span><span id="local-6989586621679285661"><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285661"><span class="hs-identifier hs-var">tag</span></a></span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">acc
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">acc -&gt; b -&gt; acc
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">acc -&gt; acc -&gt; acc
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">acc -&gt; a
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#Col"><span class="hs-identifier hs-type">Col</span></a></span><span> </span><span id="local-6989586621679285663"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285663"><span class="hs-identifier hs-var">name</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">AggId -&gt; Text -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285664"><span class="hs-identifier hs-var">mergePlan</span></a></span><span> </span><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285661"><span class="hs-identifier hs-var">tag</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285663"><span class="hs-identifier hs-var">name</span></a></span><span>
+</span><span id="line-58"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.html#Agg"><span class="hs-identifier hs-type">Agg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#CollectAgg"><span class="hs-identifier hs-type">CollectAgg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#Builtin"><span class="hs-identifier hs-type">Builtin</span></a></span><span> </span><span id="local-6989586621679285670"><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285670"><span class="hs-identifier hs-var">tag</span></a></span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">v b -&gt; a
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#Col"><span class="hs-identifier hs-type">Col</span></a></span><span> </span><span id="local-6989586621679285672"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285672"><span class="hs-identifier hs-var">name</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">AggId -&gt; Text -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285673"><span class="hs-identifier hs-var">collectPlan</span></a></span><span> </span><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285670"><span class="hs-identifier hs-var">tag</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285672"><span class="hs-identifier hs-var">name</span></a></span><span>
+</span><span id="line-59"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.html#Binary"><span class="hs-identifier hs-type">Binary</span></a></span><span>
+</span><span id="line-60"></span><span>        </span><span id="local-6989586621679285679"><span class="annot"><span class="annottext">op c b a
+</span><a href="#local-6989586621679285679"><span class="hs-identifier hs-var">op</span></a></span></span><span>
+</span><span id="line-61"></span><span>        </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#Agg"><span class="hs-identifier hs-type">Agg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#FoldAgg"><span class="hs-identifier hs-type">FoldAgg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#Builtin"><span class="hs-identifier hs-type">Builtin</span></a></span><span> </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#AMaximum"><span class="hs-identifier hs-var">AMaximum</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe c
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="annot"><span class="annottext">c -&gt; b -&gt; c
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#Col"><span class="hs-identifier hs-type">Col</span></a></span><span> </span><span id="local-6989586621679285684"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285684"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-62"></span><span>        </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#Agg"><span class="hs-identifier hs-type">Agg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#FoldAgg"><span class="hs-identifier hs-type">FoldAgg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#Builtin"><span class="hs-identifier hs-type">Builtin</span></a></span><span> </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#AMinimum"><span class="hs-identifier hs-var">AMinimum</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe b
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="annot"><span class="annottext">b -&gt; b -&gt; b
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#Col"><span class="hs-identifier hs-type">Col</span></a></span><span> </span><span id="local-6989586621679285690"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285690"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-63"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#Builtin"><span class="hs-identifier hs-type">Builtin</span></a></span><span> </span><span class="annot"><span class="annottext">BinOpId
+</span><a href="DataFrame.Internal.Expression.OpId.html#BSub"><span class="hs-identifier hs-var">BSub</span></a></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">op c b a -&gt; OpRef BinOpId
+forall a b c. op a b c -&gt; OpRef BinOpId
+forall (op :: * -&gt; * -&gt; * -&gt; *) a b c.
+BinaryOp op =&gt;
+op a b c -&gt; OpRef BinOpId
+</span><a href="DataFrame.Internal.Expression.html#binaryId"><span class="hs-identifier hs-var">binaryId</span></a></span><span> </span><span class="annot"><span class="annottext">op c b a
+</span><a href="#local-6989586621679285679"><span class="hs-identifier hs-var">op</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; AggPlan -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285692"><span class="hs-identifier hs-var">requireBoth</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285684"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285690"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; AggPlan
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#PlanMaxMinusMin"><span class="hs-identifier hs-var">PlanMaxMinusMin</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285684"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285690"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-64"></span><span>    </span><span class="annot"><span class="annottext">Expr a
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe AggPlan
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-65"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-66"></span><span>    </span><span id="local-6989586621679285656"><span class="annot"><span class="annottext">foldPlan :: AggId -&gt; Text -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285656"><span class="hs-identifier hs-var hs-var">foldPlan</span></a></span></span><span> </span><span id="local-6989586621679285693"><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285693"><span class="hs-identifier hs-var">tag</span></a></span></span><span> </span><span id="local-6989586621679285694"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285694"><span class="hs-identifier hs-var">name</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285693"><span class="hs-identifier hs-var">tag</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-67"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#ASum"><span class="hs-identifier hs-var">ASum</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text -&gt; AggPlan -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285696"><span class="hs-identifier hs-var">require</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285694"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Reduction -&gt; Text -&gt; AggPlan
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#PlanScatter"><span class="hs-identifier hs-var">PlanScatter</span></a></span><span> </span><span class="annot"><span class="annottext">Reduction
+</span><a href="DataFrame.Internal.Aggregation.Reduction.html#RSum"><span class="hs-identifier hs-var">RSum</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285694"><span class="hs-identifier hs-var">name</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-68"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#AMinimum"><span class="hs-identifier hs-var">AMinimum</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text -&gt; AggPlan -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285696"><span class="hs-identifier hs-var">require</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285694"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Reduction -&gt; Text -&gt; AggPlan
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#PlanScatter"><span class="hs-identifier hs-var">PlanScatter</span></a></span><span> </span><span class="annot"><span class="annottext">Reduction
+</span><a href="DataFrame.Internal.Aggregation.Reduction.html#RMin"><span class="hs-identifier hs-var">RMin</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285694"><span class="hs-identifier hs-var">name</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-69"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#AMaximum"><span class="hs-identifier hs-var">AMaximum</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text -&gt; AggPlan -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285696"><span class="hs-identifier hs-var">require</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285694"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Reduction -&gt; Text -&gt; AggPlan
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#PlanScatter"><span class="hs-identifier hs-var">PlanScatter</span></a></span><span> </span><span class="annot"><span class="annottext">Reduction
+</span><a href="DataFrame.Internal.Aggregation.Reduction.html#RMax"><span class="hs-identifier hs-var">RMax</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285694"><span class="hs-identifier hs-var">name</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-70"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe AggPlan
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-71"></span><span>    </span><span id="local-6989586621679285664"><span class="annot"><span class="annottext">mergePlan :: AggId -&gt; Text -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285664"><span class="hs-identifier hs-var hs-var">mergePlan</span></a></span></span><span> </span><span id="local-6989586621679285700"><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285700"><span class="hs-identifier hs-var">tag</span></a></span></span><span> </span><span id="local-6989586621679285701"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285701"><span class="hs-identifier hs-var">name</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285700"><span class="hs-identifier hs-var">tag</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-72"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#AMean"><span class="hs-identifier hs-var">AMean</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall t. Typeable t =&gt; Maybe ()
+</span><a href="#local-6989586621679285703"><span class="hs-identifier hs-var">outputType</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span> </span><span class="annot"><span class="annottext">Maybe () -&gt; Maybe AggPlan -&gt; Maybe AggPlan
+forall a b. Maybe a -&gt; Maybe b -&gt; Maybe b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; m b -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; AggPlan -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285696"><span class="hs-identifier hs-var">require</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285701"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Reduction -&gt; Text -&gt; AggPlan
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#PlanScatter"><span class="hs-identifier hs-var">PlanScatter</span></a></span><span> </span><span class="annot"><span class="annottext">Reduction
+</span><a href="DataFrame.Internal.Aggregation.Reduction.html#RMean"><span class="hs-identifier hs-var">RMean</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285701"><span class="hs-identifier hs-var">name</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-73"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#ACount"><span class="hs-identifier hs-var">ACount</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">forall t. Typeable t =&gt; Maybe ()
+</span><a href="#local-6989586621679285703"><span class="hs-identifier hs-var">outputType</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="annot"><span class="annottext">Maybe () -&gt; Maybe AggPlan -&gt; Maybe AggPlan
+forall a b. Maybe a -&gt; Maybe b -&gt; Maybe b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; m b -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; AggPlan -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285696"><span class="hs-identifier hs-var">require</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285701"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Reduction -&gt; Text -&gt; AggPlan
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#PlanScatter"><span class="hs-identifier hs-var">PlanScatter</span></a></span><span> </span><span class="annot"><span class="annottext">Reduction
+</span><a href="DataFrame.Internal.Aggregation.Reduction.html#RCount"><span class="hs-identifier hs-var">RCount</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285701"><span class="hs-identifier hs-var">name</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-74"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#ACountDistinct"><span class="hs-identifier hs-var">ACountDistinct</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-75"></span><span>            </span><span class="annot"><span class="annottext">forall t. Typeable t =&gt; Maybe ()
+</span><a href="#local-6989586621679285703"><span class="hs-identifier hs-var">outputType</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-76"></span><span>            </span><span id="local-6989586621679285708"><span class="annot"><a href="#local-6989586621679285708"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Text -&gt; DataFrame -&gt; Maybe Column
+</span><a href="DataFrame.Internal.DataFrame.html#getColumn"><span class="hs-identifier hs-var">getColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285701"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">GroupedDataFrame -&gt; DataFrame
+</span><a href="DataFrame.Internal.DataFrame.html#fullDataframe"><span class="hs-identifier hs-var">fullDataframe</span></a></span><span> </span><span class="annot"><span class="annottext">GroupedDataFrame
+</span><a href="#local-6989586621679285630"><span class="hs-identifier hs-var">gdf</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-77"></span><span>            </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Kernel.Distinct.html#distinctSupported"><span class="hs-identifier hs-type">distinctSupported</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285708"><span class="hs-identifier hs-type">c</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#PlanCountDistinct"><span class="hs-identifier hs-type">PlanCountDistinct</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285701"><span class="hs-identifier hs-type">name</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Nothing</span></span><span>
+</span><span id="line-78"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe AggPlan
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-79"></span><span>    </span><span class="annot"><a href="#local-6989586621679285703"><span class="hs-identifier hs-type">outputType</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679285515"><span class="annot"><a href="#local-6989586621679285515"><span class="hs-identifier hs-type">t</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Typeable</span></span><span> </span><span class="annot"><a href="#local-6989586621679285515"><span class="hs-identifier hs-type">t</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-80"></span><span>    </span><span id="local-6989586621679285703"><span class="annot"><span class="annottext">outputType :: forall t. Typeable t =&gt; Maybe ()
+</span><a href="#local-6989586621679285703"><span class="hs-identifier hs-var hs-var">outputType</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">TypeRep a -&gt; TypeRep t -&gt; Maybe (a :~: t)
+forall a b. TypeRep a -&gt; TypeRep b -&gt; Maybe (a :~: b)
+forall {k} (f :: k -&gt; *) (a :: k) (b :: k).
+TestEquality f =&gt;
+f a -&gt; f b -&gt; Maybe (a :~: b)
+</span><span class="hs-identifier hs-var">testEquality</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679285645"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679285515"><span class="hs-identifier hs-type">t</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-81"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="annot"><span class="annottext">a :~: t
+</span><span class="hs-identifier hs-var">Refl</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">() -&gt; Maybe ()
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-82"></span><span>        </span><span class="annot"><span class="annottext">Maybe (a :~: t)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe ()
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-83"></span><span>    </span><span id="local-6989586621679285673"><span class="annot"><span class="annottext">collectPlan :: AggId -&gt; Text -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285673"><span class="hs-identifier hs-var hs-var">collectPlan</span></a></span></span><span> </span><span id="local-6989586621679285717"><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285717"><span class="hs-identifier hs-var">tag</span></a></span></span><span> </span><span id="local-6989586621679285718"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285718"><span class="hs-identifier hs-var">name</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">AggId
+</span><a href="#local-6989586621679285717"><span class="hs-identifier hs-var">tag</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-84"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#AStddev"><span class="hs-identifier hs-var">AStddev</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text -&gt; AggPlan -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285696"><span class="hs-identifier hs-var">require</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285718"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Reduction -&gt; Text -&gt; AggPlan
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#PlanScatter"><span class="hs-identifier hs-var">PlanScatter</span></a></span><span> </span><span class="annot"><span class="annottext">Reduction
+</span><a href="DataFrame.Internal.Aggregation.Reduction.html#RStd"><span class="hs-identifier hs-var">RStd</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285718"><span class="hs-identifier hs-var">name</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-85"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#AVariance"><span class="hs-identifier hs-var">AVariance</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text -&gt; AggPlan -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285696"><span class="hs-identifier hs-var">require</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285718"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Reduction -&gt; Text -&gt; AggPlan
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#PlanScatter"><span class="hs-identifier hs-var">PlanScatter</span></a></span><span> </span><span class="annot"><span class="annottext">Reduction
+</span><a href="DataFrame.Internal.Aggregation.Reduction.html#RVar"><span class="hs-identifier hs-var">RVar</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285718"><span class="hs-identifier hs-var">name</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-86"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#AMedian"><span class="hs-identifier hs-var">AMedian</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Text -&gt; AggPlan -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285696"><span class="hs-identifier hs-var">require</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285718"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text -&gt; AggPlan
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#PlanMedian"><span class="hs-identifier hs-var">PlanMedian</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285718"><span class="hs-identifier hs-var">name</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-87"></span><span>        </span><span class="annot"><span class="annottext">AggId
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe AggPlan
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-88"></span><span>    </span><span id="local-6989586621679285696"><span class="annot"><span class="annottext">require :: Text -&gt; AggPlan -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285696"><span class="hs-identifier hs-var hs-var">require</span></a></span></span><span> </span><span id="local-6989586621679285724"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285724"><span class="hs-identifier hs-var">name</span></a></span></span><span> </span><span id="local-6989586621679285725"><span class="annot"><span class="annottext">AggPlan
+</span><a href="#local-6989586621679285725"><span class="hs-identifier hs-var">plan</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Maybe ()
+</span><a href="#local-6989586621679285726"><span class="hs-identifier hs-var">colUnboxedNumeric</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285724"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe () -&gt; Maybe AggPlan -&gt; Maybe AggPlan
+forall a b. Maybe a -&gt; Maybe b -&gt; Maybe b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; m b -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">AggPlan -&gt; Maybe AggPlan
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">AggPlan
+</span><a href="#local-6989586621679285725"><span class="hs-identifier hs-var">plan</span></a></span><span>
+</span><span id="line-89"></span><span>    </span><span id="local-6989586621679285692"><span class="annot"><span class="annottext">requireBoth :: Text -&gt; Text -&gt; AggPlan -&gt; Maybe AggPlan
+</span><a href="#local-6989586621679285692"><span class="hs-identifier hs-var hs-var">requireBoth</span></a></span></span><span> </span><span id="local-6989586621679285727"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285727"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679285728"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285728"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span id="local-6989586621679285729"><span class="annot"><span class="annottext">AggPlan
+</span><a href="#local-6989586621679285729"><span class="hs-identifier hs-var">plan</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Maybe ()
+</span><a href="#local-6989586621679285726"><span class="hs-identifier hs-var">colUnboxedNumeric</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285727"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe () -&gt; Maybe () -&gt; Maybe ()
+forall a b. Maybe a -&gt; Maybe b -&gt; Maybe b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; m b -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Maybe ()
+</span><a href="#local-6989586621679285726"><span class="hs-identifier hs-var">colUnboxedNumeric</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285728"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe () -&gt; Maybe AggPlan -&gt; Maybe AggPlan
+forall a b. Maybe a -&gt; Maybe b -&gt; Maybe b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; m b -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">AggPlan -&gt; Maybe AggPlan
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">AggPlan
+</span><a href="#local-6989586621679285729"><span class="hs-identifier hs-var">plan</span></a></span><span>
+</span><span id="line-90"></span><span>    </span><span id="local-6989586621679285726"><span class="annot"><span class="annottext">colUnboxedNumeric :: Text -&gt; Maybe ()
+</span><a href="#local-6989586621679285726"><span class="hs-identifier hs-var hs-var">colUnboxedNumeric</span></a></span></span><span> </span><span id="local-6989586621679285730"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285730"><span class="hs-identifier hs-var">name</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Text -&gt; DataFrame -&gt; Maybe Column
+</span><a href="DataFrame.Internal.DataFrame.html#getColumn"><span class="hs-identifier hs-var">getColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285730"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">GroupedDataFrame -&gt; DataFrame
+</span><a href="DataFrame.Internal.DataFrame.html#fullDataframe"><span class="hs-identifier hs-var">fullDataframe</span></a></span><span> </span><span class="annot"><span class="annottext">GroupedDataFrame
+</span><a href="#local-6989586621679285630"><span class="hs-identifier hs-var">gdf</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-91"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679285731"><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679285731"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Column -&gt; Bool
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#isUnboxedNumeric"><span class="hs-identifier hs-var">isUnboxedNumeric</span></a></span><span> </span><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679285731"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">() -&gt; Maybe ()
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-92"></span><span>        </span><span class="annot"><span class="annottext">Maybe Column
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe ()
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-93"></span><span>
+</span><span id="line-94"></span><span class="annot"><span class="hs-comment">-- | The matcher only fires on non-null unboxed Int/Double columns.</span></span><span>
+</span><span id="line-95"></span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#isUnboxedNumeric"><span class="hs-identifier hs-type">isUnboxedNumeric</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Base.html#Column"><span class="hs-identifier hs-type">Column</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-96"></span><span id="isUnboxedNumeric"><span class="annot"><span class="annottext">isUnboxedNumeric :: Column -&gt; Bool
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#isUnboxedNumeric"><span class="hs-identifier hs-var hs-var">isUnboxedNumeric</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-glyph">\</span><span class="hs-glyph">case</span><span>
+</span><span id="line-97"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Column.Base.html#UnboxedColumn"><span class="hs-identifier hs-type">UnboxedColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679285744"><span class="annot"><span class="annottext">Vector a
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><a href="#local-6989586621679285744"><span class="hs-identifier hs-type">a</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-98"></span><span>        </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">TypeRep a -&gt; TypeRep Int -&gt; Maybe (a :~: Int)
+forall a b. TypeRep a -&gt; TypeRep b -&gt; Maybe (a :~: b)
+forall {k} (f :: k -&gt; *) (a :: k) (b :: k).
+TestEquality f =&gt;
+f a -&gt; f b -&gt; Maybe (a :~: b)
+</span><span class="hs-identifier hs-var">testEquality</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679285744"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-99"></span><span>            </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="annot"><span class="annottext">a :~: Int
+</span><span class="hs-identifier hs-var">Refl</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span>
+</span><span id="line-100"></span><span>            </span><span class="annot"><span class="annottext">Maybe (a :~: Int)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">TypeRep a -&gt; TypeRep Double -&gt; Maybe (a :~: Double)
+forall a b. TypeRep a -&gt; TypeRep b -&gt; Maybe (a :~: b)
+forall {k} (f :: k -&gt; *) (a :: k) (b :: k).
+TestEquality f =&gt;
+f a -&gt; f b -&gt; Maybe (a :~: b)
+</span><span class="hs-identifier hs-var">testEquality</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679285744"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall a. Typeable a =&gt; TypeRep a
+forall {k} (a :: k). Typeable a =&gt; TypeRep a
+</span><span class="hs-identifier hs-var">typeRep</span></span><span> </span><span class="hs-glyph">@</span><span class="annot"><span class="hs-identifier hs-type">Double</span></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-101"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="annot"><span class="annottext">a :~: Double
+</span><span class="hs-identifier hs-var">Refl</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span>
+</span><span id="line-102"></span><span>                </span><span class="annot"><span class="annottext">Maybe (a :~: Double)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">False</span></span><span>
+</span><span id="line-103"></span><span>    </span><span class="annot"><span class="annottext">Column
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">False</span></span><span>
+</span><span id="line-104"></span><span>
+</span><span id="line-105"></span><span class="annot"><span class="hs-comment">-- | A recognised moment aggregate group: six sufficient-statistic columns.</span></span><span>
+</span><span id="line-106"></span><span class="hs-keyword">data</span><span> </span><span id="MomentPlan"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#MomentPlan"><span class="hs-identifier hs-var">MomentPlan</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="MomentPlan"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#MomentPlan"><span class="hs-identifier hs-var">MomentPlan</span></a></span></span><span>
+</span><span id="line-107"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="mpColX"><span class="annot"><span class="annottext">MomentPlan -&gt; Text
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#mpColX"><span class="hs-identifier hs-var hs-var">mpColX</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-108"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="mpColY"><span class="annot"><span class="annottext">MomentPlan -&gt; Text
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#mpColY"><span class="hs-identifier hs-var hs-var">mpColY</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-109"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="mpNName"><span class="annot"><span class="annottext">MomentPlan -&gt; Text
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#mpNName"><span class="hs-identifier hs-var hs-var">mpNName</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-110"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="mpSxName"><span class="annot"><span class="annottext">MomentPlan -&gt; Text
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#mpSxName"><span class="hs-identifier hs-var hs-var">mpSxName</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-111"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="mpSyName"><span class="annot"><span class="annottext">MomentPlan -&gt; Text
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#mpSyName"><span class="hs-identifier hs-var hs-var">mpSyName</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-112"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="mpSxxName"><span class="annot"><span class="annottext">MomentPlan -&gt; Text
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#mpSxxName"><span class="hs-identifier hs-var hs-var">mpSxxName</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-113"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="mpSyyName"><span class="annot"><span class="annottext">MomentPlan -&gt; Text
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#mpSyyName"><span class="hs-identifier hs-var hs-var">mpSyyName</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-114"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="mpSxyName"><span class="annot"><span class="annottext">MomentPlan -&gt; Text
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#mpSxyName"><span class="hs-identifier hs-var hs-var">mpSxyName</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-115"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-116"></span><span>
+</span><span id="line-117"></span><span class="annot"><span class="hs-comment">-- | The shape of a sum's argument: linear in one base column, or a product.</span></span><span>
+</span><span id="line-118"></span><span class="hs-keyword">data</span><span> </span><span id="Term"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Term"><span class="hs-identifier hs-var">Term</span></a></span></span><span>
+</span><span id="line-119"></span><span>    </span><span class="hs-glyph">=</span><span> </span><span id="Lin"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Lin"><span class="hs-identifier hs-var">Lin</span></a></span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-120"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="Prod"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Prod"><span class="hs-identifier hs-var">Prod</span></a></span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-121"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679285759"><span id="local-6989586621679285767"><span class="annot"><span class="annottext">Term -&gt; Term -&gt; Bool
+(Term -&gt; Term -&gt; Bool) -&gt; (Term -&gt; Term -&gt; Bool) -&gt; Eq Term
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: Term -&gt; Term -&gt; Bool
+== :: Term -&gt; Term -&gt; Bool
+$c/= :: Term -&gt; Term -&gt; Bool
+/= :: Term -&gt; Term -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679285774"><span id="local-6989586621679285779"><span id="local-6989586621679285784"><span id="local-6989586621679285788"><span id="local-6989586621679285791"><span id="local-6989586621679285794"><span id="local-6989586621679285797"><span class="annot"><span class="annottext">Eq Term
+Eq Term =&gt;
+(Term -&gt; Term -&gt; Ordering)
+-&gt; (Term -&gt; Term -&gt; Bool)
+-&gt; (Term -&gt; Term -&gt; Bool)
+-&gt; (Term -&gt; Term -&gt; Bool)
+-&gt; (Term -&gt; Term -&gt; Bool)
+-&gt; (Term -&gt; Term -&gt; Term)
+-&gt; (Term -&gt; Term -&gt; Term)
+-&gt; Ord Term
+Term -&gt; Term -&gt; Bool
+Term -&gt; Term -&gt; Ordering
+Term -&gt; Term -&gt; Term
+forall a.
+Eq a =&gt;
+(a -&gt; a -&gt; Ordering)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; Ord a
+$ccompare :: Term -&gt; Term -&gt; Ordering
+compare :: Term -&gt; Term -&gt; Ordering
+$c&lt; :: Term -&gt; Term -&gt; Bool
+&lt; :: Term -&gt; Term -&gt; Bool
+$c&lt;= :: Term -&gt; Term -&gt; Bool
+&lt;= :: Term -&gt; Term -&gt; Bool
+$c&gt; :: Term -&gt; Term -&gt; Bool
+&gt; :: Term -&gt; Term -&gt; Bool
+$c&gt;= :: Term -&gt; Term -&gt; Bool
+&gt;= :: Term -&gt; Term -&gt; Bool
+$cmax :: Term -&gt; Term -&gt; Term
+max :: Term -&gt; Term -&gt; Term
+$cmin :: Term -&gt; Term -&gt; Term
+min :: Term -&gt; Term -&gt; Term
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Ord</span></span></span></span></span></span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679285805"><span id="local-6989586621679285814"><span id="local-6989586621679285818"><span class="annot"><span class="annottext">Int -&gt; Term -&gt; ShowS
+[Term] -&gt; ShowS
+Term -&gt; String
+(Int -&gt; Term -&gt; ShowS)
+-&gt; (Term -&gt; String) -&gt; ([Term] -&gt; ShowS) -&gt; Show Term
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; Term -&gt; ShowS
+showsPrec :: Int -&gt; Term -&gt; ShowS
+$cshow :: Term -&gt; String
+show :: Term -&gt; String
+$cshowList :: [Term] -&gt; ShowS
+showList :: [Term] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-122"></span><span>
+</span><span id="line-123"></span><span class="annot"><span class="hs-comment">-- | Recognise the moment shape across a whole @aggregate@ list.</span></span><span>
+</span><span id="line-124"></span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#planMoments"><span class="hs-identifier hs-type">planMoments</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Internal.DataFrame.html#GroupedDataFrame"><span class="hs-identifier hs-type">GroupedDataFrame</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-type">SomeExpr</span></a></span><span class="hs-special">)</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#MomentPlan"><span class="hs-identifier hs-type">MomentPlan</span></a></span><span>
+</span><span id="line-125"></span><span id="planMoments"><span class="annot"><span class="annottext">planMoments :: GroupedDataFrame -&gt; [(Text, SomeExpr)] -&gt; Maybe MomentPlan
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#planMoments"><span class="hs-identifier hs-var hs-var">planMoments</span></a></span></span><span> </span><span id="local-6989586621679285822"><span class="annot"><span class="annottext">GroupedDataFrame
+</span><a href="#local-6989586621679285822"><span class="hs-identifier hs-var">gdf</span></a></span></span><span> </span><span id="local-6989586621679285823"><span class="annot"><span class="annottext">[(Text, SomeExpr)]
+</span><a href="#local-6989586621679285823"><span class="hs-identifier hs-var">aggs</span></a></span></span><span>
+</span><span id="line-126"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">[(Text, SomeExpr)] -&gt; Int
+forall a. [a] -&gt; Int
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Int
+</span><span class="hs-identifier hs-var">length</span></span><span> </span><span class="annot"><span class="annottext">[(Text, SomeExpr)]
+</span><a href="#local-6989586621679285823"><span class="hs-identifier hs-var">aggs</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">6</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe MomentPlan
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-127"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-128"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679285826"><span class="annot"><span class="annottext">exprs :: Map Text SomeExpr
+</span><a href="#local-6989586621679285826"><span class="hs-identifier hs-var hs-var hs-var">exprs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">DataFrame -&gt; Map Text SomeExpr
+</span><a href="DataFrame.Internal.DataFrame.html#derivingExpressions"><span class="hs-identifier hs-var">derivingExpressions</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">GroupedDataFrame -&gt; DataFrame
+</span><a href="DataFrame.Internal.DataFrame.html#fullDataframe"><span class="hs-identifier hs-var">fullDataframe</span></a></span><span> </span><span class="annot"><span class="annottext">GroupedDataFrame
+</span><a href="#local-6989586621679285822"><span class="hs-identifier hs-var">gdf</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-129"></span><span>        </span><span id="local-6989586621679285827"><span class="annot"><a href="#local-6989586621679285827"><span class="hs-identifier hs-var">roles</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">((Text, SomeExpr) -&gt; Maybe (Text, Role))
+-&gt; [(Text, SomeExpr)] -&gt; Maybe [(Text, Role)]
+forall (t :: * -&gt; *) (f :: * -&gt; *) a b.
+(Traversable t, Applicative f) =&gt;
+(a -&gt; f b) -&gt; t a -&gt; f (t b)
+forall (f :: * -&gt; *) a b.
+Applicative f =&gt;
+(a -&gt; f b) -&gt; [a] -&gt; f [b]
+</span><span class="hs-identifier hs-var">traverse</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Map Text SomeExpr -&gt; (Text, SomeExpr) -&gt; Maybe (Text, Role)
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#classify"><span class="hs-identifier hs-var">classify</span></a></span><span> </span><span class="annot"><span class="annottext">Map Text SomeExpr
+</span><a href="#local-6989586621679285826"><span class="hs-identifier hs-var">exprs</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[(Text, SomeExpr)]
+</span><a href="#local-6989586621679285823"><span class="hs-identifier hs-var">aggs</span></a></span><span>
+</span><span id="line-130"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679285830"><span class="annot"><a href="#local-6989586621679285830"><span class="hs-identifier hs-var hs-var">names</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(Role, Text)] -&gt; Map Role Text
+forall k a. Ord k =&gt; [(k, a)] -&gt; Map k a
+</span><span class="hs-identifier hs-var">M.fromList</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Role
+</span><a href="#local-6989586621679285832"><span class="hs-identifier hs-var">r</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285833"><span class="hs-identifier hs-var">nm</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679285833"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285833"><span class="hs-identifier hs-var">nm</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679285832"><span class="annot"><span class="annottext">Role
+</span><a href="#local-6989586621679285832"><span class="hs-identifier hs-var">r</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Text, Role)]
+</span><a href="#local-6989586621679285827"><span class="hs-identifier hs-var">roles</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-131"></span><span>        </span><span id="local-6989586621679285834"><span class="annot"><a href="#local-6989586621679285834"><span class="hs-identifier hs-var">nName</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.lookup</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#RoleN"><span class="hs-identifier hs-type">RoleN</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285830"><span class="hs-identifier hs-type">names</span></a></span><span>
+</span><span id="line-132"></span><span>        </span><span class="hs-special">(</span><span id="local-6989586621679285837"><span class="annot"><a href="#local-6989586621679285837"><span class="hs-identifier hs-var">x</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679285838"><span class="annot"><a href="#local-6989586621679285838"><span class="hs-identifier hs-var">y</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#pickBaseColumns"><span class="hs-identifier hs-type">pickBaseColumns</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285827"><span class="hs-identifier hs-type">roles</span></a></span><span>
+</span><span id="line-133"></span><span>        </span><span id="local-6989586621679285840"><span class="annot"><a href="#local-6989586621679285840"><span class="hs-identifier hs-var">sxName</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.lookup</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#RoleLin"><span class="hs-identifier hs-type">RoleLin</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285837"><span class="hs-identifier hs-type">x</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679285830"><span class="hs-identifier hs-type">names</span></a></span><span>
+</span><span id="line-134"></span><span>        </span><span id="local-6989586621679285842"><span class="annot"><a href="#local-6989586621679285842"><span class="hs-identifier hs-var">syName</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.lookup</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#RoleLin"><span class="hs-identifier hs-type">RoleLin</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285838"><span class="hs-identifier hs-type">y</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679285830"><span class="hs-identifier hs-type">names</span></a></span><span>
+</span><span id="line-135"></span><span>        </span><span id="local-6989586621679285843"><span class="annot"><a href="#local-6989586621679285843"><span class="hs-identifier hs-var">sxxName</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.lookup</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#RoleProd"><span class="hs-identifier hs-type">RoleProd</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285837"><span class="hs-identifier hs-type">x</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285837"><span class="hs-identifier hs-type">x</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679285830"><span class="hs-identifier hs-type">names</span></a></span><span>
+</span><span id="line-136"></span><span>        </span><span id="local-6989586621679285845"><span class="annot"><a href="#local-6989586621679285845"><span class="hs-identifier hs-var">syyName</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.lookup</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#RoleProd"><span class="hs-identifier hs-type">RoleProd</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285838"><span class="hs-identifier hs-type">y</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285838"><span class="hs-identifier hs-type">y</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679285830"><span class="hs-identifier hs-type">names</span></a></span><span>
+</span><span id="line-137"></span><span>        </span><span id="local-6989586621679285846"><span class="annot"><a href="#local-6989586621679285846"><span class="hs-identifier hs-var">sxyName</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.lookup</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#RoleProd"><span class="hs-identifier hs-type">RoleProd</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285837"><span class="hs-identifier hs-type">x</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285838"><span class="hs-identifier hs-type">y</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679285830"><span class="hs-identifier hs-type">names</span></a></span><span>
+</span><span id="line-138"></span><span>        </span><span class="annot"><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><a href="#local-6989586621679285837"><span class="hs-identifier hs-type">x</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">/=</span></span><span> </span><span class="annot"><a href="#local-6989586621679285838"><span class="hs-identifier hs-type">y</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Nothing</span></span><span>
+</span><span id="line-139"></span><span>        </span><span class="annot"><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679285847"><span class="hs-identifier hs-type">colUnboxedNumeric</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285837"><span class="hs-identifier hs-type">x</span></a></span><span>
+</span><span id="line-140"></span><span>        </span><span class="annot"><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679285847"><span class="hs-identifier hs-type">colUnboxedNumeric</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285838"><span class="hs-identifier hs-type">y</span></a></span><span>
+</span><span id="line-141"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span>
+</span><span id="line-142"></span><span>            </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#MomentPlan"><span class="hs-identifier hs-type">MomentPlan</span></a></span><span>
+</span><span id="line-143"></span><span>                </span><span class="hs-special">{</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#mpColX"><span class="hs-identifier hs-var">mpColX</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679285837"><span class="hs-identifier hs-type">x</span></a></span><span>
+</span><span id="line-144"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#mpColY"><span class="hs-identifier hs-var">mpColY</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679285838"><span class="hs-identifier hs-type">y</span></a></span><span>
+</span><span id="line-145"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#mpNName"><span class="hs-identifier hs-var">mpNName</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679285834"><span class="hs-identifier hs-type">nName</span></a></span><span>
+</span><span id="line-146"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#mpSxName"><span class="hs-identifier hs-var">mpSxName</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679285840"><span class="hs-identifier hs-type">sxName</span></a></span><span>
+</span><span id="line-147"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#mpSyName"><span class="hs-identifier hs-var">mpSyName</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679285842"><span class="hs-identifier hs-type">syName</span></a></span><span>
+</span><span id="line-148"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#mpSxxName"><span class="hs-identifier hs-var">mpSxxName</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679285843"><span class="hs-identifier hs-type">sxxName</span></a></span><span>
+</span><span id="line-149"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#mpSyyName"><span class="hs-identifier hs-var">mpSyyName</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679285845"><span class="hs-identifier hs-type">syyName</span></a></span><span>
+</span><span id="line-150"></span><span>                </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#mpSxyName"><span class="hs-identifier hs-var">mpSxyName</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679285846"><span class="hs-identifier hs-type">sxyName</span></a></span><span>
+</span><span id="line-151"></span><span>                </span><span class="hs-special">}</span><span>
+</span><span id="line-152"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-153"></span><span>    </span><span id="local-6989586621679285847"><span class="annot"><span class="annottext">colUnboxedNumeric :: Text -&gt; Maybe ()
+</span><a href="#local-6989586621679285847"><span class="hs-identifier hs-var hs-var">colUnboxedNumeric</span></a></span></span><span> </span><span id="local-6989586621679285848"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285848"><span class="hs-identifier hs-var">name</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Text -&gt; DataFrame -&gt; Maybe Column
+</span><a href="DataFrame.Internal.DataFrame.html#getColumn"><span class="hs-identifier hs-var">getColumn</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285848"><span class="hs-identifier hs-var">name</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">GroupedDataFrame -&gt; DataFrame
+</span><a href="DataFrame.Internal.DataFrame.html#fullDataframe"><span class="hs-identifier hs-var">fullDataframe</span></a></span><span> </span><span class="annot"><span class="annottext">GroupedDataFrame
+</span><a href="#local-6989586621679285822"><span class="hs-identifier hs-var">gdf</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-154"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679285849"><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679285849"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Column -&gt; Bool
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#isUnboxedNumeric"><span class="hs-identifier hs-var">isUnboxedNumeric</span></a></span><span> </span><span class="annot"><span class="annottext">Column
+</span><a href="#local-6989586621679285849"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">() -&gt; Maybe ()
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-155"></span><span>        </span><span class="annot"><span class="annottext">Maybe Column
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe ()
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-156"></span><span>
+</span><span id="line-157"></span><span class="annot"><span class="hs-comment">-- | The output role each named aggregation plays in the moment shape.</span></span><span>
+</span><span id="line-158"></span><span class="hs-keyword">data</span><span> </span><span id="Role"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Role"><span class="hs-identifier hs-var">Role</span></a></span></span><span>
+</span><span id="line-159"></span><span>    </span><span class="hs-glyph">=</span><span> </span><span id="RoleN"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#RoleN"><span class="hs-identifier hs-var">RoleN</span></a></span></span><span>
+</span><span id="line-160"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="RoleLin"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#RoleLin"><span class="hs-identifier hs-var">RoleLin</span></a></span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-161"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span id="RoleProd"><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#RoleProd"><span class="hs-identifier hs-var">RoleProd</span></a></span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span>
+</span><span id="line-162"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679285851"><span id="local-6989586621679285858"><span class="annot"><span class="annottext">Role -&gt; Role -&gt; Bool
+(Role -&gt; Role -&gt; Bool) -&gt; (Role -&gt; Role -&gt; Bool) -&gt; Eq Role
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: Role -&gt; Role -&gt; Bool
+== :: Role -&gt; Role -&gt; Bool
+$c/= :: Role -&gt; Role -&gt; Bool
+/= :: Role -&gt; Role -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679285864"><span id="local-6989586621679285869"><span id="local-6989586621679285874"><span id="local-6989586621679285877"><span id="local-6989586621679285880"><span id="local-6989586621679285883"><span id="local-6989586621679285886"><span class="annot"><span class="annottext">Eq Role
+Eq Role =&gt;
+(Role -&gt; Role -&gt; Ordering)
+-&gt; (Role -&gt; Role -&gt; Bool)
+-&gt; (Role -&gt; Role -&gt; Bool)
+-&gt; (Role -&gt; Role -&gt; Bool)
+-&gt; (Role -&gt; Role -&gt; Bool)
+-&gt; (Role -&gt; Role -&gt; Role)
+-&gt; (Role -&gt; Role -&gt; Role)
+-&gt; Ord Role
+Role -&gt; Role -&gt; Bool
+Role -&gt; Role -&gt; Ordering
+Role -&gt; Role -&gt; Role
+forall a.
+Eq a =&gt;
+(a -&gt; a -&gt; Ordering)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; Ord a
+$ccompare :: Role -&gt; Role -&gt; Ordering
+compare :: Role -&gt; Role -&gt; Ordering
+$c&lt; :: Role -&gt; Role -&gt; Bool
+&lt; :: Role -&gt; Role -&gt; Bool
+$c&lt;= :: Role -&gt; Role -&gt; Bool
+&lt;= :: Role -&gt; Role -&gt; Bool
+$c&gt; :: Role -&gt; Role -&gt; Bool
+&gt; :: Role -&gt; Role -&gt; Bool
+$c&gt;= :: Role -&gt; Role -&gt; Bool
+&gt;= :: Role -&gt; Role -&gt; Bool
+$cmax :: Role -&gt; Role -&gt; Role
+max :: Role -&gt; Role -&gt; Role
+$cmin :: Role -&gt; Role -&gt; Role
+min :: Role -&gt; Role -&gt; Role
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Ord</span></span></span></span></span></span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679285889"><span id="local-6989586621679285896"><span id="local-6989586621679285900"><span class="annot"><span class="annottext">Int -&gt; Role -&gt; ShowS
+[Role] -&gt; ShowS
+Role -&gt; String
+(Int -&gt; Role -&gt; ShowS)
+-&gt; (Role -&gt; String) -&gt; ([Role] -&gt; ShowS) -&gt; Show Role
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; Role -&gt; ShowS
+showsPrec :: Int -&gt; Role -&gt; ShowS
+$cshow :: Role -&gt; String
+show :: Role -&gt; String
+$cshowList :: [Role] -&gt; ShowS
+showList :: [Role] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-163"></span><span>
+</span><span id="line-164"></span><span class="annot"><span class="hs-comment">-- | Tag a single named aggregation with its moment role, or reject the group.</span></span><span>
+</span><span id="line-165"></span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#classify"><span class="hs-identifier hs-type">classify</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.Map</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-type">SomeExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-type">SomeExpr</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Role"><span class="hs-identifier hs-type">Role</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-166"></span><span id="classify"><span class="annot"><span class="annottext">classify :: Map Text SomeExpr -&gt; (Text, SomeExpr) -&gt; Maybe (Text, Role)
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#classify"><span class="hs-identifier hs-var hs-var">classify</span></a></span></span><span> </span><span id="local-6989586621679285902"><span class="annot"><span class="annottext">Map Text SomeExpr
+</span><a href="#local-6989586621679285902"><span class="hs-identifier hs-var">exprs</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679285903"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285903"><span class="hs-identifier hs-var">name</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-type">SomeExpr</span></a></span><span> </span><span id="local-6989586621679285905"><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679285905"><span class="hs-identifier hs-var">expr</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679285905"><span class="hs-identifier hs-var">expr</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-167"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.html#Agg"><span class="hs-identifier hs-type">Agg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#MergeAgg"><span class="hs-identifier hs-type">MergeAgg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#Builtin"><span class="hs-identifier hs-type">Builtin</span></a></span><span> </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#ACount"><span class="hs-identifier hs-var">ACount</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">acc
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">acc -&gt; b -&gt; acc
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">acc -&gt; acc -&gt; acc
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">acc -&gt; a
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Expr b
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Text, Role) -&gt; Maybe (Text, Role)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285903"><span class="hs-identifier hs-var">name</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Role
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#RoleN"><span class="hs-identifier hs-var">RoleN</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-168"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.html#Agg"><span class="hs-identifier hs-type">Agg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#FoldAgg"><span class="hs-identifier hs-type">FoldAgg</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#Builtin"><span class="hs-identifier hs-type">Builtin</span></a></span><span> </span><span class="annot"><span class="annottext">AggId
+</span><a href="DataFrame.Internal.Expression.OpId.html#ASum"><span class="hs-identifier hs-var">ASum</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe a
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><span class="annottext">a -&gt; b -&gt; a
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679285914"><span class="annot"><span class="annottext">Expr b
+</span><a href="#local-6989586621679285914"><span class="hs-identifier hs-var">arg</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679285915"><span class="annot"><span class="annottext">Term
+</span><a href="#local-6989586621679285915"><span class="hs-identifier hs-var">t</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285903"><span class="hs-identifier hs-var">name</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Term -&gt; Role
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#termRole"><span class="hs-identifier hs-var">termRole</span></a></span><span> </span><span class="annot"><span class="annottext">Term
+</span><a href="#local-6989586621679285915"><span class="hs-identifier hs-var">t</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(Term -&gt; (Text, Role)) -&gt; Maybe Term -&gt; Maybe (Text, Role)
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-operator hs-var">&lt;$&gt;</span></span><span> </span><span class="annot"><span class="annottext">Map Text SomeExpr -&gt; SomeExpr -&gt; Maybe Term
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#resolveTerm"><span class="hs-identifier hs-var">resolveTerm</span></a></span><span> </span><span class="annot"><span class="annottext">Map Text SomeExpr
+</span><a href="#local-6989586621679285902"><span class="hs-identifier hs-var">exprs</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr b -&gt; SomeExpr
+forall a. Columnable a =&gt; Expr a -&gt; SomeExpr
+</span><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-var">SomeExpr</span></a></span><span> </span><span class="annot"><span class="annottext">Expr b
+</span><a href="#local-6989586621679285914"><span class="hs-identifier hs-var">arg</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-169"></span><span>    </span><span class="annot"><span class="annottext">Expr a
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (Text, Role)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-170"></span><span>
+</span><span id="line-171"></span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#termRole"><span class="hs-identifier hs-type">termRole</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Term"><span class="hs-identifier hs-type">Term</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Role"><span class="hs-identifier hs-type">Role</span></a></span><span>
+</span><span id="line-172"></span><span id="termRole"><span class="annot"><span class="annottext">termRole :: Term -&gt; Role
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#termRole"><span class="hs-identifier hs-var hs-var">termRole</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Lin"><span class="hs-identifier hs-type">Lin</span></a></span><span> </span><span id="local-6989586621679285919"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285919"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Role
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#RoleLin"><span class="hs-identifier hs-var">RoleLin</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285919"><span class="hs-identifier hs-var">a</span></a></span><span>
+</span><span id="line-173"></span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#termRole"><span class="hs-identifier hs-var">termRole</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Prod"><span class="hs-identifier hs-type">Prod</span></a></span><span> </span><span id="local-6989586621679285920"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285920"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679285921"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285921"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Role
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#RoleProd"><span class="hs-identifier hs-var">RoleProd</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285920"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285921"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-174"></span><span>
+</span><span id="line-175"></span><span class="annot"><span class="hs-comment">-- | Resolve a sum-argument expression to its 'Term'.</span></span><span>
+</span><span id="line-176"></span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#resolveTerm"><span class="hs-identifier hs-type">resolveTerm</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.Map</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-type">SomeExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-type">SomeExpr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Term"><span class="hs-identifier hs-type">Term</span></a></span><span>
+</span><span id="line-177"></span><span id="resolveTerm"><span class="annot"><span class="annottext">resolveTerm :: Map Text SomeExpr -&gt; SomeExpr -&gt; Maybe Term
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#resolveTerm"><span class="hs-identifier hs-var hs-var">resolveTerm</span></a></span></span><span> </span><span id="local-6989586621679285922"><span class="annot"><span class="annottext">Map Text SomeExpr
+</span><a href="#local-6989586621679285922"><span class="hs-identifier hs-var">exprs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; SomeExpr -&gt; Maybe Term
+</span><a href="#local-6989586621679285923"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">)</span><span>
+</span><span id="line-178"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-179"></span><span>    </span><span id="local-6989586621679285923"><span class="annot"><span class="annottext">go :: Int -&gt; SomeExpr -&gt; Maybe Term
+</span><a href="#local-6989586621679285923"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">SomeExpr
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe Term
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-180"></span><span>    </span><span class="annot"><a href="#local-6989586621679285923"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679285924"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679285924"><span class="hs-identifier hs-var">fuel</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-type">SomeExpr</span></a></span><span> </span><span id="local-6989586621679285926"><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679285926"><span class="hs-identifier hs-var">e</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Expr a
+</span><a href="#local-6989586621679285926"><span class="hs-identifier hs-var">e</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-181"></span><span>        </span><span class="annot"><a href="DataFrame.Internal.Expression.html#Col"><span class="hs-identifier hs-type">Col</span></a></span><span> </span><span id="local-6989586621679285931"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285931"><span class="hs-identifier hs-var">nm</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Map Text SomeExpr -&gt; Maybe SomeExpr
+forall k a. Ord k =&gt; k -&gt; Map k a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">M.lookup</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285931"><span class="hs-identifier hs-var">nm</span></a></span><span> </span><span class="annot"><span class="annottext">Map Text SomeExpr
+</span><a href="#local-6989586621679285922"><span class="hs-identifier hs-var">exprs</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-182"></span><span>            </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679285932"><span class="annot"><span class="annottext">SomeExpr
+</span><a href="#local-6989586621679285932"><span class="hs-identifier hs-var">ue</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int -&gt; SomeExpr -&gt; Maybe Term
+</span><a href="#local-6989586621679285923"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679285924"><span class="hs-identifier hs-var">fuel</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">SomeExpr
+</span><a href="#local-6989586621679285932"><span class="hs-identifier hs-var">ue</span></a></span><span>
+</span><span id="line-183"></span><span>            </span><span class="annot"><span class="annottext">Maybe SomeExpr
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Term -&gt; Maybe Term
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text -&gt; Term
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#Lin"><span class="hs-identifier hs-var">Lin</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285931"><span class="hs-identifier hs-var">nm</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-184"></span><span>        </span><span class="annot"><a href="DataFrame.Internal.Expression.html#Unary"><span class="hs-identifier hs-type">Unary</span></a></span><span> </span><span id="local-6989586621679285941"><span class="annot"><span class="annottext">op b a
+</span><a href="#local-6989586621679285941"><span class="hs-identifier hs-var">op</span></a></span></span><span> </span><span id="local-6989586621679285942"><span class="annot"><span class="annottext">Expr b
+</span><a href="#local-6989586621679285942"><span class="hs-identifier hs-var">inner</span></a></span></span><span>
+</span><span id="line-185"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#Builtin"><span class="hs-identifier hs-type">Builtin</span></a></span><span> </span><span class="annot"><span class="annottext">UnOpId
+</span><a href="DataFrame.Internal.Expression.OpId.html#UToDouble"><span class="hs-identifier hs-var">UToDouble</span></a></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">op b a -&gt; OpRef UnOpId
+forall a b. op a b -&gt; OpRef UnOpId
+forall (op :: * -&gt; * -&gt; *) a b.
+UnaryOp op =&gt;
+op a b -&gt; OpRef UnOpId
+</span><a href="DataFrame.Internal.Expression.html#unaryId"><span class="hs-identifier hs-var">unaryId</span></a></span><span> </span><span class="annot"><span class="annottext">op b a
+</span><a href="#local-6989586621679285941"><span class="hs-identifier hs-var">op</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int -&gt; SomeExpr -&gt; Maybe Term
+</span><a href="#local-6989586621679285923"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679285924"><span class="hs-identifier hs-var">fuel</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr b -&gt; SomeExpr
+forall a. Columnable a =&gt; Expr a -&gt; SomeExpr
+</span><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-var">SomeExpr</span></a></span><span> </span><span class="annot"><span class="annottext">Expr b
+</span><a href="#local-6989586621679285942"><span class="hs-identifier hs-var">inner</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-186"></span><span>        </span><span class="annot"><a href="DataFrame.Internal.Expression.html#Binary"><span class="hs-identifier hs-type">Binary</span></a></span><span> </span><span id="local-6989586621679285960"><span class="annot"><span class="annottext">op c b a
+</span><a href="#local-6989586621679285960"><span class="hs-identifier hs-var">op</span></a></span></span><span> </span><span id="local-6989586621679285961"><span class="annot"><span class="annottext">Expr c
+</span><a href="#local-6989586621679285961"><span class="hs-identifier hs-var">l</span></a></span></span><span> </span><span id="local-6989586621679285962"><span class="annot"><span class="annottext">Expr b
+</span><a href="#local-6989586621679285962"><span class="hs-identifier hs-var">r</span></a></span></span><span>
+</span><span id="line-187"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.OpId.html#Builtin"><span class="hs-identifier hs-type">Builtin</span></a></span><span> </span><span class="annot"><span class="annottext">BinOpId
+</span><a href="DataFrame.Internal.Expression.OpId.html#BMult"><span class="hs-identifier hs-var">BMult</span></a></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">op c b a -&gt; OpRef BinOpId
+forall a b c. op a b c -&gt; OpRef BinOpId
+forall (op :: * -&gt; * -&gt; * -&gt; *) a b c.
+BinaryOp op =&gt;
+op a b c -&gt; OpRef BinOpId
+</span><a href="DataFrame.Internal.Expression.html#binaryId"><span class="hs-identifier hs-var">binaryId</span></a></span><span> </span><span class="annot"><span class="annottext">op c b a
+</span><a href="#local-6989586621679285960"><span class="hs-identifier hs-var">op</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-188"></span><span>                </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Lin"><span class="hs-identifier hs-type">Lin</span></a></span><span> </span><span id="local-6989586621679285964"><span class="annot"><a href="#local-6989586621679285964"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; SomeExpr -&gt; Maybe Term
+</span><a href="#local-6989586621679285923"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679285924"><span class="hs-identifier hs-var">fuel</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Expr c -&gt; SomeExpr
+forall a. Columnable a =&gt; Expr a -&gt; SomeExpr
+</span><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-var">SomeExpr</span></a></span><span> </span><span class="annot"><span class="annottext">Expr c
+</span><a href="#local-6989586621679285961"><span class="hs-identifier hs-var">l</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-189"></span><span>                </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Lin"><span class="hs-identifier hs-type">Lin</span></a></span><span> </span><span id="local-6989586621679285965"><span class="annot"><a href="#local-6989586621679285965"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="#local-6989586621679285923"><span class="hs-identifier hs-type">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679285924"><span class="hs-identifier hs-type">fuel</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Expression.html#SomeExpr"><span class="hs-identifier hs-type">SomeExpr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285962"><span class="hs-identifier hs-type">r</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-190"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#sortProd"><span class="hs-identifier hs-type">sortProd</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285964"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679285965"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-191"></span><span>        </span><span class="annot"><span class="annottext">Expr a
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe Term
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-192"></span><span>
+</span><span id="line-193"></span><span class="annot"><span class="hs-comment">-- | Products are unordered: store the pair sorted so @x*y@ and @y*x@ unify.</span></span><span>
+</span><span id="line-194"></span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#sortProd"><span class="hs-identifier hs-type">sortProd</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Term"><span class="hs-identifier hs-type">Term</span></a></span><span>
+</span><span id="line-195"></span><span id="sortProd"><span class="annot"><span class="annottext">sortProd :: Text -&gt; Text -&gt; Term
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#sortProd"><span class="hs-identifier hs-var hs-var">sortProd</span></a></span></span><span> </span><span id="local-6989586621679285967"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285967"><span class="hs-identifier hs-var">a</span></a></span></span><span> </span><span id="local-6989586621679285968"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285968"><span class="hs-identifier hs-var">b</span></a></span></span><span>
+</span><span id="line-196"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285967"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;=</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285968"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Term
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#Prod"><span class="hs-identifier hs-var">Prod</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285967"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285968"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-197"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Term
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#Prod"><span class="hs-identifier hs-var">Prod</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285968"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285967"><span class="hs-identifier hs-var">a</span></a></span><span>
+</span><span id="line-198"></span><span>
+</span><span id="line-199"></span><span class="annot"><span class="hs-comment">-- | Find the unordered pair of base columns that the linear sums name.</span></span><span>
+</span><span id="line-200"></span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#pickBaseColumns"><span class="hs-identifier hs-type">pickBaseColumns</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#Role"><span class="hs-identifier hs-type">Role</span></a></span><span class="hs-special">)</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">T.Text</span></span><span class="hs-special">)</span><span>
+</span><span id="line-201"></span><span id="pickBaseColumns"><span class="annot"><span class="annottext">pickBaseColumns :: [(Text, Role)] -&gt; Maybe (Text, Text)
+</span><a href="DataFrame.Internal.Aggregation.Plan.html#pickBaseColumns"><span class="hs-identifier hs-var hs-var">pickBaseColumns</span></a></span></span><span> </span><span id="local-6989586621679285969"><span class="annot"><span class="annottext">[(Text, Role)]
+</span><a href="#local-6989586621679285969"><span class="hs-identifier hs-var">roles</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-202"></span><span>    </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">[Text]
+</span><a href="#local-6989586621679285970"><span class="hs-identifier hs-var">lins</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-203"></span><span>        </span><span class="hs-special">[</span><span id="local-6989586621679285971"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285971"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679285972"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285972"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285971"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">Text -&gt; Text -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285972"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Text, Text) -&gt; Maybe (Text, Text)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285971"><span class="hs-identifier hs-var">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285972"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-204"></span><span>        </span><span class="annot"><span class="annottext">[Text]
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (Text, Text)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-205"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-206"></span><span>    </span><span id="local-6989586621679285970"><span class="annot"><span class="annottext">lins :: [Text]
+</span><a href="#local-6989586621679285970"><span class="hs-identifier hs-var hs-var">lins</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Map Text () -&gt; [Text]
+forall k a. Map k a -&gt; [k]
+</span><span class="hs-identifier hs-var">M.keys</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[(Text, ())] -&gt; Map Text ()
+forall k a. Ord k =&gt; [(k, a)] -&gt; Map k a
+</span><span class="hs-identifier hs-var">M.fromList</span></span><span> </span><span class="hs-special">[</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285974"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">,</span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">|</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Text
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="DataFrame.Internal.Aggregation.Plan.html#RoleLin"><span class="hs-identifier hs-type">RoleLin</span></a></span><span> </span><span id="local-6989586621679285974"><span class="annot"><span class="annottext">Text
+</span><a href="#local-6989586621679285974"><span class="hs-identifier hs-var">c</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">[(Text, Role)]
+</span><a href="#local-6989586621679285969"><span class="hs-identifier hs-var">roles</span></a></span><span class="hs-special">]</span><span class="hs-special">)</span><span>
+</span><span id="line-207"></span></pre></body></html>

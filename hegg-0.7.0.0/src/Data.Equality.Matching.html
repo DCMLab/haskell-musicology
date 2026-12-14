@@ -1,0 +1,509 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE ViewPatterns #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE MonoLocalBinds #-}</span><span>
+</span><span id="line-4"></span><span class="annot"><span class="hs-comment">{-|
+   Equality-matching, implemented using a relational database
+   (defined in 'Data.Equality.Matching.Database') according to the paper
+   \&quot;Relational E-Matching\&quot; https://arxiv.org/abs/2108.02290.
+ -}</span></span><span>
+</span><span id="line-9"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html"><span class="hs-identifier">Data.Equality.Matching</span></a></span><span>
+</span><span id="line-10"></span><span>    </span><span class="hs-special">(</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#ematch"><span class="hs-identifier">ematch</span></a></span><span>
+</span><span id="line-11"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#eGraphToDatabase"><span class="hs-identifier">eGraphToDatabase</span></a></span><span>
+</span><span id="line-12"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier">Match</span></a></span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span>
+</span><span id="line-13"></span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><span class="hs-comment">-- * Compiling a Pattern to a Query</span></span><span>
+</span><span id="line-15"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#compileToQuery"><span class="hs-identifier">compileToQuery</span></a></span><span>
+</span><span id="line-16"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier">VarsState</span></a></span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.html#varNames"><span class="hs-identifier">varNames</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#findVarName"><span class="hs-identifier">findVarName</span></a></span><span>
+</span><span id="line-17"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#userPatVars"><span class="hs-identifier">userPatVars</span></a></span><span>
+</span><span id="line-18"></span><span>
+</span><span id="line-19"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Pattern.html"><span class="hs-identifier">Data.Equality.Matching.Pattern</span></a></span><span>
+</span><span id="line-20"></span><span>    </span><span class="hs-special">)</span><span>
+</span><span id="line-21"></span><span>    </span><span class="hs-keyword">where</span><span>
+</span><span id="line-22"></span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">mapMaybe</span></span><span class="hs-special">)</span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Foldable</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">toList</span></span><span class="hs-special">)</span><span>
+</span><span id="line-25"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Containers.ListUtils</span></span><span>
+</span><span id="line-26"></span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad</span></span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.Trans.State.Strict</span></span><span>
+</span><span id="line-29"></span><span>
+</span><span id="line-30"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Map.Strict</span></span><span>    </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">M</span></span><span>
+</span><span id="line-31"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.IntMap.Strict</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">IM</span></span><span>
+</span><span id="line-32"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.IntSet</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">IS</span></span><span>
+</span><span id="line-33"></span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.html"><span class="hs-identifier">Data.Equality.Graph</span></a></span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Lens.html"><span class="hs-identifier">Data.Equality.Graph.Lens</span></a></span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html"><span class="hs-identifier">Data.Equality.Matching.Database</span></a></span><span>
+</span><span id="line-37"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Pattern.html"><span class="hs-identifier">Data.Equality.Matching.Pattern</span></a></span><span>
+</span><span id="line-38"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Coerce</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">coerce</span></span><span class="hs-special">)</span><span>
+</span><span id="line-39"></span><span>
+</span><span id="line-40"></span><span class="hs-comment">-- | Matching a pattern on an e-graph returns the e-class in which the pattern</span><span>
+</span><span id="line-41"></span><span class="hs-comment">-- was matched and an e-class substitution for every 'VariablePattern' in the pattern.</span><span>
+</span><span id="line-42"></span><span class="hs-keyword">data</span><span> </span><span id="Match"><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-var">Match</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="Match"><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-var">Match</span></a></span></span><span>
+</span><span id="line-43"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="matchSubst"><span class="annot"><span class="annottext">Match -&gt; Subst
+</span><a href="Data.Equality.Matching.html#matchSubst"><span class="hs-identifier hs-var hs-var">matchSubst</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="Data.Equality.Matching.Database.html#Subst"><span class="hs-identifier hs-type">Subst</span></a></span><span>
+</span><span id="line-44"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="matchClassId"><span class="annot"><span class="annottext">Match -&gt; Int
+</span><a href="Data.Equality.Matching.html#matchClassId"><span class="hs-identifier hs-var hs-var">matchClassId</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-pragma">{-# UNPACK</span><span> </span><span class="hs-pragma">#-}</span><span>&#160;</span><span class="hs-glyph">!</span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassId"><span class="hs-identifier hs-type">ClassId</span></a></span><span>
+</span><span id="line-45"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-46"></span><span>
+</span><span id="line-47"></span><span class="hs-comment">-- TODO: Perhaps e-graph could carry database and rebuild it on rebuild</span><span>
+</span><span id="line-48"></span><span>
+</span><span id="line-49"></span><span class="hs-comment">-- | Match a pattern 'Query', gotten from 'compileToQuery' on a 'Pattern',</span><span>
+</span><span id="line-50"></span><span class="hs-comment">-- against a 'Database', which is built from an 'EGraph' with 'eGraphToDatabase'.</span><span>
+</span><span id="line-51"></span><span class="hs-comment">--</span><span>
+</span><span id="line-52"></span><span class="hs-comment">-- Returns a list of matches, one 'Match' for each set of valid substitutions</span><span>
+</span><span id="line-53"></span><span class="hs-comment">-- for all variables and the equivalence class in which the pattern was matched.</span><span>
+</span><span id="line-54"></span><span class="hs-comment">--</span><span>
+</span><span id="line-55"></span><span class="hs-comment">-- 'ematch' takes a 'Database' instead of an 'EGraph' because the 'Database'</span><span>
+</span><span id="line-56"></span><span class="hs-comment">-- could be constructed only once and shared accross matching.</span><span>
+</span><span id="line-57"></span><span id="local-6989586621679077004"><span class="annot"><a href="Data.Equality.Matching.html#ematch"><span class="hs-identifier hs-type">ematch</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Language.html#Language"><span class="hs-identifier hs-type">Language</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077004"><span class="hs-identifier hs-type">l</span></a></span><span>
+</span><span id="line-58"></span><span>       </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Database"><span class="hs-identifier hs-type">Database</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077004"><span class="hs-identifier hs-type">l</span></a></span><span>
+</span><span id="line-59"></span><span>       </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Database.html#Query"><span class="hs-identifier hs-type">Query</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077004"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span> </span><span class="hs-comment">{- query root var -}</span><span class="hs-special">)</span><span>
+</span><span id="line-60"></span><span>       </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-type">Match</span></a></span><span class="hs-special">]</span></span><span>
+</span><span id="line-61"></span><span id="ematch"><span class="annot"><span class="annottext">ematch :: forall (l :: * -&gt; *).
+Language l =&gt;
+Database l -&gt; (Query l, Var) -&gt; [Match]
+</span><a href="Data.Equality.Matching.html#ematch"><span class="hs-identifier hs-var hs-var">ematch</span></a></span></span><span> </span><span id="local-6989586621679077169"><span class="annot"><span class="annottext">Database l
+</span><a href="#local-6989586621679077169"><span class="hs-identifier hs-var">db</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679077170"><span class="annot"><span class="annottext">Query l
+</span><a href="#local-6989586621679077170"><span class="hs-identifier hs-var">q</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679077171"><span class="annot"><span class="annottext">Var
+</span><a href="#local-6989586621679077171"><span class="hs-identifier hs-var">root</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-62"></span><span>    </span><span class="hs-keyword">let</span><span>
+</span><span id="line-63"></span><span>        </span><span class="hs-comment">-- | Convert each substitution into a match by getting the class-id</span><span>
+</span><span id="line-64"></span><span>        </span><span class="hs-comment">-- where we matched from the subst</span><span>
+</span><span id="line-65"></span><span>        </span><span class="hs-comment">--</span><span>
+</span><span id="line-66"></span><span>        </span><span class="hs-comment">-- If the substitution is empty there is no match</span><span>
+</span><span id="line-67"></span><span>        </span><span class="annot"><a href="#local-6989586621679077172"><span class="hs-identifier hs-type">f</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Subst"><span class="hs-identifier hs-type">Subst</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-type">Match</span></a></span><span>
+</span><span id="line-68"></span><span>        </span><span id="local-6989586621679077172"><span class="annot"><span class="annottext">f :: Subst -&gt; Maybe Match
+</span><a href="#local-6989586621679077172"><span class="hs-identifier hs-var hs-var">f</span></a></span></span><span> </span><span id="local-6989586621679077173"><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679077173"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Subst -&gt; Bool
+</span><a href="Data.Equality.Matching.Database.html#nullSubst"><span class="hs-identifier hs-var">nullSubst</span></a></span><span> </span><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679077173"><span class="hs-identifier hs-var">s</span></a></span><span>
+</span><span id="line-69"></span><span>            </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe Match
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-70"></span><span>            </span><span class="hs-glyph">|</span><span> </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679077175"><span class="annot"><span class="annottext">found :: Int
+</span><a href="#local-6989586621679077175"><span class="hs-identifier hs-var hs-var">found</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Var -&gt; Subst -&gt; Int
+</span><a href="Data.Equality.Matching.Database.html#findSubst"><span class="hs-identifier hs-var">findSubst</span></a></span><span> </span><span class="annot"><span class="annottext">Var
+</span><a href="#local-6989586621679077171"><span class="hs-identifier hs-var">root</span></a></span><span> </span><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679077173"><span class="hs-identifier hs-var">s</span></a></span><span>
+</span><span id="line-71"></span><span>            </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Match -&gt; Maybe Match
+forall a. a -&gt; Maybe a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Subst -&gt; Int -&gt; Match
+</span><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-var">Match</span></a></span><span> </span><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679077173"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679077175"><span class="hs-identifier hs-var">found</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-72"></span><span>
+</span><span id="line-73"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">(Subst -&gt; Maybe Match) -&gt; [Subst] -&gt; [Match]
+forall a b. (a -&gt; Maybe b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">mapMaybe</span></span><span> </span><span class="annot"><span class="annottext">Subst -&gt; Maybe Match
+</span><a href="#local-6989586621679077172"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Database l -&gt; Query l -&gt; [Subst]
+forall (l :: * -&gt; *).
+Language l =&gt;
+Database l -&gt; Query l -&gt; [Subst]
+</span><a href="Data.Equality.Matching.Database.html#genericJoin"><span class="hs-identifier hs-var">genericJoin</span></a></span><span> </span><span class="annot"><span class="annottext">Database l
+</span><a href="#local-6989586621679077169"><span class="hs-identifier hs-var">db</span></a></span><span> </span><span class="annot"><span class="annottext">Query l
+</span><a href="#local-6989586621679077170"><span class="hs-identifier hs-var">q</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-74"></span><span>
+</span><span id="line-75"></span><span class="annot"><span class="hs-comment">-- | Convert an e-graph into a database</span></span><span>
+</span><span id="line-76"></span><span id="local-6989586621679077014"><span id="local-6989586621679077015"><span class="annot"><a href="Data.Equality.Matching.html#eGraphToDatabase"><span class="hs-identifier hs-type">eGraphToDatabase</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Language.html#Language"><span class="hs-identifier hs-type">Language</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077014"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier hs-type">EGraph</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077015"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077014"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Database"><span class="hs-identifier hs-type">Database</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077014"><span class="hs-identifier hs-type">l</span></a></span></span></span><span>
+</span><span id="line-77"></span><span id="eGraphToDatabase"><span class="annot"><span class="annottext">eGraphToDatabase :: forall (l :: * -&gt; *) a. Language l =&gt; EGraph a l -&gt; Database l
+</span><a href="Data.Equality.Matching.html#eGraphToDatabase"><span class="hs-identifier hs-var hs-var">eGraphToDatabase</span></a></span></span><span> </span><span id="local-6989586621679077195"><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679077195"><span class="hs-identifier hs-var">egr</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(ENode l -&gt; Int -&gt; Database l -&gt; Database l)
+-&gt; Database l -&gt; NodeMap l Int -&gt; Database l
+forall (l :: * -&gt; *) a b.
+Ord (l Int) =&gt;
+(ENode l -&gt; a -&gt; b -&gt; b) -&gt; b -&gt; NodeMap l a -&gt; b
+</span><a href="Data.Equality.Graph.Nodes.html#foldrWithKeyNM%27"><span class="hs-identifier hs-var">foldrWithKeyNM'</span></a></span><span> </span><span class="annot"><span class="annottext">ENode l -&gt; Int -&gt; Database l -&gt; Database l
+forall (l :: * -&gt; *).
+Language l =&gt;
+ENode l -&gt; Int -&gt; Database l -&gt; Database l
+</span><a href="#local-6989586621679077197"><span class="hs-identifier hs-var">addENodeToDB</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Map (Operator l) IntTrie -&gt; Database l
+forall (lang :: * -&gt; *).
+Map (Operator lang) IntTrie -&gt; Database lang
+</span><a href="Data.Equality.Matching.Database.html#DB"><span class="hs-identifier hs-var">DB</span></a></span><span> </span><span class="annot"><span class="annottext">Map (Operator l) IntTrie
+forall a. Monoid a =&gt; a
+</span><span class="hs-identifier hs-var">mempty</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679077195"><span class="hs-identifier hs-var">egr</span></a></span><span class="annot"><span class="annottext">EGraph a l -&gt; Lens' (EGraph a l) (NodeMap l Int) -&gt; NodeMap l Int
+forall s a. s -&gt; Lens' s a -&gt; a
+</span><a href="Data.Equality.Graph.Lens.html#%5E."><span class="hs-operator hs-var">^.</span></a></span><span class="annot"><span class="annottext">(NodeMap l Int -&gt; f (NodeMap l Int))
+-&gt; EGraph a l -&gt; f (EGraph a l)
+forall a (l :: * -&gt; *) (f :: * -&gt; *).
+Functor f =&gt;
+(NodeMap l Int -&gt; f (NodeMap l Int))
+-&gt; EGraph a l -&gt; f (EGraph a l)
+Lens' (EGraph a l) (NodeMap l Int)
+</span><a href="Data.Equality.Graph.Lens.html#_memo"><span class="hs-identifier hs-var">_memo</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-78"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-79"></span><span>
+</span><span id="line-80"></span><span>    </span><span class="hs-comment">-- Add an enode in an e-graph, given its class, to a database</span><span>
+</span><span id="line-81"></span><span>    </span><span id="local-6989586621679077032"><span class="annot"><a href="#local-6989586621679077197"><span class="hs-identifier hs-type">addENodeToDB</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Language.html#Language"><span class="hs-identifier hs-type">Language</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077032"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Nodes.html#ENode"><span class="hs-identifier hs-type">ENode</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077032"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassId"><span class="hs-identifier hs-type">ClassId</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Database"><span class="hs-identifier hs-type">Database</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077032"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Database"><span class="hs-identifier hs-type">Database</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077032"><span class="hs-identifier hs-type">l</span></a></span></span><span>
+</span><span id="line-82"></span><span>    </span><span id="local-6989586621679077197"><span class="annot"><span class="annottext">addENodeToDB :: forall (l :: * -&gt; *).
+Language l =&gt;
+ENode l -&gt; Int -&gt; Database l -&gt; Database l
+</span><a href="#local-6989586621679077197"><span class="hs-identifier hs-var hs-var">addENodeToDB</span></a></span></span><span> </span><span id="local-6989586621679077211"><span class="annot"><span class="annottext">ENode l
+</span><a href="#local-6989586621679077211"><span class="hs-identifier hs-var">enode</span></a></span></span><span> </span><span id="local-6989586621679077212"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679077212"><span class="hs-identifier hs-var">classid</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Database.html#DB"><span class="hs-identifier hs-type">DB</span></a></span><span> </span><span id="local-6989586621679077213"><span class="annot"><span class="annottext">Map (Operator l) IntTrie
+</span><a href="#local-6989586621679077213"><span class="hs-identifier hs-var">m</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-83"></span><span>        </span><span class="hs-comment">-- ROMES:TODO map find</span><span>
+</span><span id="line-84"></span><span>        </span><span class="hs-comment">-- Insert or create a relation R_f(i1,i2,...,in) for lang in which </span><span>
+</span><span id="line-85"></span><span>        </span><span class="annot"><span class="annottext">Map (Operator l) IntTrie -&gt; Database l
+forall (lang :: * -&gt; *).
+Map (Operator lang) IntTrie -&gt; Database lang
+</span><a href="Data.Equality.Matching.Database.html#DB"><span class="hs-identifier hs-var">DB</span></a></span><span> </span><span class="annot"><span class="annottext">(Map (Operator l) IntTrie -&gt; Database l)
+-&gt; Map (Operator l) IntTrie -&gt; Database l
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">(Maybe IntTrie -&gt; Maybe IntTrie)
+-&gt; Operator l
+-&gt; Map (Operator l) IntTrie
+-&gt; Map (Operator l) IntTrie
+forall k a.
+Ord k =&gt;
+(Maybe a -&gt; Maybe a) -&gt; k -&gt; Map k a -&gt; Map k a
+</span><span class="hs-identifier hs-var">M.alter</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">IntTrie -&gt; Maybe IntTrie
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">(IntTrie -&gt; Maybe IntTrie)
+-&gt; (Maybe IntTrie -&gt; IntTrie) -&gt; Maybe IntTrie -&gt; Maybe IntTrie
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Maybe IntTrie -&gt; IntTrie
+</span><a href="#local-6989586621679077216"><span class="hs-identifier hs-var">populate</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679077212"><span class="hs-identifier hs-var">classid</span></a></span><span class="annot"><span class="annottext">Int -&gt; [Int] -&gt; [Int]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span class="annot"><span class="annottext">ENode l -&gt; [Int]
+forall (l :: * -&gt; *). Traversable l =&gt; ENode l -&gt; [Int]
+</span><a href="Data.Equality.Graph.Nodes.html#children"><span class="hs-identifier hs-var">children</span></a></span><span> </span><span class="annot"><span class="annottext">ENode l
+</span><a href="#local-6989586621679077211"><span class="hs-identifier hs-var">enode</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ENode l -&gt; Operator l
+forall (l :: * -&gt; *). Traversable l =&gt; ENode l -&gt; Operator l
+</span><a href="Data.Equality.Graph.Nodes.html#operator"><span class="hs-identifier hs-var">operator</span></a></span><span> </span><span class="annot"><span class="annottext">ENode l
+</span><a href="#local-6989586621679077211"><span class="hs-identifier hs-var">enode</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Map (Operator l) IntTrie
+</span><a href="#local-6989586621679077213"><span class="hs-identifier hs-var">m</span></a></span><span>
+</span><span id="line-86"></span><span>
+</span><span id="line-87"></span><span>    </span><span class="hs-comment">-- Populate or create a triemap given the population D_x (ClassIds)</span><span>
+</span><span id="line-88"></span><span>    </span><span class="hs-comment">-- Insert remaining ids population doesn't exist, recursively merge tries with remaining ids</span><span>
+</span><span id="line-89"></span><span>    </span><span class="annot"><a href="#local-6989586621679077216"><span class="hs-identifier hs-type">populate</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassId"><span class="hs-identifier hs-type">ClassId</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#IntTrie"><span class="hs-identifier hs-type">IntTrie</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#IntTrie"><span class="hs-identifier hs-type">IntTrie</span></a></span><span>
+</span><span id="line-90"></span><span>    </span><span class="hs-comment">-- If trie map entry doesn't exist yet, populate an empty map with the remaining ids</span><span>
+</span><span id="line-91"></span><span>    </span><span id="local-6989586621679077216"><span class="annot"><span class="annottext">populate :: [Int] -&gt; Maybe IntTrie -&gt; IntTrie
+</span><a href="#local-6989586621679077216"><span class="hs-identifier hs-var hs-var">populate</span></a></span></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>     </span><span class="annot"><span class="annottext">Maybe IntTrie
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IntSet -&gt; IntMap IntTrie -&gt; IntTrie
+</span><a href="Data.Equality.Matching.Database.html#MkIntTrie"><span class="hs-identifier hs-var">MkIntTrie</span></a></span><span> </span><span class="annot"><span class="annottext">IntSet
+forall a. Monoid a =&gt; a
+</span><span class="hs-identifier hs-var">mempty</span></span><span> </span><span class="annot"><span class="annottext">IntMap IntTrie
+forall a. Monoid a =&gt; a
+</span><span class="hs-identifier hs-var">mempty</span></span><span>
+</span><span id="line-92"></span><span>    </span><span class="annot"><a href="#local-6989586621679077216"><span class="hs-identifier hs-var">populate</span></a></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679077220"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679077220"><span class="hs-identifier hs-var">x</span></a></span></span><span class="annot"><span class="hs-glyph hs-type">:</span></span><span id="local-6989586621679077221"><span class="annot"><span class="annottext">[Int]
+</span><a href="#local-6989586621679077221"><span class="hs-identifier hs-var">xs</span></a></span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe IntTrie
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IntSet -&gt; IntMap IntTrie -&gt; IntTrie
+</span><a href="Data.Equality.Matching.Database.html#MkIntTrie"><span class="hs-identifier hs-var">MkIntTrie</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; IntSet
+</span><span class="hs-identifier hs-var">IS.singleton</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679077220"><span class="hs-identifier hs-var">x</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(IntMap IntTrie -&gt; IntTrie) -&gt; IntMap IntTrie -&gt; IntTrie
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; IntTrie -&gt; IntMap IntTrie
+forall a. Int -&gt; a -&gt; IntMap a
+</span><span class="hs-identifier hs-var">IM.singleton</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679077220"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Int] -&gt; Maybe IntTrie -&gt; IntTrie
+</span><a href="#local-6989586621679077216"><span class="hs-identifier hs-var">populate</span></a></span><span> </span><span class="annot"><span class="annottext">[Int]
+</span><a href="#local-6989586621679077221"><span class="hs-identifier hs-var">xs</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe IntTrie
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span>
+</span><span id="line-93"></span><span>    </span><span class="hs-comment">-- If trie map entry already exists, populate the existing map with the remaining ids</span><span>
+</span><span id="line-94"></span><span>    </span><span class="annot"><a href="#local-6989586621679077216"><span class="hs-identifier hs-var">populate</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span>     </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679077224"><span class="annot"><span class="annottext">IntTrie
+</span><a href="#local-6989586621679077224"><span class="hs-identifier hs-var">it</span></a></span></span><span class="hs-special">)</span><span>              </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IntTrie
+</span><a href="#local-6989586621679077224"><span class="hs-identifier hs-var">it</span></a></span><span>
+</span><span id="line-95"></span><span>    </span><span class="annot"><a href="#local-6989586621679077216"><span class="hs-identifier hs-var">populate</span></a></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679077225"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679077225"><span class="hs-identifier hs-var">x</span></a></span></span><span class="annot"><span class="hs-glyph hs-type">:</span></span><span id="local-6989586621679077226"><span class="annot"><span class="annottext">[Int]
+</span><a href="#local-6989586621679077226"><span class="hs-identifier hs-var">xs</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Database.html#MkIntTrie"><span class="hs-identifier hs-type">MkIntTrie</span></a></span><span> </span><span id="local-6989586621679077227"><span class="annot"><span class="annottext">IntSet
+</span><a href="#local-6989586621679077227"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span id="local-6989586621679077228"><span class="annot"><span class="annottext">IntMap IntTrie
+</span><a href="#local-6989586621679077228"><span class="hs-identifier hs-var">m</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">IntSet -&gt; IntMap IntTrie -&gt; IntTrie
+</span><a href="Data.Equality.Matching.Database.html#MkIntTrie"><span class="hs-identifier hs-var">MkIntTrie</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679077225"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; IntSet -&gt; IntSet
+</span><span class="hs-operator hs-var">`IS.insert`</span></span><span> </span><span class="annot"><span class="annottext">IntSet
+</span><a href="#local-6989586621679077227"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(IntMap IntTrie -&gt; IntTrie) -&gt; IntMap IntTrie -&gt; IntTrie
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">(Maybe IntTrie -&gt; Maybe IntTrie)
+-&gt; Int -&gt; IntMap IntTrie -&gt; IntMap IntTrie
+forall a. (Maybe a -&gt; Maybe a) -&gt; Int -&gt; IntMap a -&gt; IntMap a
+</span><span class="hs-identifier hs-var">IM.alter</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">IntTrie -&gt; Maybe IntTrie
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">(IntTrie -&gt; Maybe IntTrie)
+-&gt; (Maybe IntTrie -&gt; IntTrie) -&gt; Maybe IntTrie -&gt; Maybe IntTrie
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Maybe IntTrie -&gt; IntTrie
+</span><a href="#local-6989586621679077216"><span class="hs-identifier hs-var">populate</span></a></span><span> </span><span class="annot"><span class="annottext">[Int]
+</span><a href="#local-6989586621679077226"><span class="hs-identifier hs-var">xs</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679077225"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">IntMap IntTrie
+</span><a href="#local-6989586621679077228"><span class="hs-identifier hs-var">m</span></a></span><span>
+</span><span id="line-96"></span><span class="hs-pragma">{-# INLINABLE</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#eGraphToDatabase"><span class="hs-pragma hs-type">eGraphToDatabase</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-97"></span><span>
+</span><span id="line-98"></span><span>
+</span><span id="line-99"></span><span class="annot"><span class="hs-comment">-- * Database related internals</span></span><span>
+</span><span id="line-100"></span><span>
+</span><span id="line-101"></span><span class="annot"><span class="hs-comment">-- | Auxiliary result in 'compileToQuery' algorithm</span></span><span>
+</span><span id="line-102"></span><span class="hs-keyword">data</span><span> </span><span id="AuxResult"><span class="annot"><a href="Data.Equality.Matching.html#AuxResult"><span class="hs-identifier hs-var">AuxResult</span></a></span></span><span> </span><span id="local-6989586621679077075"><span class="annot"><a href="#local-6989586621679077075"><span class="hs-identifier hs-type">lang</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-pragma">{-# UNPACK</span><span> </span><span class="hs-pragma">#-}</span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span> </span><span id="%3A~"><span class="annot"><a href="Data.Equality.Matching.html#%3A~"><span class="hs-operator hs-var">:~</span></a></span></span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Matching.Database.html#Atom"><span class="hs-identifier hs-type">Atom</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077075"><span class="hs-identifier hs-type">lang</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-103"></span><span>
+</span><span id="line-104"></span><span>
+</span><span id="line-105"></span><span class="hs-comment">-- | Compiles a 'Pattern' to a 'Query' and returns the query root variable with</span><span>
+</span><span id="line-106"></span><span class="hs-comment">-- it.</span><span>
+</span><span id="line-107"></span><span class="hs-comment">-- The root variable's substitutions are the e-classes where the pattern</span><span>
+</span><span id="line-108"></span><span class="hs-comment">-- matched</span><span>
+</span><span id="line-109"></span><span id="local-6989586621679077056"><span class="annot"><a href="Data.Equality.Matching.html#compileToQuery"><span class="hs-identifier hs-type">compileToQuery</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Traversable</span></span><span> </span><span class="annot"><a href="#local-6989586621679077056"><span class="hs-identifier hs-type">lang</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Pattern.html#Pattern"><span class="hs-identifier hs-type">Pattern</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077056"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Database.html#Query"><span class="hs-identifier hs-type">Query</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077056"><span class="hs-identifier hs-type">lang</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span class="hs-special">)</span></span><span>
+</span><span id="line-110"></span><span id="compileToQuery"><span class="annot"><span class="annottext">compileToQuery :: forall (lang :: * -&gt; *).
+Traversable lang =&gt;
+Pattern lang -&gt; ((Query lang, Var), VarsState)
+</span><a href="Data.Equality.Matching.html#compileToQuery"><span class="hs-identifier hs-var hs-var">compileToQuery</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Pattern.html#VariablePattern"><span class="hs-identifier hs-type">VariablePattern</span></a></span><span> </span><span id="local-6989586621679077236"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679077236"><span class="hs-identifier hs-var">n</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(State VarsState (Query lang, Var)
+ -&gt; VarsState -&gt; ((Query lang, Var), VarsState))
+-&gt; VarsState
+-&gt; State VarsState (Query lang, Var)
+-&gt; ((Query lang, Var), VarsState)
+forall a b c. (a -&gt; b -&gt; c) -&gt; b -&gt; a -&gt; c
+</span><span class="hs-identifier hs-var">flip</span></span><span> </span><span class="annot"><span class="annottext">State VarsState (Query lang, Var)
+-&gt; VarsState -&gt; ((Query lang, Var), VarsState)
+forall s a. State s a -&gt; s -&gt; (a, s)
+</span><span class="hs-identifier hs-var">runState</span></span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="Data.Equality.Matching.html#emptyVarsState"><span class="hs-identifier hs-var">emptyVarsState</span></a></span><span> </span><span class="annot"><span class="annottext">(State VarsState (Query lang, Var)
+ -&gt; ((Query lang, Var), VarsState))
+-&gt; State VarsState (Query lang, Var)
+-&gt; ((Query lang, Var), VarsState)
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-111"></span><span>  </span><span id="local-6989586621679077240"><span class="annot"><a href="#local-6989586621679077240"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">String -&gt; State VarsState Var
+</span><a href="Data.Equality.Matching.html#getVarName"><span class="hs-identifier hs-var">getVarName</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679077236"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-112"></span><span>  </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Database.html#SelectAllQuery"><span class="hs-identifier hs-type">SelectAllQuery</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077240"><span class="hs-identifier hs-type">v</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679077240"><span class="hs-identifier hs-type">v</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-113"></span><span class="annot"><a href="Data.Equality.Matching.html#compileToQuery"><span class="hs-identifier hs-var">compileToQuery</span></a></span><span> </span><span id="local-6989586621679077243"><span class="annot"><span class="annottext">Pattern lang
+</span><a href="#local-6989586621679077243"><span class="hs-identifier hs-var">pa</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-114"></span><span>
+</span><span id="line-115"></span><span>  </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679077244"><span class="annot"><span class="annottext">Var
+</span><a href="#local-6989586621679077244"><span class="hs-identifier hs-var">root</span></a></span></span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#%3A~"><span class="hs-operator hs-type">:~</span></a></span><span> </span><span id="local-6989586621679077245"><span class="annot"><span class="annottext">[Atom lang]
+</span><a href="#local-6989586621679077245"><span class="hs-identifier hs-var">atoms</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679077246"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679077246"><span class="hs-identifier hs-var">varsState</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">State VarsState (AuxResult lang)
+-&gt; VarsState -&gt; (AuxResult lang, VarsState)
+forall s a. State s a -&gt; s -&gt; (a, s)
+</span><span class="hs-identifier hs-var">runState</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Pattern lang -&gt; State VarsState (AuxResult lang)
+forall (lang :: * -&gt; *).
+Traversable lang =&gt;
+Pattern lang -&gt; State VarsState (AuxResult lang)
+</span><a href="#local-6989586621679077247"><span class="hs-identifier hs-var">aux</span></a></span><span> </span><span class="annot"><span class="annottext">Pattern lang
+</span><a href="#local-6989586621679077243"><span class="hs-identifier hs-var">pa</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="Data.Equality.Matching.html#emptyVarsState"><span class="hs-identifier hs-var">emptyVarsState</span></a></span><span>
+</span><span id="line-116"></span><span>   </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Var] -&gt; [Atom lang] -&gt; Query lang
+forall (lang :: * -&gt; *). [Var] -&gt; [Atom lang] -&gt; Query lang
+</span><a href="Data.Equality.Matching.Database.html#Query"><span class="hs-identifier hs-var">Query</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Var] -&gt; [Var]
+</span><a href="Data.Equality.Matching.html#nubVars"><span class="hs-identifier hs-var">nubVars</span></a></span><span> </span><span class="annot"><span class="annottext">([Var] -&gt; [Var]) -&gt; [Var] -&gt; [Var]
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">Var
+</span><a href="#local-6989586621679077244"><span class="hs-identifier hs-var">root</span></a></span><span class="annot"><span class="annottext">Var -&gt; [Var] -&gt; [Var]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span class="annot"><span class="annottext">VarsState -&gt; [Var]
+</span><a href="Data.Equality.Matching.html#userPatVars"><span class="hs-identifier hs-var">userPatVars</span></a></span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679077246"><span class="hs-identifier hs-var">varsState</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Atom lang]
+</span><a href="#local-6989586621679077245"><span class="hs-identifier hs-var">atoms</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Var
+</span><a href="#local-6989586621679077244"><span class="hs-identifier hs-var">root</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679077246"><span class="hs-identifier hs-var">varsState</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-117"></span><span>
+</span><span id="line-118"></span><span>    </span><span class="hs-keyword">where</span><span>
+</span><span id="line-119"></span><span>
+</span><span id="line-120"></span><span>        </span><span id="local-6989586621679077070"><span class="annot"><a href="#local-6989586621679077247"><span class="hs-identifier hs-type">aux</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Traversable</span></span><span> </span><span class="annot"><a href="#local-6989586621679077070"><span class="hs-identifier hs-type">lang</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Pattern.html#Pattern"><span class="hs-identifier hs-type">Pattern</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077070"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">State</span></span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.html#AuxResult"><span class="hs-identifier hs-type">AuxResult</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077070"><span class="hs-identifier hs-type">lang</span></a></span><span class="hs-special">)</span></span><span>
+</span><span id="line-121"></span><span>        </span><span id="local-6989586621679077247"><span class="annot"><span class="annottext">aux :: forall (lang :: * -&gt; *).
+Traversable lang =&gt;
+Pattern lang -&gt; State VarsState (AuxResult lang)
+</span><a href="#local-6989586621679077247"><span class="hs-identifier hs-var hs-var">aux</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Pattern.html#VariablePattern"><span class="hs-identifier hs-type">VariablePattern</span></a></span><span> </span><span id="local-6989586621679077271"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679077271"><span class="hs-identifier hs-var">x</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-122"></span><span>          </span><span id="local-6989586621679077272"><span class="annot"><a href="#local-6989586621679077272"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">String -&gt; State VarsState Var
+</span><a href="Data.Equality.Matching.html#getVarName"><span class="hs-identifier hs-var">getVarName</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679077271"><span class="hs-identifier hs-var">x</span></a></span><span>
+</span><span id="line-123"></span><span>          </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679077272"><span class="hs-identifier hs-type">v</span></a></span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#%3A~"><span class="hs-operator hs-type">:~</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span class="hs-special">)</span><span> </span><span class="hs-comment">-- from definition in relational e-matching paper (needed for as base case for recursion)</span><span>
+</span><span id="line-124"></span><span>        </span><span class="annot"><a href="#local-6989586621679077247"><span class="hs-identifier hs-var">aux</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Pattern.html#NonVariablePattern"><span class="hs-identifier hs-type">NonVariablePattern</span></a></span><span> </span><span id="local-6989586621679077274"><span class="annot"><span class="annottext">lang (Pattern lang)
+</span><a href="#local-6989586621679077274"><span class="hs-identifier hs-var">p</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-125"></span><span>            </span><span id="local-6989586621679077275"><span class="annot"><a href="#local-6989586621679077275"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">State VarsState Var
+</span><a href="Data.Equality.Matching.html#nextVar"><span class="hs-identifier hs-var">nextVar</span></a></span><span>
+</span><span id="line-126"></span><span>            </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">toList</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span id="local-6989586621679077277"><span class="annot"><a href="#local-6989586621679077277"><span class="hs-identifier hs-var">auxs</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">traverse</span></span><span> </span><span class="annot"><a href="#local-6989586621679077247"><span class="hs-identifier hs-type">aux</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077274"><span class="hs-identifier hs-type">p</span></a></span><span>
+</span><span id="line-127"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679077279"><span class="annot"><a href="#local-6989586621679077279"><span class="hs-identifier hs-var hs-var">boundVars</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(AuxResult lang -&gt; Var) -&gt; [AuxResult lang] -&gt; [Var]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span class="hs-special">(</span><span id="local-6989586621679077280"><span class="annot"><span class="annottext">Var
+</span><a href="#local-6989586621679077280"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#%3A~"><span class="hs-operator hs-type">:~</span></a></span><span> </span><span class="annot"><span class="annottext">[Atom lang]
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Var
+</span><a href="#local-6989586621679077280"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[AuxResult lang]
+</span><a href="#local-6989586621679077277"><span class="hs-identifier hs-var">auxs</span></a></span><span>
+</span><span id="line-128"></span><span>                </span><span id="local-6989586621679077281"><span class="annot"><a href="#local-6989586621679077281"><span class="hs-identifier hs-var hs-var">atoms</span></a></span></span><span>     </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[[Atom lang]] -&gt; [Atom lang]
+forall (m :: * -&gt; *) a. Monad m =&gt; m (m a) -&gt; m a
+</span><span class="hs-identifier hs-var">join</span></span><span> </span><span class="annot"><span class="annottext">([[Atom lang]] -&gt; [Atom lang]) -&gt; [[Atom lang]] -&gt; [Atom lang]
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">(AuxResult lang -&gt; [Atom lang])
+-&gt; [AuxResult lang] -&gt; [[Atom lang]]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Var
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#%3A~"><span class="hs-operator hs-type">:~</span></a></span><span> </span><span id="local-6989586621679077282"><span class="annot"><span class="annottext">[Atom lang]
+</span><a href="#local-6989586621679077282"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Atom lang]
+</span><a href="#local-6989586621679077282"><span class="hs-identifier hs-var">a</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[AuxResult lang]
+</span><a href="#local-6989586621679077277"><span class="hs-identifier hs-var">auxs</span></a></span><span>
+</span><span id="line-129"></span><span>                </span><span class="hs-comment">-- Number of bound vars should match number of children of this</span><span>
+</span><span id="line-130"></span><span>                </span><span class="hs-comment">-- lang. We can traverse the pattern and replace sub-patterns with</span><span>
+</span><span id="line-131"></span><span>                </span><span class="hs-comment">-- their corresponding bound variable</span><span>
+</span><span id="line-132"></span><span>                </span><span id="local-6989586621679077283"><span class="annot"><a href="#local-6989586621679077283"><span class="hs-identifier hs-var hs-var">p'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">State Int (lang Var) -&gt; Int -&gt; lang Var
+forall s a. State s a -&gt; s -&gt; a
+</span><span class="hs-identifier hs-var">evalState</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">lang (Pattern lang) -&gt; [Var] -&gt; State Int (lang Var)
+forall (lang :: * -&gt; *).
+Traversable lang =&gt;
+lang (Pattern lang) -&gt; [Var] -&gt; State Int (lang Var)
+</span><a href="#local-6989586621679077285"><span class="hs-identifier hs-var">subPatsToVars</span></a></span><span> </span><span class="annot"><span class="annottext">lang (Pattern lang)
+</span><a href="#local-6989586621679077274"><span class="hs-identifier hs-var">p</span></a></span><span> </span><span class="annot"><span class="annottext">[Var]
+</span><a href="#local-6989586621679077279"><span class="hs-identifier hs-var">boundVars</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-133"></span><span>            </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679077275"><span class="hs-identifier hs-type">v</span></a></span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#%3A~"><span class="hs-operator hs-type">:~</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Database.html#Atom"><span class="hs-identifier hs-type">Atom</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Database.html#CVar"><span class="hs-identifier hs-type">CVar</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077275"><span class="hs-identifier hs-type">v</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">fmap</span></span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#CVar"><span class="hs-identifier hs-type">CVar</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077283"><span class="hs-identifier hs-type">p'</span></a></span><span class="hs-special">)</span><span class="annot"><span class="hs-glyph hs-type">:</span></span><span class="annot"><a href="#local-6989586621679077281"><span class="hs-identifier hs-type">atoms</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-134"></span><span>                </span><span class="hs-keyword">where</span><span>
+</span><span id="line-135"></span><span>                    </span><span class="hs-comment">-- State keeps track of the index of the variable we're</span><span>
+</span><span id="line-136"></span><span>                    </span><span class="hs-comment">-- taking from the bound vars array</span><span>
+</span><span id="line-137"></span><span>                    </span><span id="local-6989586621679077087"><span class="annot"><a href="#local-6989586621679077285"><span class="hs-identifier hs-type">subPatsToVars</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Traversable</span></span><span> </span><span class="annot"><a href="#local-6989586621679077087"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679077087"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Pattern.html#Pattern"><span class="hs-identifier hs-type">Pattern</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077087"><span class="hs-identifier hs-type">lang</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">State</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679077087"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span class="hs-special">)</span></span><span>
+</span><span id="line-138"></span><span>                    </span><span id="local-6989586621679077285"><span class="annot"><span class="annottext">subPatsToVars :: forall (lang :: * -&gt; *).
+Traversable lang =&gt;
+lang (Pattern lang) -&gt; [Var] -&gt; State Int (lang Var)
+</span><a href="#local-6989586621679077285"><span class="hs-identifier hs-var hs-var">subPatsToVars</span></a></span></span><span> </span><span id="local-6989586621679077302"><span class="annot"><span class="annottext">lang (Pattern lang)
+</span><a href="#local-6989586621679077302"><span class="hs-identifier hs-var">p'</span></a></span></span><span> </span><span id="local-6989586621679077303"><span class="annot"><span class="annottext">[Var]
+</span><a href="#local-6989586621679077303"><span class="hs-identifier hs-var">boundVars</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Pattern lang -&gt; StateT Int Identity Var)
+-&gt; lang (Pattern lang) -&gt; StateT Int Identity (lang Var)
+forall (t :: * -&gt; *) (f :: * -&gt; *) a b.
+(Traversable t, Applicative f) =&gt;
+(a -&gt; f b) -&gt; t a -&gt; f (t b)
+forall (f :: * -&gt; *) a b.
+Applicative f =&gt;
+(a -&gt; f b) -&gt; lang a -&gt; f (lang b)
+</span><span class="hs-identifier hs-var">traverse</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">StateT Int Identity Var -&gt; Pattern lang -&gt; StateT Int Identity Var
+forall a b. a -&gt; b -&gt; a
+</span><span class="hs-identifier hs-var">const</span></span><span> </span><span class="annot"><span class="annottext">(StateT Int Identity Var
+ -&gt; Pattern lang -&gt; StateT Int Identity Var)
+-&gt; StateT Int Identity Var
+-&gt; Pattern lang
+-&gt; StateT Int Identity Var
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Var]
+</span><a href="#local-6989586621679077303"><span class="hs-identifier hs-var">boundVars</span></a></span><span> </span><span class="annot"><span class="annottext">[Var] -&gt; Int -&gt; Var
+forall a. HasCallStack =&gt; [a] -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">!!</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Var) -&gt; StateT Int Identity Int -&gt; StateT Int Identity Var
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-operator hs-var">&lt;$&gt;</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">StateT Int Identity Int
+forall (m :: * -&gt; *) s. Monad m =&gt; StateT s m s
+</span><span class="hs-identifier hs-var">get</span></span><span> </span><span class="annot"><span class="annottext">StateT Int Identity Int
+-&gt; (Int -&gt; StateT Int Identity Int) -&gt; StateT Int Identity Int
+forall a b.
+StateT Int Identity a
+-&gt; (a -&gt; StateT Int Identity b) -&gt; StateT Int Identity b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; (a -&gt; m b) -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;=</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679077308"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679077308"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Int) -&gt; StateT Int Identity ()
+forall (m :: * -&gt; *) s. Monad m =&gt; (s -&gt; s) -&gt; StateT s m ()
+</span><span class="hs-identifier hs-var">modify'</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">StateT Int Identity ()
+-&gt; StateT Int Identity Int -&gt; StateT Int Identity Int
+forall a b.
+StateT Int Identity a
+-&gt; StateT Int Identity b -&gt; StateT Int Identity b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; m b -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; StateT Int Identity Int
+forall a. a -&gt; StateT Int Identity a
+forall (m :: * -&gt; *) a. Monad m =&gt; a -&gt; m a
+</span><span class="hs-identifier hs-var">return</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679077308"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">lang (Pattern lang)
+</span><a href="#local-6989586621679077302"><span class="hs-identifier hs-var">p'</span></a></span><span>
+</span><span id="line-139"></span><span class="hs-pragma">{-# INLINABLE</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#compileToQuery"><span class="hs-pragma hs-type">compileToQuery</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-140"></span><span>
+</span><span id="line-141"></span><span class="hs-comment">--------------------------------------------------------------------------------</span><span>
+</span><span id="line-142"></span><span class="annot"><span class="hs-comment">-- ** Vars utils for compileToQuery</span></span><span>
+</span><span id="line-143"></span><span class="hs-comment">--------------------------------------------------------------------------------</span><span>
+</span><span id="line-144"></span><span>
+</span><span id="line-145"></span><span class="annot"><span class="hs-comment">-- | Map user-given Variable names to internal 'Var's plus a counter</span></span><span>
+</span><span id="line-146"></span><span class="hs-keyword">data</span><span> </span><span id="VarsState"><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-var">VarsState</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="VarsState"><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-var">VarsState</span></a></span></span><span>
+</span><span id="line-147"></span><span>  </span><span class="hs-special">{</span><span> </span><span id="varNames"><span class="annot"><span class="annottext">VarsState -&gt; Map String Var
+</span><a href="Data.Equality.Matching.html#varNames"><span class="hs-identifier hs-var hs-var">varNames</span></a></span></span><span>  </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">M.Map</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-148"></span><span>  </span><span class="hs-special">,</span><span> </span><span id="nextVarId"><span class="annot"><span class="annottext">VarsState -&gt; Int
+</span><a href="Data.Equality.Matching.html#nextVarId"><span class="hs-identifier hs-var hs-var">nextVarId</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-149"></span><span>  </span><span class="hs-special">}</span><span>
+</span><span id="line-150"></span><span>
+</span><span id="line-151"></span><span class="annot"><span class="hs-comment">-- | An empty 'VarsState'</span></span><span>
+</span><span id="line-152"></span><span class="annot"><a href="Data.Equality.Matching.html#emptyVarsState"><span class="hs-identifier hs-type">emptyVarsState</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span>
+</span><span id="line-153"></span><span id="emptyVarsState"><span class="annot"><span class="annottext">emptyVarsState :: VarsState
+</span><a href="Data.Equality.Matching.html#emptyVarsState"><span class="hs-identifier hs-var hs-var">emptyVarsState</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Map String Var -&gt; Int -&gt; VarsState
+</span><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-var">VarsState</span></a></span><span> </span><span class="annot"><span class="annottext">Map String Var
+forall a. Monoid a =&gt; a
+</span><span class="hs-identifier hs-var">mempty</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-154"></span><span>
+</span><span id="line-155"></span><span class="annot"><span class="hs-comment">-- | Compute the next internal 'Var' from the current 'VarNameMap'</span></span><span>
+</span><span id="line-156"></span><span class="annot"><a href="Data.Equality.Matching.html#nextVar"><span class="hs-identifier hs-type">nextVar</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">State</span></span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span>
+</span><span id="line-157"></span><span id="nextVar"><span class="annot"><span class="annottext">nextVar :: State VarsState Var
+</span><a href="Data.Equality.Matching.html#nextVar"><span class="hs-identifier hs-var hs-var">nextVar</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-158"></span><span>  </span><span id="local-6989586621679077313"><span class="annot"><a href="#local-6989586621679077313"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">(VarsState -&gt; Int) -&gt; StateT VarsState Identity Int
+forall (m :: * -&gt; *) s a. Monad m =&gt; (s -&gt; a) -&gt; StateT s m a
+</span><span class="hs-identifier hs-var">gets</span></span><span> </span><span class="annot"><span class="annottext">VarsState -&gt; Int
+</span><a href="Data.Equality.Matching.html#nextVarId"><span class="hs-identifier hs-var">nextVarId</span></a></span><span>
+</span><span id="line-159"></span><span>  </span><span class="annot"><span class="hs-identifier hs-type">modify'</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679077315"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679077315"><span class="hs-identifier hs-var">vs</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679077315"><span class="hs-identifier hs-var">vs</span></a></span><span class="hs-special">{</span><span class="annot"><a href="Data.Equality.Matching.html#nextVarId"><span class="hs-identifier hs-var">nextVarId</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#nextVarId"><span class="hs-identifier hs-var">nextVarId</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077315"><span class="hs-identifier hs-type">vs</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">}</span><span class="hs-special">)</span><span>
+</span><span id="line-160"></span><span>  </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Database.html#MatchVar"><span class="hs-identifier hs-type">MatchVar</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077313"><span class="hs-identifier hs-type">n</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-161"></span><span>
+</span><span id="line-162"></span><span class="annot"><span class="hs-comment">-- | Add a name to the 'VarNameMap' and get the resulting 'Var'.</span></span><span>
+</span><span id="line-163"></span><span class="annot"><a href="Data.Equality.Matching.html#getVarName"><span class="hs-identifier hs-type">getVarName</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">State</span></span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span>
+</span><span id="line-164"></span><span id="getVarName"><span class="annot"><span class="annottext">getVarName :: String -&gt; State VarsState Var
+</span><a href="Data.Equality.Matching.html#getVarName"><span class="hs-identifier hs-var hs-var">getVarName</span></a></span></span><span> </span><span id="local-6989586621679077317"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679077317"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-165"></span><span>  </span><span id="local-6989586621679077318"><span class="annot"><a href="#local-6989586621679077318"><span class="hs-identifier hs-var">vm</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">(VarsState -&gt; Map String Var)
+-&gt; StateT VarsState Identity (Map String Var)
+forall (m :: * -&gt; *) s a. Monad m =&gt; (s -&gt; a) -&gt; StateT s m a
+</span><span class="hs-identifier hs-var">gets</span></span><span> </span><span class="annot"><span class="annottext">VarsState -&gt; Map String Var
+</span><a href="Data.Equality.Matching.html#varNames"><span class="hs-identifier hs-var">varNames</span></a></span><span>
+</span><span id="line-166"></span><span>  </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.lookup</span></span><span> </span><span class="annot"><a href="#local-6989586621679077317"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077318"><span class="hs-identifier hs-type">vm</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-167"></span><span>    </span><span class="annot"><span class="annottext">Maybe Var
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-168"></span><span>      </span><span id="local-6989586621679077320"><span class="annot"><a href="#local-6989586621679077320"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">State VarsState Var
+</span><a href="Data.Equality.Matching.html#nextVar"><span class="hs-identifier hs-var">nextVar</span></a></span><span>
+</span><span id="line-169"></span><span>      </span><span class="annot"><span class="hs-identifier hs-type">modify'</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679077321"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679077321"><span class="hs-identifier hs-var">vs</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679077321"><span class="hs-identifier hs-var">vs</span></a></span><span class="hs-special">{</span><span class="annot"><a href="Data.Equality.Matching.html#varNames"><span class="hs-identifier hs-var">varNames</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.insert</span></span><span> </span><span class="annot"><a href="#local-6989586621679077317"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077320"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.html#varNames"><span class="hs-identifier hs-var">varNames</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077321"><span class="hs-identifier hs-type">vs</span></a></span><span class="hs-special">)</span><span class="hs-special">}</span><span class="hs-special">)</span><span>
+</span><span id="line-170"></span><span>      </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="annot"><a href="#local-6989586621679077320"><span class="hs-identifier hs-type">n</span></a></span><span>
+</span><span id="line-171"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679077323"><span class="annot"><span class="annottext">Var
+</span><a href="#local-6989586621679077323"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-172"></span><span>      </span><span class="annot"><span class="annottext">Var -&gt; State VarsState Var
+forall a. a -&gt; StateT VarsState Identity a
+forall (m :: * -&gt; *) a. Monad m =&gt; a -&gt; m a
+</span><span class="hs-identifier hs-var">return</span></span><span> </span><span class="annot"><span class="annottext">Var
+</span><a href="#local-6989586621679077323"><span class="hs-identifier hs-var">v</span></a></span><span>
+</span><span id="line-173"></span><span>
+</span><span id="line-174"></span><span class="annot"><a href="Data.Equality.Matching.html#findVarName"><span class="hs-identifier hs-type">findVarName</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span>
+</span><span id="line-175"></span><span id="findVarName"><span class="annot"><span class="annottext">findVarName :: VarsState -&gt; String -&gt; Var
+</span><a href="Data.Equality.Matching.html#findVarName"><span class="hs-identifier hs-var hs-var">findVarName</span></a></span></span><span> </span><span id="local-6989586621679077324"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679077324"><span class="hs-identifier hs-var">vs</span></a></span></span><span> </span><span id="local-6989586621679077325"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679077325"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">VarsState -&gt; Map String Var
+</span><a href="Data.Equality.Matching.html#varNames"><span class="hs-identifier hs-var">varNames</span></a></span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679077324"><span class="hs-identifier hs-var">vs</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Map String Var -&gt; String -&gt; Var
+forall k a. Ord k =&gt; Map k a -&gt; k -&gt; a
+</span><span class="hs-operator hs-var">M.!</span></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679077325"><span class="hs-identifier hs-var">s</span></a></span><span>
+</span><span id="line-176"></span><span>
+</span><span id="line-177"></span><span class="annot"><span class="hs-comment">-- | Return the variables given in a pattern by a user, from the 'VarsState'</span></span><span>
+</span><span id="line-178"></span><span class="annot"><a href="Data.Equality.Matching.html#userPatVars"><span class="hs-identifier hs-type">userPatVars</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-179"></span><span id="userPatVars"><span class="annot"><span class="annottext">userPatVars :: VarsState -&gt; [Var]
+</span><a href="Data.Equality.Matching.html#userPatVars"><span class="hs-identifier hs-var hs-var">userPatVars</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Map String Var -&gt; [Var]
+forall k a. Map k a -&gt; [a]
+</span><span class="hs-identifier hs-var">M.elems</span></span><span> </span><span class="annot"><span class="annottext">(Map String Var -&gt; [Var])
+-&gt; (VarsState -&gt; Map String Var) -&gt; VarsState -&gt; [Var]
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">VarsState -&gt; Map String Var
+</span><a href="Data.Equality.Matching.html#varNames"><span class="hs-identifier hs-var">varNames</span></a></span><span>
+</span><span id="line-180"></span><span>
+</span><span id="line-181"></span><span class="annot"><span class="hs-comment">-- | Deduplicate list of pattern Vars</span></span><span>
+</span><span id="line-182"></span><span class="annot"><a href="Data.Equality.Matching.html#nubVars"><span class="hs-identifier hs-type">nubVars</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span class="hs-special">]</span><span>
+</span><span id="line-183"></span><span id="nubVars"><span class="annot"><span class="annottext">nubVars :: [Var] -&gt; [Var]
+</span><a href="Data.Equality.Matching.html#nubVars"><span class="hs-identifier hs-var hs-var">nubVars</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; [Var]
+forall a b. Coercible a b =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">coerce</span></span><span> </span><span class="annot"><span class="annottext">([Int] -&gt; [Var]) -&gt; ([Var] -&gt; [Int]) -&gt; [Var] -&gt; [Var]
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; [Int]
+</span><span class="hs-identifier hs-var">nubInt</span></span><span> </span><span class="annot"><span class="annottext">([Int] -&gt; [Int]) -&gt; ([Var] -&gt; [Int]) -&gt; [Var] -&gt; [Int]
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">[Var] -&gt; [Int]
+forall a b. Coercible a b =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">coerce</span></span><span>
+</span><span id="line-184"></span></pre></body></html>

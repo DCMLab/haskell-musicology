@@ -1,0 +1,449 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE ViewPatterns #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE MonoLocalBinds #-}</span><span>
+</span><span id="line-4"></span><span class="annot"><span class="hs-comment">{-|
+   Given an e-graph representing expressions of our language, we might want to
+   extract, out of all expressions represented by some equivalence class, /the best/
+   expression (according to a 'CostFunction') represented by that class
+
+   The function 'extractBest' allows us to do exactly that: get the best
+   expression represented in an e-class of an e-graph given a 'CostFunction'
+ -}</span></span><span>
+</span><span id="line-12"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html"><span class="hs-identifier">Data.Equality.Extraction</span></a></span><span>
+</span><span id="line-13"></span><span>  </span><span class="hs-special">(</span><span>
+</span><span id="line-14"></span><span>  </span><span class="annot"><span class="hs-comment">-- * Extraction</span></span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><a href="Data.Equality.Extraction.html#extractBest"><span class="hs-identifier">extractBest</span></a></span><span>
+</span><span id="line-16"></span><span>
+</span><span id="line-17"></span><span>  </span><span class="annot"><span class="hs-comment">-- * Cost</span></span><span>
+</span><span id="line-18"></span><span>  </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#CostFunction"><span class="hs-identifier">CostFunction</span></a></span><span>
+</span><span id="line-19"></span><span>  </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#costOnly"><span class="hs-identifier">costOnly</span></a></span><span>
+</span><span id="line-20"></span><span>  </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#depthCost"><span class="hs-identifier">depthCost</span></a></span><span>
+</span><span id="line-21"></span><span>  </span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-22"></span><span>
+</span><span id="line-23"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Set</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">S</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.IntMap.Strict</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">IM</span></span><span>
+</span><span id="line-25"></span><span>
+</span><span id="line-26"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html"><span class="hs-identifier">Data.Equality.Graph.Internal</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier">EGraph</span></a></span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Graph.Internal.html#classes"><span class="hs-identifier">classes</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-27"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Utils.html"><span class="hs-identifier">Data.Equality.Utils</span></a></span><span>
+</span><span id="line-28"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.html"><span class="hs-identifier">Data.Equality.Graph</span></a></span><span>
+</span><span id="line-29"></span><span>
+</span><span id="line-30"></span><span class="hs-comment">-- vvvv and necessarily all the best sub-expressions from children equilalence classes</span><span>
+</span><span id="line-31"></span><span>
+</span><span id="line-32"></span><span class="hs-comment">-- | Extract the /best/ expression from an equivalence class according to a</span><span>
+</span><span id="line-33"></span><span class="hs-comment">-- 'CostFunction'</span><span>
+</span><span id="line-34"></span><span class="hs-comment">--</span><span>
+</span><span id="line-35"></span><span class="hs-comment">-- @</span><span>
+</span><span id="line-36"></span><span class="hs-comment">-- (i, egr) = ...</span><span>
+</span><span id="line-37"></span><span class="hs-comment">--    i &lt;- represent expr</span><span>
+</span><span id="line-38"></span><span class="hs-comment">--            ...</span><span>
+</span><span id="line-39"></span><span class="hs-comment">--</span><span>
+</span><span id="line-40"></span><span class="hs-comment">-- bestExpr = extractBest egr 'depthCost' i</span><span>
+</span><span id="line-41"></span><span class="hs-comment">-- @</span><span>
+</span><span id="line-42"></span><span class="hs-comment">--</span><span>
+</span><span id="line-43"></span><span class="hs-comment">-- For a real example you might want to check out the source code of 'Data.Equality.Saturation.equalitySaturation''</span><span>
+</span><span id="line-44"></span><span class="annot"><a href="Data.Equality.Extraction.html#extractBest"><span class="hs-identifier hs-type">extractBest</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679077807"><span class="annot"><a href="#local-6989586621679077807"><span class="hs-identifier hs-type">anl</span></a></span></span><span> </span><span id="local-6989586621679077804"><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span></span><span> </span><span id="local-6989586621679077806"><span class="annot"><a href="#local-6989586621679077806"><span class="hs-identifier hs-type">cost</span></a></span></span><span>
+</span><span id="line-45"></span><span>             </span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Language.html#Language"><span class="hs-identifier hs-type">Language</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679077806"><span class="hs-identifier hs-type">cost</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-46"></span><span>            </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier hs-type">EGraph</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077807"><span class="hs-identifier hs-type">anl</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span>            </span><span class="annot"><span class="hs-comment">-- ^ The e-graph out of which we are extracting an expression</span></span><span>
+</span><span id="line-47"></span><span>            </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#CostFunction"><span class="hs-identifier hs-type">CostFunction</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077807"><span class="hs-identifier hs-type">anl</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077806"><span class="hs-identifier hs-type">cost</span></a></span><span> </span><span class="annot"><span class="hs-comment">-- ^ The cost function to define /best/</span></span><span>
+</span><span id="line-48"></span><span>            </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassId"><span class="hs-identifier hs-type">ClassId</span></a></span><span>                    </span><span class="annot"><span class="hs-comment">-- ^ The e-class from which we'll extract the expression</span></span><span>
+</span><span id="line-49"></span><span>            </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Utils.html#Fix"><span class="hs-identifier hs-type">Fix</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span>                   </span><span class="annot"><span class="hs-comment">-- ^ The resulting /best/ expression, in its fixed point form.</span></span><span>
+</span><span id="line-50"></span><span id="extractBest"><span class="annot"><span class="annottext">extractBest :: forall anl (lang :: * -&gt; *) cost.
+(Language lang, Ord cost) =&gt;
+EGraph anl lang
+-&gt; CostFunction anl lang cost -&gt; ClassId -&gt; Fix lang
+</span><a href="Data.Equality.Extraction.html#extractBest"><span class="hs-identifier hs-var hs-var">extractBest</span></a></span></span><span> </span><span id="local-6989586621679077926"><span class="annot"><span class="annottext">EGraph anl lang
+</span><a href="#local-6989586621679077926"><span class="hs-identifier hs-var">egr</span></a></span></span><span> </span><span id="local-6989586621679077927"><span class="annot"><span class="annottext">CostFunction anl lang cost
+</span><a href="#local-6989586621679077927"><span class="hs-identifier hs-var">cost</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(ClassId -&gt; EGraph anl lang -&gt; ClassId)
+-&gt; EGraph anl lang -&gt; ClassId -&gt; ClassId
+forall a b c. (a -&gt; b -&gt; c) -&gt; b -&gt; a -&gt; c
+</span><span class="hs-identifier hs-var">flip</span></span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; EGraph anl lang -&gt; ClassId
+forall a (l :: * -&gt; *). ClassId -&gt; EGraph a l -&gt; ClassId
+</span><a href="Data.Equality.Graph.html#find"><span class="hs-identifier hs-var">find</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph anl lang
+</span><a href="#local-6989586621679077926"><span class="hs-identifier hs-var">egr</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span id="local-6989586621679077930"><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679077930"><span class="hs-identifier hs-var">i</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-51"></span><span>
+</span><span id="line-52"></span><span>    </span><span class="hs-comment">-- Use `egg`s strategy of find costs for all possible classes and then just</span><span>
+</span><span id="line-53"></span><span>    </span><span class="hs-comment">-- picking up the best from the target e-class.  In practice this shouldn't</span><span>
+</span><span id="line-54"></span><span>    </span><span class="hs-comment">-- find the cost of unused nodes because the &quot;topmost&quot; e-class will be the</span><span>
+</span><span id="line-55"></span><span>    </span><span class="hs-comment">-- target, and all sub-classes must be calculated?</span><span>
+</span><span id="line-56"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679077931"><span class="annot"><span class="annottext">allCosts :: ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077931"><span class="hs-identifier hs-var hs-var">allCosts</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ClassIdMap (EClass anl lang)
+-&gt; ClassIdMap (CostWithExpr lang cost)
+-&gt; ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077932"><span class="hs-identifier hs-var">findCosts</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">EGraph anl lang -&gt; ClassIdMap (EClass anl lang)
+forall analysis (language :: * -&gt; *).
+EGraph analysis language -&gt; ClassIdMap (EClass analysis language)
+</span><a href="Data.Equality.Graph.Internal.html#classes"><span class="hs-identifier hs-var">classes</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph anl lang
+</span><a href="#local-6989586621679077926"><span class="hs-identifier hs-var">egr</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+forall a. Monoid a =&gt; a
+</span><span class="hs-identifier hs-var">mempty</span></span><span>
+</span><span id="line-57"></span><span>
+</span><span id="line-58"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ClassId
+-&gt; ClassIdMap (CostWithExpr lang cost)
+-&gt; Maybe (CostWithExpr lang cost)
+forall (lang :: * -&gt; *) a.
+ClassId
+-&gt; ClassIdMap (CostWithExpr lang a) -&gt; Maybe (CostWithExpr lang a)
+</span><a href="Data.Equality.Extraction.html#findBest"><span class="hs-identifier hs-var">findBest</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679077930"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077931"><span class="hs-identifier hs-var">allCosts</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-59"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">cost
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span id="local-6989586621679077935"><span class="annot"><span class="annottext">Fix lang
+</span><a href="#local-6989586621679077935"><span class="hs-identifier hs-var">n</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Fix lang
+</span><a href="#local-6989586621679077935"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-60"></span><span>        </span><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>    </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; Fix lang
+forall a. HasCallStack =&gt; [Char] -&gt; a
+</span><span class="hs-identifier hs-var">error</span></span><span> </span><span class="annot"><span class="annottext">([Char] -&gt; Fix lang) -&gt; [Char] -&gt; Fix lang
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">[Char]
+</span><span class="hs-string">&quot;Couldn't find a best node for e-class &quot;</span></span><span> </span><span class="annot"><span class="annottext">[Char] -&gt; [Char] -&gt; [Char]
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; [Char]
+forall a. Show a =&gt; a -&gt; [Char]
+</span><span class="hs-identifier hs-var">show</span></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679077930"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-61"></span><span>
+</span><span id="line-62"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-63"></span><span>
+</span><span id="line-64"></span><span>    </span><span class="hs-comment">-- | Find the lowest cost of all e-classes in an e-graph in an extraction</span><span>
+</span><span id="line-65"></span><span>    </span><span class="annot"><a href="#local-6989586621679077932"><span class="hs-identifier hs-type">findCosts</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassIdMap"><span class="hs-identifier hs-type">ClassIdMap</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Graph.Classes.html#EClass"><span class="hs-identifier hs-type">EClass</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077807"><span class="hs-identifier hs-type">anl</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassIdMap"><span class="hs-identifier hs-type">ClassIdMap</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077806"><span class="hs-identifier hs-type">cost</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassIdMap"><span class="hs-identifier hs-type">ClassIdMap</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077806"><span class="hs-identifier hs-type">cost</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-66"></span><span>    </span><span id="local-6989586621679077932"><span class="annot"><span class="annottext">findCosts :: ClassIdMap (EClass anl lang)
+-&gt; ClassIdMap (CostWithExpr lang cost)
+-&gt; ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077932"><span class="hs-identifier hs-var hs-var">findCosts</span></a></span></span><span> </span><span id="local-6989586621679077938"><span class="annot"><span class="annottext">ClassIdMap (EClass anl lang)
+</span><a href="#local-6989586621679077938"><span class="hs-identifier hs-var">eclasses</span></a></span></span><span> </span><span id="local-6989586621679077939"><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077939"><span class="hs-identifier hs-var">current</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-67"></span><span>
+</span><span id="line-68"></span><span>      </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679077940"><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679077940"><span class="hs-identifier hs-var">modified</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679077941"><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077941"><span class="hs-identifier hs-var">updated</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">((Bool, ClassIdMap (CostWithExpr lang cost))
+ -&gt; ClassId
+ -&gt; EClass anl lang
+ -&gt; (Bool, ClassIdMap (CostWithExpr lang cost)))
+-&gt; (Bool, ClassIdMap (CostWithExpr lang cost))
+-&gt; ClassIdMap (EClass anl lang)
+-&gt; (Bool, ClassIdMap (CostWithExpr lang cost))
+forall a b. (a -&gt; ClassId -&gt; b -&gt; a) -&gt; a -&gt; IntMap b -&gt; a
+</span><span class="hs-identifier hs-var">IM.foldlWithKey</span></span><span> </span><span class="annot"><span class="annottext">(Bool, ClassIdMap (CostWithExpr lang cost))
+-&gt; ClassId
+-&gt; EClass anl lang
+-&gt; (Bool, ClassIdMap (CostWithExpr lang cost))
+</span><a href="#local-6989586621679077943"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">False</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077939"><span class="hs-identifier hs-var">current</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">ClassIdMap (EClass anl lang)
+</span><a href="#local-6989586621679077938"><span class="hs-identifier hs-var">eclasses</span></a></span><span>
+</span><span id="line-69"></span><span>
+</span><span id="line-70"></span><span>          </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="#local-6989586621679077943"><span class="hs-pragma hs-type">f</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-71"></span><span>          </span><span class="annot"><a href="#local-6989586621679077943"><span class="hs-identifier hs-type">f</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassIdMap"><span class="hs-identifier hs-type">ClassIdMap</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077806"><span class="hs-identifier hs-type">cost</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.html#EClass"><span class="hs-identifier hs-type">EClass</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077807"><span class="hs-identifier hs-type">anl</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassIdMap"><span class="hs-identifier hs-type">ClassIdMap</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077806"><span class="hs-identifier hs-type">cost</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-72"></span><span>          </span><span id="local-6989586621679077943"><span class="annot"><span class="annottext">f :: (Bool, ClassIdMap (CostWithExpr lang cost))
+-&gt; ClassId
+-&gt; EClass anl lang
+-&gt; (Bool, ClassIdMap (CostWithExpr lang cost))
+</span><a href="#local-6989586621679077943"><span class="hs-identifier hs-var hs-var">f</span></a></span></span><span> </span><span id="local-6989586621679077944"><span class="annot"><span class="annottext">acc :: (Bool, ClassIdMap (CostWithExpr lang cost))
+</span><a href="#local-6989586621679077944"><span class="hs-identifier hs-var">acc</span></a></span></span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier">_</span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679077945"><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077945"><span class="hs-identifier hs-var">beingUpdated</span></a></span></span><span class="hs-special">)</span><span> </span><span id="local-6989586621679077946"><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679077946"><span class="hs-identifier hs-var">i'</span></a></span></span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.html#EClass"><span class="hs-identifier hs-type">EClass</span></a></span><span class="hs-special">{</span><span class="annot"><span class="annottext">eClassNodes :: forall analysis_domain (language :: * -&gt; *).
+EClass analysis_domain language -&gt; Set (ENode language)
+</span><a href="Data.Equality.Graph.Classes.html#eClassNodes"><span class="hs-identifier hs-var">eClassNodes</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="local-6989586621679077949"><span class="annot"><span class="annottext">Set (ENode lang)
+</span><a href="#local-6989586621679077949"><span class="hs-identifier hs-var">nodes</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">eClassData :: forall analysis_domain (language :: * -&gt; *).
+EClass analysis_domain language -&gt; analysis_domain
+</span><a href="Data.Equality.Graph.Classes.html#eClassData"><span class="hs-identifier hs-var">eClassData</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="local-6989586621679077951"><span class="annot"><span class="annottext">anl
+</span><a href="#local-6989586621679077951"><span class="hs-identifier hs-var">anl</span></a></span></span><span class="hs-special">}</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-73"></span><span>                </span><span class="hs-keyword">let</span><span>
+</span><span id="line-74"></span><span>                    </span><span id="local-6989586621679077952"><span class="annot"><span class="annottext">currentCost :: Maybe (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077952"><span class="hs-identifier hs-var hs-var">currentCost</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ClassId
+-&gt; ClassIdMap (CostWithExpr lang cost)
+-&gt; Maybe (CostWithExpr lang cost)
+forall a. ClassId -&gt; IntMap a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">IM.lookup</span></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679077946"><span class="hs-identifier hs-var">i'</span></a></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077945"><span class="hs-identifier hs-var">beingUpdated</span></a></span><span>
+</span><span id="line-75"></span><span>
+</span><span id="line-76"></span><span>                    </span><span id="local-6989586621679077954"><span class="annot"><span class="annottext">newCost :: Maybe (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077954"><span class="hs-identifier hs-var hs-var">newCost</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Maybe (CostWithExpr lang cost)
+ -&gt; ENode lang -&gt; Maybe (CostWithExpr lang cost))
+-&gt; Maybe (CostWithExpr lang cost)
+-&gt; Set (ENode lang)
+-&gt; Maybe (CostWithExpr lang cost)
+forall a b. (a -&gt; b -&gt; a) -&gt; a -&gt; Set b -&gt; a
+</span><span class="hs-identifier hs-var">S.foldl'</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679077956"><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077956"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span id="local-6989586621679077957"><span class="annot"><span class="annottext">ENode lang
+</span><a href="#local-6989586621679077957"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077956"><span class="hs-identifier hs-var">c</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">anl
+-&gt; ClassIdMap (CostWithExpr lang cost)
+-&gt; ENode lang
+-&gt; Maybe (CostWithExpr lang cost)
+Traversable lang =&gt;
+anl
+-&gt; ClassIdMap (CostWithExpr lang cost)
+-&gt; ENode lang
+-&gt; Maybe (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077958"><span class="hs-identifier hs-var">nodeTotalCost</span></a></span><span> </span><span class="annot"><span class="annottext">anl
+</span><a href="#local-6989586621679077951"><span class="hs-identifier hs-var">anl</span></a></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077945"><span class="hs-identifier hs-var">beingUpdated</span></a></span><span> </span><span class="annot"><span class="annottext">ENode lang
+</span><a href="#local-6989586621679077957"><span class="hs-identifier hs-var">n</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-77"></span><span>                                                  </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-78"></span><span>                                                  </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679077959"><span class="annot"><span class="annottext">CostWithExpr lang cost
+</span><a href="#local-6989586621679077959"><span class="hs-identifier hs-var">nc</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">CostWithExpr lang cost -&gt; Maybe (CostWithExpr lang cost)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">CostWithExpr lang cost
+</span><a href="#local-6989586621679077959"><span class="hs-identifier hs-var">nc</span></a></span><span>
+</span><span id="line-79"></span><span>                                                  </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679077960"><span class="annot"><span class="annottext">CostWithExpr lang cost
+</span><a href="#local-6989586621679077960"><span class="hs-identifier hs-var">oc</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">CostWithExpr lang cost -&gt; Maybe (CostWithExpr lang cost)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">CostWithExpr lang cost
+</span><a href="#local-6989586621679077960"><span class="hs-identifier hs-var">oc</span></a></span><span>
+</span><span id="line-80"></span><span>                                                  </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679077961"><span class="annot"><span class="annottext">CostWithExpr lang cost
+</span><a href="#local-6989586621679077961"><span class="hs-identifier hs-var">oc</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679077962"><span class="annot"><span class="annottext">CostWithExpr lang cost
+</span><a href="#local-6989586621679077962"><span class="hs-identifier hs-var">nc</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">CostWithExpr lang cost -&gt; Maybe (CostWithExpr lang cost)
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">CostWithExpr lang cost
+</span><a href="#local-6989586621679077961"><span class="hs-identifier hs-var">oc</span></a></span><span> </span><span class="annot"><span class="annottext">CostWithExpr lang cost
+-&gt; CostWithExpr lang cost -&gt; CostWithExpr lang cost
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">`min`</span></span><span> </span><span class="annot"><span class="annottext">CostWithExpr lang cost
+</span><a href="#local-6989586621679077962"><span class="hs-identifier hs-var">nc</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-81"></span><span>                                       </span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="annot"><span class="annottext">Set (ENode lang)
+</span><a href="#local-6989586621679077949"><span class="hs-identifier hs-var">nodes</span></a></span><span>
+</span><span id="line-82"></span><span>                    </span><span class="hs-comment">-- Current cost + get lowest cost and corresponding node of an e-class if possible</span><span>
+</span><span id="line-83"></span><span>                 </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077952"><span class="hs-identifier hs-var">currentCost</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077954"><span class="hs-identifier hs-var">newCost</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-84"></span><span>
+</span><span id="line-85"></span><span>                    </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe (CostWithExpr lang cost)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679077964"><span class="annot"><span class="annottext">CostWithExpr lang cost
+</span><a href="#local-6989586621679077964"><span class="hs-identifier hs-var">new</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">ClassId
+-&gt; CostWithExpr lang cost
+-&gt; ClassIdMap (CostWithExpr lang cost)
+-&gt; ClassIdMap (CostWithExpr lang cost)
+forall a. ClassId -&gt; a -&gt; IntMap a -&gt; IntMap a
+</span><span class="hs-identifier hs-var">IM.insert</span></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679077946"><span class="hs-identifier hs-var">i'</span></a></span><span> </span><span class="annot"><span class="annottext">CostWithExpr lang cost
+</span><a href="#local-6989586621679077964"><span class="hs-identifier hs-var">new</span></a></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077945"><span class="hs-identifier hs-var">beingUpdated</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-86"></span><span>
+</span><span id="line-87"></span><span>                    </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span id="local-6989586621679077966"><span class="annot"><span class="annottext">(cost, Fix lang)
+</span><a href="#local-6989586621679077966"><span class="hs-identifier hs-var">old</span></a></span></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span id="local-6989586621679077967"><span class="annot"><span class="annottext">(cost, Fix lang)
+</span><a href="#local-6989586621679077967"><span class="hs-identifier hs-var">new</span></a></span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-88"></span><span>                      </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">(cost, Fix lang) -&gt; cost
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span> </span><span class="annot"><span class="annottext">(cost, Fix lang)
+</span><a href="#local-6989586621679077967"><span class="hs-identifier hs-var">new</span></a></span><span> </span><span class="annot"><span class="annottext">cost -&gt; cost -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">(cost, Fix lang) -&gt; cost
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span> </span><span class="annot"><span class="annottext">(cost, Fix lang)
+</span><a href="#local-6989586621679077966"><span class="hs-identifier hs-var">old</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">True</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">ClassId
+-&gt; CostWithExpr lang cost
+-&gt; ClassIdMap (CostWithExpr lang cost)
+-&gt; ClassIdMap (CostWithExpr lang cost)
+forall a. ClassId -&gt; a -&gt; IntMap a -&gt; IntMap a
+</span><span class="hs-identifier hs-var">IM.insert</span></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679077946"><span class="hs-identifier hs-var">i'</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(cost, Fix lang) -&gt; CostWithExpr lang cost
+forall (lang :: * -&gt; *) a. (a, Fix lang) -&gt; CostWithExpr lang a
+</span><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-var">CostWithExpr</span></a></span><span> </span><span class="annot"><span class="annottext">(cost, Fix lang)
+</span><a href="#local-6989586621679077967"><span class="hs-identifier hs-var">new</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077945"><span class="hs-identifier hs-var">beingUpdated</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-89"></span><span>
+</span><span id="line-90"></span><span>                    </span><span class="annot"><span class="annottext">(Maybe (CostWithExpr lang cost), Maybe (CostWithExpr lang cost))
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Bool, ClassIdMap (CostWithExpr lang cost))
+</span><a href="#local-6989586621679077944"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-91"></span><span>
+</span><span id="line-92"></span><span>        </span><span class="hs-comment">-- If any class was modified, loop</span><span>
+</span><span id="line-93"></span><span>       </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679077940"><span class="hs-identifier hs-var">modified</span></a></span><span>
+</span><span id="line-94"></span><span>            </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">ClassIdMap (EClass anl lang)
+-&gt; ClassIdMap (CostWithExpr lang cost)
+-&gt; ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077932"><span class="hs-identifier hs-var">findCosts</span></a></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (EClass anl lang)
+</span><a href="#local-6989586621679077938"><span class="hs-identifier hs-var">eclasses</span></a></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077941"><span class="hs-identifier hs-var">updated</span></a></span><span>
+</span><span id="line-95"></span><span>            </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077941"><span class="hs-identifier hs-var">updated</span></a></span><span>
+</span><span id="line-96"></span><span>
+</span><span id="line-97"></span><span>    </span><span class="hs-comment">-- | Get the total cost of a node in an e-graph if possible at this stage of</span><span>
+</span><span id="line-98"></span><span>    </span><span class="hs-comment">-- the extraction</span><span>
+</span><span id="line-99"></span><span>    </span><span class="hs-comment">--</span><span>
+</span><span id="line-100"></span><span>    </span><span class="hs-comment">-- For a node to have a cost, all its (canonical) sub-classes have a cost and</span><span>
+</span><span id="line-101"></span><span>    </span><span class="hs-comment">-- an associated better expression. We return the constructed best expression</span><span>
+</span><span id="line-102"></span><span>    </span><span class="hs-comment">-- with its cost</span><span>
+</span><span id="line-103"></span><span>    </span><span class="annot"><a href="#local-6989586621679077958"><span class="hs-identifier hs-type">nodeTotalCost</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Traversable</span></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679077807"><span class="hs-identifier hs-type">anl</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassIdMap"><span class="hs-identifier hs-type">ClassIdMap</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077806"><span class="hs-identifier hs-type">cost</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Nodes.html#ENode"><span class="hs-identifier hs-type">ENode</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077804"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077806"><span class="hs-identifier hs-type">cost</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-104"></span><span>    </span><span id="local-6989586621679077958"><span class="annot"><span class="annottext">nodeTotalCost :: Traversable lang =&gt;
+anl
+-&gt; ClassIdMap (CostWithExpr lang cost)
+-&gt; ENode lang
+-&gt; Maybe (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077958"><span class="hs-identifier hs-var hs-var">nodeTotalCost</span></a></span></span><span> </span><span id="local-6989586621679077981"><span class="annot"><span class="annottext">anl
+</span><a href="#local-6989586621679077981"><span class="hs-identifier hs-var">anl</span></a></span></span><span> </span><span id="local-6989586621679077982"><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077982"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Graph.Nodes.html#Node"><span class="hs-identifier hs-type">Node</span></a></span><span> </span><span id="local-6989586621679077984"><span class="annot"><span class="annottext">lang ClassId
+</span><a href="#local-6989586621679077984"><span class="hs-identifier hs-var">n</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-105"></span><span>        </span><span id="local-6989586621679077985"><span class="annot"><a href="#local-6989586621679077985"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">(ClassId -&gt; Maybe ((anl, cost), Fix lang))
+-&gt; lang ClassId -&gt; Maybe (lang ((anl, cost), Fix lang))
+forall (t :: * -&gt; *) (f :: * -&gt; *) a b.
+(Traversable t, Applicative f) =&gt;
+(a -&gt; f b) -&gt; t a -&gt; f (t b)
+forall (f :: * -&gt; *) a b.
+Applicative f =&gt;
+(a -&gt; f b) -&gt; lang a -&gt; f (lang b)
+</span><span class="hs-identifier hs-var">traverse</span></span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; Maybe ((anl, cost), Fix lang)
+</span><a href="#local-6989586621679077987"><span class="hs-identifier hs-var">lookupChildInfo</span></a></span><span> </span><span class="annot"><span class="annottext">lang ClassId
+</span><a href="#local-6989586621679077984"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-106"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679077927"><span class="hs-identifier hs-type">cost</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077981"><span class="hs-identifier hs-type">anl</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">fst</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;$&gt;</span></span><span> </span><span class="annot"><a href="#local-6989586621679077985"><span class="hs-identifier hs-type">expr</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Utils.html#Fix"><span class="hs-identifier hs-type">Fix</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">snd</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">&lt;$&gt;</span></span><span> </span><span class="annot"><a href="#local-6989586621679077985"><span class="hs-identifier hs-type">expr</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-107"></span><span>      </span><span class="hs-keyword">where</span><span>
+</span><span id="line-108"></span><span>        </span><span id="local-6989586621679077987"><span class="annot"><span class="annottext">lookupChildInfo :: ClassId -&gt; Maybe ((anl, cost), Fix lang)
+</span><a href="#local-6989586621679077987"><span class="hs-identifier hs-var hs-var">lookupChildInfo</span></a></span></span><span> </span><span id="local-6989586621679077991"><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679077991"><span class="hs-identifier hs-var">cid</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-109"></span><span>          </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679077992"><span class="annot"><span class="annottext">cid' :: ClassId
+</span><a href="#local-6989586621679077992"><span class="hs-identifier hs-var hs-var hs-var">cid'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; EGraph anl lang -&gt; ClassId
+forall a (l :: * -&gt; *). ClassId -&gt; EGraph a l -&gt; ClassId
+</span><a href="Data.Equality.Graph.html#find"><span class="hs-identifier hs-var">find</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679077991"><span class="hs-identifier hs-var">cid</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph anl lang
+</span><a href="#local-6989586621679077926"><span class="hs-identifier hs-var">egr</span></a></span><span>
+</span><span id="line-110"></span><span>          </span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679077993"><span class="annot"><a href="#local-6989586621679077993"><span class="hs-identifier hs-var">c</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679077994"><span class="annot"><a href="#local-6989586621679077994"><span class="hs-identifier hs-var">e</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">ClassId
+-&gt; ClassIdMap (CostWithExpr lang cost)
+-&gt; Maybe (CostWithExpr lang cost)
+forall a. ClassId -&gt; IntMap a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">IM.lookup</span></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679077992"><span class="hs-identifier hs-var">cid'</span></a></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (CostWithExpr lang cost)
+</span><a href="#local-6989586621679077982"><span class="hs-identifier hs-var">m</span></a></span><span>
+</span><span id="line-111"></span><span>          </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679077995"><span class="annot"><a href="#local-6989586621679077995"><span class="hs-identifier hs-var hs-var">childAnl</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">EClass anl lang -&gt; anl
+forall analysis_domain (language :: * -&gt; *).
+EClass analysis_domain language -&gt; analysis_domain
+</span><a href="Data.Equality.Graph.Classes.html#eClassData"><span class="hs-identifier hs-var">eClassData</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">EGraph anl lang -&gt; ClassIdMap (EClass anl lang)
+forall analysis (language :: * -&gt; *).
+EGraph analysis language -&gt; ClassIdMap (EClass analysis language)
+</span><a href="Data.Equality.Graph.Internal.html#classes"><span class="hs-identifier hs-var">classes</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph anl lang
+</span><a href="#local-6989586621679077926"><span class="hs-identifier hs-var">egr</span></a></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (EClass anl lang) -&gt; ClassId -&gt; EClass anl lang
+forall a. IntMap a -&gt; ClassId -&gt; a
+</span><span class="hs-operator hs-var">IM.!</span></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679077992"><span class="hs-identifier hs-var">cid'</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-112"></span><span>          </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679077995"><span class="hs-identifier hs-type">childAnl</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679077993"><span class="hs-identifier hs-type">c</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679077994"><span class="hs-identifier hs-type">e</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-113"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="#local-6989586621679077958"><span class="hs-pragma hs-type">nodeTotalCost</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-114"></span><span class="hs-pragma">{-# INLINABLE</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#extractBest"><span class="hs-pragma hs-type">extractBest</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-115"></span><span>
+</span><span id="line-116"></span><span class="hs-comment">-- | A cost function is used to attribute a cost to representations in the</span><span>
+</span><span id="line-117"></span><span class="hs-comment">-- e-graph and to extract the best one.</span><span>
+</span><span id="line-118"></span><span class="hs-comment">--</span><span>
+</span><span id="line-119"></span><span class="hs-comment">-- The cost function is polymorphic over the type used for the cost, however</span><span>
+</span><span id="line-120"></span><span class="hs-comment">-- @cost@ must instance 'Ord' in order for the defined 'CostFunction' to</span><span>
+</span><span id="line-121"></span><span class="hs-comment">-- fulfill its purpose. That's why we have an @Ord cost@ constraint in</span><span>
+</span><span id="line-122"></span><span class="hs-comment">-- 'Data.Equality.Saturation.equalitySaturation' and 'extractBest'</span><span>
+</span><span id="line-123"></span><span class="hs-comment">--</span><span>
+</span><span id="line-124"></span><span class="hs-comment">-- === Example</span><span>
+</span><span id="line-125"></span><span class="hs-comment">-- @</span><span>
+</span><span id="line-126"></span><span class="hs-comment">-- -- Cost function ignoring analysis (using costOnly helper)</span><span>
+</span><span id="line-127"></span><span class="hs-comment">-- symCost :: CostFunction anl Expr Int</span><span>
+</span><span id="line-128"></span><span class="hs-comment">-- symCost = costOnly $ \\case</span><span>
+</span><span id="line-129"></span><span class="hs-comment">--     BinOp Integral e1 e2 -&gt; e1 + e2 + 20000</span><span>
+</span><span id="line-130"></span><span class="hs-comment">--     BinOp Diff e1 e2 -&gt; e1 + e2 + 500</span><span>
+</span><span id="line-131"></span><span class="hs-comment">--     BinOp x e1 e2 -&gt; e1 + e2 + 3</span><span>
+</span><span id="line-132"></span><span class="hs-comment">--     UnOp x e1 -&gt; e1 + 30</span><span>
+</span><span id="line-133"></span><span class="hs-comment">--     Sym _ -&gt; 1</span><span>
+</span><span id="line-134"></span><span class="hs-comment">--     Const _ -&gt; 1</span><span>
+</span><span id="line-135"></span><span class="hs-comment">--</span><span>
+</span><span id="line-136"></span><span class="hs-comment">-- -- Cost function using analysis of current node and children</span><span>
+</span><span id="line-137"></span><span class="hs-comment">-- analysisCost :: CostFunction MyAnalysis Expr Int</span><span>
+</span><span id="line-138"></span><span class="hs-comment">-- analysisCost myAnl = \\case</span><span>
+</span><span id="line-139"></span><span class="hs-comment">--     BinOp x (anl1, c1) (anl2, c2) -&gt; c1 + c2 + someFunc myAnl anl1 anl2</span><span>
+</span><span id="line-140"></span><span class="hs-comment">--     ...</span><span>
+</span><span id="line-141"></span><span class="hs-comment">-- @</span><span>
+</span><span id="line-142"></span><span class="hs-keyword">type</span><span> </span><span id="CostFunction"><span class="annot"><a href="Data.Equality.Extraction.html#CostFunction"><span class="hs-identifier hs-var">CostFunction</span></a></span></span><span> </span><span id="local-6989586621679077997"><span class="annot"><a href="#local-6989586621679077997"><span class="hs-identifier hs-type">anl</span></a></span></span><span> </span><span id="local-6989586621679077998"><span class="annot"><a href="#local-6989586621679077998"><span class="hs-identifier hs-type">l</span></a></span></span><span> </span><span id="local-6989586621679077999"><span class="annot"><a href="#local-6989586621679077999"><span class="hs-identifier hs-type">cost</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679077997"><span class="hs-identifier hs-type">anl</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679077998"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679077997"><span class="hs-identifier hs-type">anl</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679077999"><span class="hs-identifier hs-type">cost</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679077999"><span class="hs-identifier hs-type">cost</span></a></span><span>
+</span><span id="line-143"></span><span>
+</span><span id="line-144"></span><span class="hs-comment">-- | Lift a cost function that only cares about costs (ignoring analysis data)</span><span>
+</span><span id="line-145"></span><span class="hs-comment">-- to a full 'CostFunction'.</span><span>
+</span><span id="line-146"></span><span id="local-6989586621679077874"><span id="local-6989586621679077875"><span id="local-6989586621679077876"><span class="annot"><a href="Data.Equality.Extraction.html#costOnly"><span class="hs-identifier hs-type">costOnly</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Functor</span></span><span> </span><span class="annot"><a href="#local-6989586621679077874"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679077874"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077875"><span class="hs-identifier hs-type">cost</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679077875"><span class="hs-identifier hs-type">cost</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#CostFunction"><span class="hs-identifier hs-type">CostFunction</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077876"><span class="hs-identifier hs-type">anl</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077874"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077875"><span class="hs-identifier hs-type">cost</span></a></span></span></span></span><span>
+</span><span id="line-147"></span><span id="costOnly"><span class="annot"><span class="annottext">costOnly :: forall (l :: * -&gt; *) cost anl.
+Functor l =&gt;
+(l cost -&gt; cost) -&gt; CostFunction anl l cost
+</span><a href="Data.Equality.Extraction.html#costOnly"><span class="hs-identifier hs-var hs-var">costOnly</span></a></span></span><span> </span><span id="local-6989586621679078002"><span class="annot"><span class="annottext">l cost -&gt; cost
+</span><a href="#local-6989586621679078002"><span class="hs-identifier hs-var">f</span></a></span></span><span> </span><span class="annot"><span class="annottext">anl
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">l cost -&gt; cost
+</span><a href="#local-6989586621679078002"><span class="hs-identifier hs-var">f</span></a></span><span> </span><span class="annot"><span class="annottext">(l cost -&gt; cost)
+-&gt; (l (anl, cost) -&gt; l cost) -&gt; l (anl, cost) -&gt; cost
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">((anl, cost) -&gt; cost) -&gt; l (anl, cost) -&gt; l cost
+forall a b. (a -&gt; b) -&gt; l a -&gt; l b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="annot"><span class="annottext">(anl, cost) -&gt; cost
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span>
+</span><span id="line-148"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#costOnly"><span class="hs-pragma hs-type">costOnly</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-149"></span><span>
+</span><span id="line-150"></span><span class="annot"><span class="hs-comment">-- | Simple cost function: the deeper the expression, the bigger the cost</span></span><span>
+</span><span id="line-151"></span><span id="local-6989586621679077886"><span id="local-6989586621679077887"><span class="annot"><a href="Data.Equality.Extraction.html#depthCost"><span class="hs-identifier hs-type">depthCost</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Language.html#Language"><span class="hs-identifier hs-type">Language</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077886"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#CostFunction"><span class="hs-identifier hs-type">CostFunction</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077887"><span class="hs-identifier hs-type">anl</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077886"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span></span></span><span>
+</span><span id="line-152"></span><span id="depthCost"><span class="annot"><span class="annottext">depthCost :: forall (l :: * -&gt; *) anl. Language l =&gt; CostFunction anl l ClassId
+</span><a href="Data.Equality.Extraction.html#depthCost"><span class="hs-identifier hs-var hs-var">depthCost</span></a></span></span><span> </span><span class="annot"><span class="annottext">anl
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ClassId -&gt; ClassId -&gt; ClassId
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span class="annot"><span class="annottext">ClassId
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(ClassId -&gt; ClassId)
+-&gt; (l (anl, ClassId) -&gt; ClassId) -&gt; l (anl, ClassId) -&gt; ClassId
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">l ClassId -&gt; ClassId
+forall a. Num a =&gt; l a -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="annot"><span class="annottext">(l ClassId -&gt; ClassId)
+-&gt; (l (anl, ClassId) -&gt; l ClassId) -&gt; l (anl, ClassId) -&gt; ClassId
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">((anl, ClassId) -&gt; ClassId) -&gt; l (anl, ClassId) -&gt; l ClassId
+forall a b. (a -&gt; b) -&gt; l a -&gt; l b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-identifier hs-var">fmap</span></span><span> </span><span class="annot"><span class="annottext">(anl, ClassId) -&gt; ClassId
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span>
+</span><span id="line-153"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#depthCost"><span class="hs-pragma hs-type">depthCost</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-154"></span><span>
+</span><span id="line-155"></span><span class="hs-comment">-- | Find the current best node and its cost in an equivalence class given only the class and the current extraction</span><span>
+</span><span id="line-156"></span><span class="hs-comment">-- This is not necessarily the best node in the e-graph, only the best in the current extraction state</span><span>
+</span><span id="line-157"></span><span id="local-6989586621679077834"><span id="local-6989586621679077835"><span class="annot"><a href="Data.Equality.Extraction.html#findBest"><span class="hs-identifier hs-type">findBest</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassId"><span class="hs-identifier hs-type">ClassId</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassIdMap"><span class="hs-identifier hs-type">ClassIdMap</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077834"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077835"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077834"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077835"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span></span></span><span>
+</span><span id="line-158"></span><span id="findBest"><span class="annot"><span class="annottext">findBest :: forall (lang :: * -&gt; *) a.
+ClassId
+-&gt; ClassIdMap (CostWithExpr lang a) -&gt; Maybe (CostWithExpr lang a)
+</span><a href="Data.Equality.Extraction.html#findBest"><span class="hs-identifier hs-var hs-var">findBest</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ClassId
+-&gt; IntMap (CostWithExpr lang a) -&gt; Maybe (CostWithExpr lang a)
+forall a. ClassId -&gt; IntMap a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">IM.lookup</span></span><span>
+</span><span id="line-159"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#findBest"><span class="hs-pragma hs-type">findBest</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-160"></span><span>
+</span><span id="line-161"></span><span class="hs-keyword">newtype</span><span> </span><span id="CostWithExpr"><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-var">CostWithExpr</span></a></span></span><span> </span><span id="local-6989586621679077861"><span class="annot"><a href="#local-6989586621679077861"><span class="hs-identifier hs-type">lang</span></a></span></span><span> </span><span id="local-6989586621679077860"><span class="annot"><a href="#local-6989586621679077860"><span class="hs-identifier hs-type">a</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="CostWithExpr"><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-var">CostWithExpr</span></a></span></span><span> </span><span class="hs-special">{</span><span> </span><span id="unCWE"><span class="annot"><span class="annottext">forall (lang :: * -&gt; *) a. CostWithExpr lang a -&gt; (a, Fix lang)
+</span><a href="Data.Equality.Extraction.html#unCWE"><span class="hs-identifier hs-var hs-var">unCWE</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679077860"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Utils.html#Fix"><span class="hs-identifier hs-type">Fix</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077861"><span class="hs-identifier hs-type">lang</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">}</span><span>
+</span><span id="line-162"></span><span>
+</span><span id="line-163"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679077900"><span id="local-6989586621679077901"><span id="local-6989586621679078021"><span class="annot"><span class="hs-identifier hs-type">Eq</span></span><span> </span><span class="annot"><a href="#local-6989586621679077900"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Eq</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077901"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077900"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span></span></span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-164"></span><span>  </span><span id="local-6989586621679078026"><span class="annot"><span class="annottext">== :: CostWithExpr lang a -&gt; CostWithExpr lang a -&gt; Bool
+</span><span class="hs-operator hs-var hs-var hs-var">(==)</span></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679078027"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679078027"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">,</span><span class="annot"><span class="annottext">Fix lang
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679078028"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679078028"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">,</span><span class="annot"><span class="annottext">Fix lang
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679078027"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679078028"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-165"></span><span>  </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="hs-pragma">(</span><span class="hs-pragma">==</span><span class="hs-pragma">)</span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-166"></span><span>
+</span><span id="line-167"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679077822"><span id="local-6989586621679077823"><span id="local-6989586621679078035"><span id="local-6989586621679078038"><span id="local-6989586621679078041"><span id="local-6989586621679078044"><span id="local-6989586621679078047"><span id="local-6989586621679078050"><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679077822"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077823"><span class="hs-identifier hs-type">lang</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679077822"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span></span></span></span></span></span></span></span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-168"></span><span>  </span><span id="local-6989586621679078055"><span class="annot"><span class="annottext">compare :: CostWithExpr lang a -&gt; CostWithExpr lang a -&gt; Ordering
+</span><a href="#local-6989586621679078055"><span class="hs-identifier hs-var hs-var hs-var">compare</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679078057"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679078057"><span class="hs-identifier hs-var">a</span></a></span></span><span class="hs-special">,</span><span class="annot"><span class="annottext">Fix lang
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Extraction.html#CostWithExpr"><span class="hs-identifier hs-type">CostWithExpr</span></a></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679078058"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679078058"><span class="hs-identifier hs-var">b</span></a></span></span><span class="hs-special">,</span><span class="annot"><span class="annottext">Fix lang
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679078057"><span class="hs-identifier hs-var">a</span></a></span><span> </span><span class="annot"><span class="annottext">a -&gt; a -&gt; Ordering
+forall a. Ord a =&gt; a -&gt; a -&gt; Ordering
+</span><span class="hs-operator hs-var">`compare`</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679078058"><span class="hs-identifier hs-var">b</span></a></span><span>
+</span><span id="line-169"></span><span>  </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><span class="hs-pragma hs-type">compare</span></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-170"></span><span>
+</span><span id="line-171"></span></pre></body></html>

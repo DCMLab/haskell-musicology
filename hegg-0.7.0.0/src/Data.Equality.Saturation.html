@@ -1,0 +1,721 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE TypeApplications #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-5"></span><span class="hs-pragma">{-# LANGUAGE LambdaCase #-}</span><span>
+</span><span id="line-6"></span><span class="hs-pragma">{-# LANGUAGE BlockArguments #-}</span><span>
+</span><span id="line-7"></span><span class="hs-pragma">{-# LANGUAGE MonoLocalBinds #-}</span><span>
+</span><span id="line-8"></span><span class="hs-pragma">{-# LANGUAGE MultiWayIf #-}</span><span>
+</span><span id="line-9"></span><span class="annot"><span class="hs-comment">{-|
+  Given an input program &#119901;, equality saturation constructs an e-graph &#119864; that
+  represents a large set of programs equivalent to &#119901;, and then extracts the
+  &#8220;best&#8221; program from &#119864;.
+
+  The e-graph is grown by repeatedly applying pattern-based rewrites.
+  Critically, these rewrites only add information to the e-graph, eliminating
+  the need for careful ordering.
+
+  Upon reaching a fixed point (saturation), &#119864; will represent all equivalent
+  ways to express &#119901; with respect to the given rewrites.
+
+  After saturation (or timeout), a final extraction procedure analyzes &#119864; and
+  selects the optimal program according to a user-provided cost function.
+ -}</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.html"><span class="hs-identifier">Data.Equality.Saturation</span></a></span><span>
+</span><span id="line-25"></span><span>    </span><span class="hs-special">(</span><span>
+</span><span id="line-26"></span><span>      </span><span class="annot"><span class="hs-comment">-- * Equality saturation</span></span><span>
+</span><span id="line-27"></span><span>      </span><span class="annot"><a href="Data.Equality.Saturation.html#equalitySaturation"><span class="hs-identifier">equalitySaturation</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.html#equalitySaturation%27"><span class="hs-identifier">equalitySaturation'</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.html#runEqualitySaturation"><span class="hs-identifier">runEqualitySaturation</span></a></span><span>
+</span><span id="line-28"></span><span>
+</span><span id="line-29"></span><span>      </span><span class="annot"><span class="hs-comment">-- * Re-exports for equality saturation</span></span><span>
+</span><span id="line-30"></span><span>
+</span><span id="line-31"></span><span>      </span><span class="annot"><span class="hs-comment">-- ** Writing rewrite rules</span></span><span>
+</span><span id="line-32"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#Rewrite"><span class="hs-identifier">Rewrite</span></a></span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#RewriteCondition"><span class="hs-identifier">RewriteCondition</span></a></span><span>
+</span><span id="line-33"></span><span>
+</span><span id="line-34"></span><span>      </span><span class="annot"><span class="hs-comment">-- ** Writing cost functions</span></span><span>
+</span><span id="line-35"></span><span>      </span><span class="hs-comment">--</span><span>
+</span><span id="line-36"></span><span>      </span><span class="annot"><span class="hs-comment">-- | 'CostFunction' re-exported from 'Data.Equality.Extraction' since they are required to do equality saturation</span></span><span>
+</span><span id="line-37"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#CostFunction"><span class="hs-identifier">CostFunction</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#costOnly"><span class="hs-identifier">costOnly</span></a></span><span> </span><span class="hs-comment">--, depthCost</span><span>
+</span><span id="line-38"></span><span>
+</span><span id="line-39"></span><span>      </span><span class="annot"><span class="hs-comment">-- ** Writing expressions</span></span><span>
+</span><span id="line-40"></span><span>      </span><span class="hs-comment">-- </span><span>
+</span><span id="line-41"></span><span>      </span><span class="hs-comment">-- | Expressions must be written in their fixed-point form, since the</span><span>
+</span><span id="line-42"></span><span>      </span><span class="hs-comment">-- 'Language' must be given in its base functor form</span><span>
+</span><span id="line-43"></span><span>    </span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Utils.html#Fix"><span class="hs-identifier">Fix</span></a></span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Utils.html#cata"><span class="hs-identifier">cata</span></a></span><span>
+</span><span id="line-44"></span><span>
+</span><span id="line-45"></span><span>    </span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-46"></span><span>
+</span><span id="line-47"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.IntMap.Strict</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">IM</span></span><span>
+</span><span id="line-48"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Map.Strict</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">M</span></span><span>
+</span><span id="line-49"></span><span>
+</span><span id="line-50"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad</span></span><span>
+</span><span id="line-51"></span><span>
+</span><span id="line-52"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Utils.html"><span class="hs-identifier">Data.Equality.Utils</span></a></span><span>
+</span><span id="line-53"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Nodes.html"><span class="hs-identifier">Data.Equality.Graph.Nodes</span></a></span><span>
+</span><span id="line-54"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Lens.html"><span class="hs-identifier">Data.Equality.Graph.Lens</span></a></span><span>
+</span><span id="line-55"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html"><span class="hs-identifier">Data.Equality.Graph.Internal</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier">EGraph</span></a></span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Graph.Internal.html#classes"><span class="hs-identifier">classes</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-56"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><a href="Data.Equality.Graph.html"><span class="hs-identifier">Data.Equality.Graph</span></a></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">G</span></span><span>
+</span><span id="line-57"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Monad.html"><span class="hs-identifier">Data.Equality.Graph.Monad</span></a></span><span>
+</span><span id="line-58"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Language.html"><span class="hs-identifier">Data.Equality.Language</span></a></span><span>
+</span><span id="line-59"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Analysis.html"><span class="hs-identifier">Data.Equality.Analysis</span></a></span><span>
+</span><span id="line-60"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.html"><span class="hs-identifier">Data.Equality.Graph.Classes</span></a></span><span>
+</span><span id="line-61"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html"><span class="hs-identifier">Data.Equality.Matching</span></a></span><span>
+</span><span id="line-62"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html"><span class="hs-identifier">Data.Equality.Matching.Database</span></a></span><span>
+</span><span id="line-63"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html"><span class="hs-identifier">Data.Equality.Extraction</span></a></span><span>
+</span><span id="line-64"></span><span>
+</span><span id="line-65"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html"><span class="hs-identifier">Data.Equality.Saturation.Rewrites</span></a></span><span>
+</span><span id="line-66"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Scheduler.html"><span class="hs-identifier">Data.Equality.Saturation.Scheduler</span></a></span><span>
+</span><span id="line-67"></span><span>
+</span><span id="line-68"></span><span class="annot"><span class="hs-comment">-- | Equality saturation with defaults</span></span><span>
+</span><span id="line-69"></span><span class="annot"><a href="Data.Equality.Saturation.html#equalitySaturation"><span class="hs-identifier hs-type">equalitySaturation</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679078059"><span class="annot"><a href="#local-6989586621679078059"><span class="hs-identifier hs-type">a</span></a></span></span><span> </span><span id="local-6989586621679078060"><span class="annot"><a href="#local-6989586621679078060"><span class="hs-identifier hs-type">l</span></a></span></span><span> </span><span id="local-6989586621679078063"><span class="annot"><a href="#local-6989586621679078063"><span class="hs-identifier hs-type">cost</span></a></span></span><span>
+</span><span id="line-70"></span><span>                    </span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Analysis.html#Analysis"><span class="hs-identifier hs-type">Analysis</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078059"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078060"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Language.html#Language"><span class="hs-identifier hs-type">Language</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078060"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679078063"><span class="hs-identifier hs-type">cost</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-71"></span><span>                   </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Utils.html#Fix"><span class="hs-identifier hs-type">Fix</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078060"><span class="hs-identifier hs-type">l</span></a></span><span>                 </span><span class="annot"><span class="hs-comment">-- ^ Expression to run equality saturation on</span></span><span>
+</span><span id="line-72"></span><span>                   </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#Rewrite"><span class="hs-identifier hs-type">Rewrite</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078059"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078060"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">]</span><span>         </span><span class="annot"><span class="hs-comment">-- ^ List of rewrite rules</span></span><span>
+</span><span id="line-73"></span><span>                   </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#CostFunction"><span class="hs-identifier hs-type">CostFunction</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078059"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078060"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078063"><span class="hs-identifier hs-type">cost</span></a></span><span> </span><span class="annot"><span class="hs-comment">-- ^ Cost function to extract the best equivalent representation</span></span><span>
+</span><span id="line-74"></span><span>                   </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Utils.html#Fix"><span class="hs-identifier hs-type">Fix</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078060"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier hs-type">EGraph</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078059"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078060"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">)</span><span>   </span><span class="annot"><span class="hs-comment">-- ^ Best equivalent expression and resulting e-graph</span></span><span>
+</span><span id="line-75"></span><span id="equalitySaturation"><span class="annot"><span class="annottext">equalitySaturation :: forall a (l :: * -&gt; *) cost.
+(Analysis a l, Language l, Ord cost) =&gt;
+Fix l
+-&gt; [Rewrite a l] -&gt; CostFunction a l cost -&gt; (Fix l, EGraph a l)
+</span><a href="Data.Equality.Saturation.html#equalitySaturation"><span class="hs-identifier hs-var hs-var">equalitySaturation</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">BackoffScheduler
+-&gt; Fix l
+-&gt; [Rewrite a l]
+-&gt; CostFunction a l cost
+-&gt; (Fix l, EGraph a l)
+forall a (l :: * -&gt; *) schd cost.
+(Analysis a l, Language l, Scheduler l schd, Ord cost) =&gt;
+schd
+-&gt; Fix l
+-&gt; [Rewrite a l]
+-&gt; CostFunction a l cost
+-&gt; (Fix l, EGraph a l)
+</span><a href="Data.Equality.Saturation.html#equalitySaturation%27"><span class="hs-identifier hs-var">equalitySaturation'</span></a></span><span> </span><span class="annot"><span class="annottext">BackoffScheduler
+</span><a href="Data.Equality.Saturation.Scheduler.html#defaultBackoffScheduler"><span class="hs-identifier hs-var">defaultBackoffScheduler</span></a></span><span>
+</span><span id="line-76"></span><span>
+</span><span id="line-77"></span><span>
+</span><span id="line-78"></span><span class="hs-comment">-- | Run equality saturation on an expression given a list of rewrites, and</span><span>
+</span><span id="line-79"></span><span class="hs-comment">-- extract the best equivalent expression according to the given cost function</span><span>
+</span><span id="line-80"></span><span class="hs-comment">--</span><span>
+</span><span id="line-81"></span><span class="hs-comment">-- This variant takes all arguments instead of using defaults</span><span>
+</span><span id="line-82"></span><span class="annot"><a href="Data.Equality.Saturation.html#equalitySaturation%27"><span class="hs-identifier hs-type">equalitySaturation'</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679078074"><span class="annot"><a href="#local-6989586621679078074"><span class="hs-identifier hs-type">a</span></a></span></span><span> </span><span id="local-6989586621679078075"><span class="annot"><a href="#local-6989586621679078075"><span class="hs-identifier hs-type">l</span></a></span></span><span> </span><span id="local-6989586621679078076"><span class="annot"><a href="#local-6989586621679078076"><span class="hs-identifier hs-type">schd</span></a></span></span><span> </span><span id="local-6989586621679078077"><span class="annot"><a href="#local-6989586621679078077"><span class="hs-identifier hs-type">cost</span></a></span></span><span>
+</span><span id="line-83"></span><span>                    </span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Analysis.html#Analysis"><span class="hs-identifier hs-type">Analysis</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078074"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078075"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Language.html#Language"><span class="hs-identifier hs-type">Language</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078075"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Scheduler.html#Scheduler"><span class="hs-identifier hs-type">Scheduler</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078075"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078076"><span class="hs-identifier hs-type">schd</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Ord</span></span><span> </span><span class="annot"><a href="#local-6989586621679078077"><span class="hs-identifier hs-type">cost</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-84"></span><span>                    </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679078076"><span class="hs-identifier hs-type">schd</span></a></span><span>                  </span><span class="annot"><span class="hs-comment">-- ^ Scheduler to use</span></span><span>
+</span><span id="line-85"></span><span>                    </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Utils.html#Fix"><span class="hs-identifier hs-type">Fix</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078075"><span class="hs-identifier hs-type">l</span></a></span><span>                 </span><span class="annot"><span class="hs-comment">-- ^ Expression to run equality saturation on</span></span><span>
+</span><span id="line-86"></span><span>                    </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#Rewrite"><span class="hs-identifier hs-type">Rewrite</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078074"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078075"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">]</span><span>         </span><span class="annot"><span class="hs-comment">-- ^ List of rewrite rules</span></span><span>
+</span><span id="line-87"></span><span>                    </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Extraction.html#CostFunction"><span class="hs-identifier hs-type">CostFunction</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078074"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078075"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078077"><span class="hs-identifier hs-type">cost</span></a></span><span> </span><span class="annot"><span class="hs-comment">-- ^ Cost function to extract the best equivalent representation</span></span><span>
+</span><span id="line-88"></span><span>                    </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Utils.html#Fix"><span class="hs-identifier hs-type">Fix</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078075"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier hs-type">EGraph</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078074"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078075"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">)</span><span>   </span><span class="annot"><span class="hs-comment">-- ^ Best equivalent expression and resulting e-graph</span></span><span>
+</span><span id="line-89"></span><span id="equalitySaturation%27"><span class="annot"><span class="annottext">equalitySaturation' :: forall a (l :: * -&gt; *) schd cost.
+(Analysis a l, Language l, Scheduler l schd, Ord cost) =&gt;
+schd
+-&gt; Fix l
+-&gt; [Rewrite a l]
+-&gt; CostFunction a l cost
+-&gt; (Fix l, EGraph a l)
+</span><a href="Data.Equality.Saturation.html#equalitySaturation%27"><span class="hs-identifier hs-var hs-var">equalitySaturation'</span></a></span></span><span> </span><span id="local-6989586621679078255"><span class="annot"><span class="annottext">schd
+</span><a href="#local-6989586621679078255"><span class="hs-identifier hs-var">schd</span></a></span></span><span> </span><span id="local-6989586621679078256"><span class="annot"><span class="annottext">Fix l
+</span><a href="#local-6989586621679078256"><span class="hs-identifier hs-var">expr</span></a></span></span><span> </span><span id="local-6989586621679078257"><span class="annot"><span class="annottext">[Rewrite a l]
+</span><a href="#local-6989586621679078257"><span class="hs-identifier hs-var">rewrites</span></a></span></span><span> </span><span id="local-6989586621679078258"><span class="annot"><span class="annottext">CostFunction a l cost
+</span><a href="#local-6989586621679078258"><span class="hs-identifier hs-var">cost</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">EGraphM a l (Fix l) -&gt; (Fix l, EGraph a l)
+forall (l :: * -&gt; *) anl a.
+Language l =&gt;
+EGraphM anl l a -&gt; (a, EGraph anl l)
+</span><a href="Data.Equality.Graph.Monad.html#egraph"><span class="hs-identifier hs-var">egraph</span></a></span><span> </span><span class="annot"><span class="annottext">(EGraphM a l (Fix l) -&gt; (Fix l, EGraph a l))
+-&gt; EGraphM a l (Fix l) -&gt; (Fix l, EGraph a l)
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-90"></span><span>
+</span><span id="line-91"></span><span>    </span><span class="hs-comment">-- Represent expression as an e-graph</span><span>
+</span><span id="line-92"></span><span>    </span><span id="local-6989586621679078260"><span class="annot"><a href="#local-6989586621679078260"><span class="hs-identifier hs-var">origClass</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Fix l -&gt; EGraphM a l ClassId
+forall anl (l :: * -&gt; *).
+(Analysis anl l, Language l) =&gt;
+Fix l -&gt; EGraphM anl l ClassId
+</span><a href="Data.Equality.Graph.Monad.html#represent"><span class="hs-identifier hs-var">represent</span></a></span><span> </span><span class="annot"><span class="annottext">Fix l
+</span><a href="#local-6989586621679078256"><span class="hs-identifier hs-var">expr</span></a></span><span>
+</span><span id="line-93"></span><span>
+</span><span id="line-94"></span><span>    </span><span class="hs-comment">-- Run equality saturation (by applying non-destructively all rewrites)</span><span>
+</span><span id="line-95"></span><span>    </span><span class="annot"><a href="Data.Equality.Saturation.html#runEqualitySaturation"><span class="hs-identifier hs-type">runEqualitySaturation</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078255"><span class="hs-identifier hs-type">schd</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078257"><span class="hs-identifier hs-type">rewrites</span></a></span><span>
+</span><span id="line-96"></span><span>
+</span><span id="line-97"></span><span>    </span><span class="hs-comment">-- Extract best solution from the e-class of the original expression</span><span>
+</span><span id="line-98"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">gets</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679078263"><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078263"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">EGraph a l -&gt; CostFunction a l cost -&gt; ClassId -&gt; Fix l
+forall anl (lang :: * -&gt; *) cost.
+(Language lang, Ord cost) =&gt;
+EGraph anl lang
+-&gt; CostFunction anl lang cost -&gt; ClassId -&gt; Fix lang
+</span><a href="Data.Equality.Extraction.html#extractBest"><span class="hs-identifier hs-var">extractBest</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078263"><span class="hs-identifier hs-var">g</span></a></span><span> </span><span class="annot"><span class="annottext">CostFunction a l cost
+</span><a href="#local-6989586621679078258"><span class="hs-identifier hs-var">cost</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078260"><span class="hs-identifier hs-var">origClass</span></a></span><span>
+</span><span id="line-99"></span><span class="hs-pragma">{-# INLINABLE</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.html#equalitySaturation%27"><span class="hs-pragma hs-type">equalitySaturation'</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-100"></span><span>
+</span><span id="line-101"></span><span>
+</span><span id="line-102"></span><span class="hs-comment">-- | Run equality saturation on an e-graph by non-destructively applying all</span><span>
+</span><span id="line-103"></span><span class="hs-comment">-- given rewrite rules until saturation (using the given 'Scheduler')</span><span>
+</span><span id="line-104"></span><span class="annot"><a href="Data.Equality.Saturation.html#runEqualitySaturation"><span class="hs-identifier hs-type">runEqualitySaturation</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679078097"><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span></span><span> </span><span id="local-6989586621679078098"><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span></span><span> </span><span id="local-6989586621679078099"><span class="annot"><a href="#local-6989586621679078099"><span class="hs-identifier hs-type">schd</span></a></span></span><span>
+</span><span id="line-105"></span><span>                       </span><span class="hs-operator">.</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Analysis.html#Analysis"><span class="hs-identifier hs-type">Analysis</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Language.html#Language"><span class="hs-identifier hs-type">Language</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Scheduler.html#Scheduler"><span class="hs-identifier hs-type">Scheduler</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078099"><span class="hs-identifier hs-type">schd</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-106"></span><span>                      </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679078099"><span class="hs-identifier hs-type">schd</span></a></span><span>                </span><span class="annot"><span class="hs-comment">-- ^ Scheduler to use</span></span><span>
+</span><span id="line-107"></span><span>                      </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#Rewrite"><span class="hs-identifier hs-type">Rewrite</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">]</span><span>       </span><span class="annot"><span class="hs-comment">-- ^ List of rewrite rules</span></span><span>
+</span><span id="line-108"></span><span>                      </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Monad.html#EGraphM"><span class="hs-identifier hs-type">EGraphM</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-109"></span><span id="runEqualitySaturation"><span class="annot"><span class="annottext">runEqualitySaturation :: forall a (l :: * -&gt; *) schd.
+(Analysis a l, Language l, Scheduler l schd) =&gt;
+schd -&gt; [Rewrite a l] -&gt; EGraphM a l ()
+</span><a href="Data.Equality.Saturation.html#runEqualitySaturation"><span class="hs-identifier hs-var hs-var">runEqualitySaturation</span></a></span></span><span> </span><span id="local-6989586621679078351"><span class="annot"><span class="annottext">schd
+</span><a href="#local-6989586621679078351"><span class="hs-identifier hs-var">schd</span></a></span></span><span> </span><span id="local-6989586621679078352"><span class="annot"><span class="annottext">[Rewrite a l]
+</span><a href="#local-6989586621679078352"><span class="hs-identifier hs-var">rewrites</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; IntMap (Stat l schd) -&gt; EGraphM a l ()
+</span><a href="#local-6989586621679078353"><span class="hs-identifier hs-var">runEqualitySaturation'</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">IntMap (Stat l schd)
+forall a. Monoid a =&gt; a
+</span><span class="hs-identifier hs-var">mempty</span></span><span> </span><span class="hs-keyword">where</span><span> </span><span class="hs-comment">-- Start at iteration 0</span><span>
+</span><span id="line-110"></span><span>
+</span><span id="line-111"></span><span>  </span><span class="hs-comment">-- Take map each rewrite rule to stats on its usage so we can do</span><span>
+</span><span id="line-112"></span><span>  </span><span class="hs-comment">-- backoff scheduling. Each rewrite rule is assigned an integer</span><span>
+</span><span id="line-113"></span><span>  </span><span class="hs-comment">-- (corresponding to its position in the list of rewrite rules)</span><span>
+</span><span id="line-114"></span><span>  </span><span class="annot"><a href="#local-6989586621679078353"><span class="hs-identifier hs-type">runEqualitySaturation'</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IM.IntMap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Saturation.Scheduler.html#Stat"><span class="hs-identifier hs-type">Stat</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078099"><span class="hs-identifier hs-type">schd</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Monad.html#EGraphM"><span class="hs-identifier hs-type">EGraphM</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-115"></span><span>  </span><span id="local-6989586621679078353"><span class="annot"><span class="annottext">runEqualitySaturation' :: ClassId -&gt; IntMap (Stat l schd) -&gt; EGraphM a l ()
+</span><a href="#local-6989586621679078353"><span class="hs-identifier hs-var hs-var">runEqualitySaturation'</span></a></span></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><span class="hs-number">30</span></span><span> </span><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">() -&gt; EGraphM a l ()
+forall a. a -&gt; StateT (EGraph a l) Identity a
+forall (m :: * -&gt; *) a. Monad m =&gt; a -&gt; m a
+</span><span class="hs-identifier hs-var">return</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span> </span><span class="hs-comment">-- Stop after X iterations</span><span>
+</span><span id="line-116"></span><span>  </span><span class="annot"><a href="#local-6989586621679078353"><span class="hs-identifier hs-var">runEqualitySaturation'</span></a></span><span> </span><span id="local-6989586621679078354"><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078354"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679078355"><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><a href="#local-6989586621679078355"><span class="hs-identifier hs-var">stats</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-117"></span><span>
+</span><span id="line-118"></span><span>      </span><span id="local-6989586621679078356"><span class="annot"><a href="#local-6989586621679078356"><span class="hs-identifier hs-var">egr</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">StateT (EGraph a l) Identity (EGraph a l)
+forall (m :: * -&gt; *) s. Monad m =&gt; StateT s m s
+</span><span class="hs-identifier hs-var">get</span></span><span>
+</span><span id="line-119"></span><span>
+</span><span id="line-120"></span><span>      </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679078358"><span class="annot"><a href="#local-6989586621679078358"><span class="hs-identifier hs-var">beforeMemo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078359"><span class="annot"><a href="#local-6989586621679078359"><span class="hs-identifier hs-var">beforeClasses</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679078356"><span class="hs-identifier hs-type">egr</span></a></span><span class="annot"><a href="Data.Equality.Graph.Lens.html#%5E."><span class="hs-operator hs-type">^.</span></a></span><span class="annot"><a href="Data.Equality.Graph.Lens.html#_memo"><span class="hs-identifier hs-type">_memo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html#classes"><span class="hs-identifier hs-var">classes</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078356"><span class="hs-identifier hs-type">egr</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-121"></span><span>          </span><span id="local-6989586621679078364"><span class="annot"><a href="#local-6989586621679078364"><span class="hs-identifier hs-var hs-var">db</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">EGraph a l -&gt; Database l
+forall (l :: * -&gt; *) a. Language l =&gt; EGraph a l -&gt; Database l
+</span><a href="Data.Equality.Matching.html#eGraphToDatabase"><span class="hs-identifier hs-var">eGraphToDatabase</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078356"><span class="hs-identifier hs-var">egr</span></a></span><span>
+</span><span id="line-122"></span><span>
+</span><span id="line-123"></span><span>      </span><span class="hs-comment">-- Read-only phase, invariants are preserved</span><span>
+</span><span id="line-124"></span><span>      </span><span class="hs-comment">-- With backoff scheduler</span><span>
+</span><span id="line-125"></span><span>      </span><span class="hs-comment">-- ROMES:TODO parMap with chunks</span><span>
+</span><span id="line-126"></span><span>      </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span class="hs-glyph">!</span><span id="local-6989586621679078366"><span class="annot"><a href="#local-6989586621679078366"><span class="hs-identifier hs-var">matches</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078367"><span class="annot"><a href="#local-6989586621679078367"><span class="hs-identifier hs-var">newStats</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">mconcat</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">fmap</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span class="hs-special">(</span><span id="local-6989586621679078368"><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078368"><span class="hs-identifier hs-var">rw_id</span></a></span></span><span class="hs-special">,</span><span id="local-6989586621679078369"><span class="annot"><span class="annottext">Rewrite a l
+</span><a href="#local-6989586621679078369"><span class="hs-identifier hs-var">rw</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-127"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679078370"><span class="annot"><span class="annottext">[Match]
+</span><a href="#local-6989586621679078370"><span class="hs-identifier hs-var">ms</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078371"><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><a href="#local-6989586621679078371"><span class="hs-identifier hs-var">ss</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078372"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078372"><span class="hs-identifier hs-var">vss</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">EGraph a l
+-&gt; Database l
+-&gt; ClassId
+-&gt; IntMap (Stat l schd)
+-&gt; ClassId
+-&gt; Rewrite a l
+-&gt; ([Match], IntMap (Stat l schd), VarsState)
+</span><a href="#local-6989586621679078373"><span class="hs-identifier hs-var">matchWithScheduler</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078356"><span class="hs-identifier hs-var">egr</span></a></span><span> </span><span class="annot"><span class="annottext">Database l
+</span><a href="#local-6989586621679078364"><span class="hs-identifier hs-var">db</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078354"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><a href="#local-6989586621679078355"><span class="hs-identifier hs-var">stats</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078368"><span class="hs-identifier hs-var">rw_id</span></a></span><span> </span><span class="annot"><span class="annottext">Rewrite a l
+</span><a href="#local-6989586621679078369"><span class="hs-identifier hs-var">rw</span></a></span><span>
+</span><span id="line-128"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Match -&gt; (Rewrite a l, Match, VarsState))
+-&gt; [Match] -&gt; [(Rewrite a l, Match, VarsState)]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679078374"><span class="annot"><span class="annottext">Match
+</span><a href="#local-6989586621679078374"><span class="hs-identifier hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Rewrite a l
+</span><a href="#local-6989586621679078369"><span class="hs-identifier hs-var">rw</span></a></span><span class="hs-special">,</span><span class="annot"><span class="annottext">Match
+</span><a href="#local-6989586621679078374"><span class="hs-identifier hs-var">m</span></a></span><span class="hs-special">,</span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078372"><span class="hs-identifier hs-var">vss</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Match]
+</span><a href="#local-6989586621679078370"><span class="hs-identifier hs-var">ms</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><a href="#local-6989586621679078371"><span class="hs-identifier hs-var">ss</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">zip</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-number">1</span></span><span class="hs-glyph">..</span><span class="hs-special">]</span><span> </span><span class="annot"><a href="#local-6989586621679078352"><span class="hs-identifier hs-type">rewrites</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-129"></span><span>
+</span><span id="line-130"></span><span>      </span><span class="hs-comment">-- Write-only phase, temporarily break invariants</span><span>
+</span><span id="line-131"></span><span>      </span><span class="annot"><span class="hs-identifier hs-type">forM_</span></span><span> </span><span class="annot"><a href="#local-6989586621679078366"><span class="hs-identifier hs-type">matches</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078376"><span class="hs-identifier hs-type">applyMatchesRhs</span></a></span><span>
+</span><span id="line-132"></span><span>
+</span><span id="line-133"></span><span>      </span><span class="hs-comment">-- Restore the invariants once per iteration</span><span>
+</span><span id="line-134"></span><span>      </span><span class="annot"><a href="Data.Equality.Graph.Monad.html#rebuild"><span class="hs-identifier hs-type">rebuild</span></a></span><span>
+</span><span id="line-135"></span><span>
+</span><span id="line-136"></span><span>      </span><span class="hs-special">(</span><span id="local-6989586621679078378"><span class="annot"><a href="#local-6989586621679078378"><span class="hs-identifier hs-var">afterMemo</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078379"><span class="annot"><a href="#local-6989586621679078379"><span class="hs-identifier hs-var">afterClasses</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="hs-identifier hs-type">gets</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679078380"><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078380"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078380"><span class="hs-identifier hs-var">g</span></a></span><span class="annot"><span class="annottext">EGraph a l
+-&gt; Lens' (EGraph a l) (NodeMap l ClassId) -&gt; NodeMap l ClassId
+forall s a. s -&gt; Lens' s a -&gt; a
+</span><a href="Data.Equality.Graph.Lens.html#%5E."><span class="hs-operator hs-var">^.</span></a></span><span class="annot"><span class="annottext">(NodeMap l ClassId -&gt; f (NodeMap l ClassId))
+-&gt; EGraph a l -&gt; f (EGraph a l)
+forall a (l :: * -&gt; *) (f :: * -&gt; *).
+Functor f =&gt;
+(NodeMap l ClassId -&gt; f (NodeMap l ClassId))
+-&gt; EGraph a l -&gt; f (EGraph a l)
+Lens' (EGraph a l) (NodeMap l ClassId)
+</span><a href="Data.Equality.Graph.Lens.html#_memo"><span class="hs-identifier hs-var">_memo</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">EGraph a l -&gt; ClassIdMap (EClass a l)
+forall analysis (language :: * -&gt; *).
+EGraph analysis language -&gt; ClassIdMap (EClass analysis language)
+</span><a href="Data.Equality.Graph.Internal.html#classes"><span class="hs-identifier hs-var">classes</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078380"><span class="hs-identifier hs-var">g</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-137"></span><span>
+</span><span id="line-138"></span><span>      </span><span class="hs-comment">-- ROMES:TODO: Node limit...</span><span>
+</span><span id="line-139"></span><span>      </span><span class="hs-comment">-- ROMES:TODO: Actual Timeout... not just iteration timeout</span><span>
+</span><span id="line-140"></span><span>      </span><span class="hs-comment">-- ROMES:TODO Better saturation (see Runner)</span><span>
+</span><span id="line-141"></span><span>      </span><span class="hs-comment">-- Apply rewrites until saturated or ROMES:TODO: timeout</span><span>
+</span><span id="line-142"></span><span>      </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679078383"><span class="annot"><a href="#local-6989586621679078383"><span class="hs-identifier hs-var hs-var">structChanged</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">NodeMap l ClassId -&gt; ClassId
+forall (l :: * -&gt; *) a. NodeMap l a -&gt; ClassId
+</span><a href="Data.Equality.Graph.Nodes.html#sizeNM"><span class="hs-identifier hs-var">G.sizeNM</span></a></span><span> </span><span class="annot"><span class="annottext">NodeMap l ClassId
+</span><a href="#local-6989586621679078378"><span class="hs-identifier hs-var">afterMemo</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; ClassId -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">NodeMap l ClassId -&gt; ClassId
+forall (l :: * -&gt; *) a. NodeMap l a -&gt; ClassId
+</span><a href="Data.Equality.Graph.Nodes.html#sizeNM"><span class="hs-identifier hs-var">G.sizeNM</span></a></span><span> </span><span class="annot"><span class="annottext">NodeMap l ClassId
+</span><a href="#local-6989586621679078358"><span class="hs-identifier hs-var">beforeMemo</span></a></span><span>
+</span><span id="line-143"></span><span>                       </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (EClass a l) -&gt; ClassId
+forall a. IntMap a -&gt; ClassId
+</span><span class="hs-identifier hs-var">IM.size</span></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (EClass a l)
+</span><a href="#local-6989586621679078379"><span class="hs-identifier hs-var">afterClasses</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; ClassId -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (EClass a l) -&gt; ClassId
+forall a. IntMap a -&gt; ClassId
+</span><span class="hs-identifier hs-var">IM.size</span></span><span> </span><span class="annot"><span class="annottext">ClassIdMap (EClass a l)
+</span><a href="#local-6989586621679078359"><span class="hs-identifier hs-var">beforeClasses</span></a></span><span>
+</span><span id="line-144"></span><span>          </span><span id="local-6989586621679078388"><span class="annot"><a href="#local-6989586621679078388"><span class="hs-identifier hs-var hs-var">saturated</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="annot"><span class="annottext">Bool
+</span><a href="#local-6989586621679078383"><span class="hs-identifier hs-var">structChanged</span></a></span><span>
+</span><span id="line-145"></span><span>          </span><span class="hs-comment">-- Only consider retrying if no rules matched at all (likely because</span><span>
+</span><span id="line-146"></span><span>          </span><span class="hs-comment">-- they're all banned). If rules matched but didn't add new structure,</span><span>
+</span><span id="line-147"></span><span>          </span><span class="hs-comment">-- unbanning more rules probably won't help.</span><span>
+</span><span id="line-148"></span><span>          </span><span id="local-6989586621679078390"><span class="annot"><a href="#local-6989586621679078390"><span class="hs-identifier hs-var hs-var">noRulesMatched</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[(Rewrite a l, Match, VarsState)] -&gt; Bool
+forall a. [a] -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">null</span></span><span> </span><span class="annot"><span class="annottext">[(Rewrite a l, Match, VarsState)]
+</span><a href="#local-6989586621679078366"><span class="hs-identifier hs-var">matches</span></a></span><span>
+</span><span id="line-149"></span><span>          </span><span id="local-6989586621679078392"><span class="annot"><a href="#local-6989586621679078392"><span class="hs-identifier hs-var hs-var">haveBannedRules</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool
+</span><span class="hs-identifier hs-var">not</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">IntMap (Stat l schd) -&gt; Bool
+forall a. IntMap a -&gt; Bool
+</span><span class="hs-identifier hs-var">IM.null</span></span><span> </span><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><a href="#local-6989586621679078367"><span class="hs-identifier hs-var">newStats</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">(Stat l schd -&gt; Bool) -&gt; IntMap (Stat l schd) -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; (a -&gt; Bool) -&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">any</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall (l :: * -&gt; *) s.
+Scheduler l s =&gt;
+ClassId -&gt; Stat l s -&gt; Bool
+</span><a href="Data.Equality.Saturation.Scheduler.html#isBanned"><span class="hs-identifier hs-var">isBanned</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679078099"><span class="hs-identifier hs-type">schd</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078354"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><a href="#local-6989586621679078367"><span class="hs-identifier hs-var">newStats</span></a></span><span>
+</span><span id="line-150"></span><span>      </span><span class="hs-keyword">if</span><span>
+</span><span id="line-151"></span><span>          </span><span class="hs-comment">-- If we saturated because no rules matched and we have banned rules,</span><span>
+</span><span id="line-152"></span><span>          </span><span class="hs-comment">-- unban them and try once more. This handles the case where all</span><span>
+</span><span id="line-153"></span><span>          </span><span class="hs-comment">-- applicable rules got banned before they could finish their work.</span><span>
+</span><span id="line-154"></span><span>         </span><span class="hs-glyph">|</span><span> </span><span class="annot"><a href="#local-6989586621679078388"><span class="hs-identifier hs-type">saturated</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&amp;&amp;</span></span><span> </span><span class="annot"><a href="#local-6989586621679078390"><span class="hs-identifier hs-type">noRulesMatched</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">&amp;&amp;</span></span><span> </span><span class="annot"><a href="#local-6989586621679078392"><span class="hs-identifier hs-type">haveBannedRules</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-155"></span><span>             </span><span class="annot"><a href="#local-6989586621679078353"><span class="hs-identifier hs-type">runEqualitySaturation'</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679078354"><span class="hs-identifier hs-type">i</span></a></span><span class="annot"><span class="hs-operator hs-type">+</span></span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-identifier hs-type">mempty</span></span><span>  </span><span class="hs-comment">-- Reset stats to unban all rules</span><span>
+</span><span id="line-156"></span><span>          </span><span class="hs-comment">-- We have reached true saturation. We are done.</span><span>
+</span><span id="line-157"></span><span>         </span><span class="hs-glyph">|</span><span> </span><span class="annot"><a href="#local-6989586621679078388"><span class="hs-identifier hs-type">saturated</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-158"></span><span>          </span><span class="hs-comment">-- There's more to be done.</span><span>
+</span><span id="line-159"></span><span>         </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="hs-identifier hs-type">otherwise</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679078353"><span class="hs-identifier hs-type">runEqualitySaturation'</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679078354"><span class="hs-identifier hs-type">i</span></a></span><span class="annot"><span class="hs-operator hs-type">+</span></span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679078367"><span class="hs-identifier hs-type">newStats</span></a></span><span>
+</span><span id="line-160"></span><span>
+</span><span id="line-161"></span><span>  </span><span class="hs-comment">-- | Match a rewrite rule against the e-graph database.</span><span>
+</span><span id="line-162"></span><span>  </span><span class="hs-comment">-- For conditional rewrites, we accumulate all conditions and filter matches</span><span>
+</span><span id="line-163"></span><span>  </span><span class="hs-comment">-- by them BEFORE updating scheduler stats. This ensures the backoff scheduler</span><span>
+</span><span id="line-164"></span><span>  </span><span class="hs-comment">-- only counts matches that would actually result in rewrites being applied.</span><span>
+</span><span id="line-165"></span><span>  </span><span class="annot"><a href="#local-6989586621679078373"><span class="hs-identifier hs-type">matchWithScheduler</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier hs-type">G.EGraph</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Database"><span class="hs-identifier hs-type">Database</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IM.IntMap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Saturation.Scheduler.html#Stat"><span class="hs-identifier hs-type">Stat</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078099"><span class="hs-identifier hs-type">schd</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#Rewrite"><span class="hs-identifier hs-type">Rewrite</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span>
+</span><span id="line-166"></span><span>                     </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-type">Match</span></a></span><span class="hs-special">]</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IM.IntMap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Saturation.Scheduler.html#Stat"><span class="hs-identifier hs-type">Stat</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078099"><span class="hs-identifier hs-type">schd</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span> </span><span class="hs-comment">{- the vars mapping resulting from compiling the query -}</span><span class="hs-special">)</span><span>
+</span><span id="line-167"></span><span>  </span><span id="local-6989586621679078373"><span class="annot"><span class="annottext">matchWithScheduler :: EGraph a l
+-&gt; Database l
+-&gt; ClassId
+-&gt; IntMap (Stat l schd)
+-&gt; ClassId
+-&gt; Rewrite a l
+-&gt; ([Match], IntMap (Stat l schd), VarsState)
+</span><a href="#local-6989586621679078373"><span class="hs-identifier hs-var hs-var">matchWithScheduler</span></a></span></span><span> </span><span id="local-6989586621679078398"><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078398"><span class="hs-identifier hs-var">egr</span></a></span></span><span> </span><span id="local-6989586621679078399"><span class="annot"><span class="annottext">Database l
+</span><a href="#local-6989586621679078399"><span class="hs-identifier hs-var">db</span></a></span></span><span> </span><span id="local-6989586621679078400"><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078400"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679078401"><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><a href="#local-6989586621679078401"><span class="hs-identifier hs-var">stats</span></a></span></span><span> </span><span id="local-6989586621679078402"><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078402"><span class="hs-identifier hs-var">rw_id</span></a></span></span><span> </span><span id="local-6989586621679078403"><span class="annot"><span class="annottext">Rewrite a l
+</span><a href="#local-6989586621679078403"><span class="hs-identifier hs-var">rw</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[RewriteCondition a l]
+-&gt; Rewrite a l -&gt; ([Match], IntMap (Stat l schd), VarsState)
+</span><a href="#local-6989586621679078404"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">Rewrite a l
+</span><a href="#local-6989586621679078403"><span class="hs-identifier hs-var">rw</span></a></span><span>
+</span><span id="line-168"></span><span>    </span><span class="hs-keyword">where</span><span>
+</span><span id="line-169"></span><span>      </span><span class="hs-comment">-- Accumulate conditions while recursing through conditional rewrites</span><span>
+</span><span id="line-170"></span><span>      </span><span class="annot"><a href="#local-6989586621679078404"><span class="hs-identifier hs-type">go</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#RewriteCondition"><span class="hs-identifier hs-type">RewriteCondition</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#Rewrite"><span class="hs-identifier hs-type">Rewrite</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-type">Match</span></a></span><span class="hs-special">]</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier hs-type">IM.IntMap</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Saturation.Scheduler.html#Stat"><span class="hs-identifier hs-type">Stat</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078099"><span class="hs-identifier hs-type">schd</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-171"></span><span>      </span><span id="local-6989586621679078404"><span class="annot"><span class="annottext">go :: [RewriteCondition a l]
+-&gt; Rewrite a l -&gt; ([Match], IntMap (Stat l schd), VarsState)
+</span><a href="#local-6989586621679078404"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span id="local-6989586621679078405"><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><a href="#local-6989586621679078405"><span class="hs-identifier hs-var">conds</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679078406"><span class="annot"><span class="annottext">Rewrite a l
+</span><a href="#local-6989586621679078406"><span class="hs-identifier hs-var">rw'</span></a></span></span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#%3A%7C"><span class="hs-operator hs-type">:|</span></a></span><span> </span><span id="local-6989586621679078408"><span class="annot"><span class="annottext">RewriteCondition a l
+</span><a href="#local-6989586621679078408"><span class="hs-identifier hs-var">cond</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[RewriteCondition a l]
+-&gt; Rewrite a l -&gt; ([Match], IntMap (Stat l schd), VarsState)
+</span><a href="#local-6989586621679078404"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">RewriteCondition a l
+</span><a href="#local-6989586621679078408"><span class="hs-identifier hs-var">cond</span></a></span><span class="annot"><span class="annottext">RewriteCondition a l
+-&gt; [RewriteCondition a l] -&gt; [RewriteCondition a l]
+forall a. a -&gt; [a] -&gt; [a]
+</span><span class="hs-glyph hs-var">:</span></span><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><a href="#local-6989586621679078405"><span class="hs-identifier hs-var">conds</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Rewrite a l
+</span><a href="#local-6989586621679078406"><span class="hs-identifier hs-var">rw'</span></a></span><span>
+</span><span id="line-172"></span><span>      </span><span class="annot"><a href="#local-6989586621679078404"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679078409"><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><a href="#local-6989586621679078409"><span class="hs-identifier hs-var">conds</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679078410"><span class="annot"><span class="annottext">Pattern l
+</span><a href="#local-6989586621679078410"><span class="hs-identifier hs-var">lhs</span></a></span></span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#%3A%3D%3E"><span class="hs-operator hs-type">:=&gt;</span></a></span><span> </span><span class="annot"><span class="annottext">RewriteFun a l
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[RewriteCondition a l]
+-&gt; Pattern l -&gt; ([Match], IntMap (Stat l schd), VarsState)
+</span><a href="#local-6989586621679078412"><span class="hs-identifier hs-var">doPattern</span></a></span><span> </span><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><a href="#local-6989586621679078409"><span class="hs-identifier hs-var">conds</span></a></span><span> </span><span class="annot"><span class="annottext">Pattern l
+</span><a href="#local-6989586621679078410"><span class="hs-identifier hs-var">lhs</span></a></span><span>
+</span><span id="line-173"></span><span>      </span><span class="annot"><a href="#local-6989586621679078404"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span id="local-6989586621679078413"><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><a href="#local-6989586621679078413"><span class="hs-identifier hs-var">conds</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679078414"><span class="annot"><span class="annottext">Pattern l
+</span><a href="#local-6989586621679078414"><span class="hs-identifier hs-var">lhs</span></a></span></span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#%3A%3D"><span class="hs-operator hs-type">:=</span></a></span><span> </span><span class="annot"><span class="annottext">Pattern l
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[RewriteCondition a l]
+-&gt; Pattern l -&gt; ([Match], IntMap (Stat l schd), VarsState)
+</span><a href="#local-6989586621679078412"><span class="hs-identifier hs-var">doPattern</span></a></span><span> </span><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><a href="#local-6989586621679078413"><span class="hs-identifier hs-var">conds</span></a></span><span> </span><span class="annot"><span class="annottext">Pattern l
+</span><a href="#local-6989586621679078414"><span class="hs-identifier hs-var">lhs</span></a></span><span>
+</span><span id="line-174"></span><span>
+</span><span id="line-175"></span><span>      </span><span id="local-6989586621679078412"><span class="annot"><span class="annottext">doPattern :: [RewriteCondition a l]
+-&gt; Pattern l -&gt; ([Match], IntMap (Stat l schd), VarsState)
+</span><a href="#local-6989586621679078412"><span class="hs-identifier hs-var hs-var">doPattern</span></a></span></span><span> </span><span id="local-6989586621679078416"><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><a href="#local-6989586621679078416"><span class="hs-identifier hs-var">conds</span></a></span></span><span> </span><span id="local-6989586621679078417"><span class="annot"><span class="annottext">Pattern l
+</span><a href="#local-6989586621679078417"><span class="hs-identifier hs-var">lhs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-176"></span><span>          </span><span class="hs-keyword">let</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679078418"><span class="annot"><span class="annottext">(Query l, Var)
+</span><a href="#local-6989586621679078418"><span class="hs-identifier hs-var">lhs_query</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078419"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078419"><span class="hs-identifier hs-var">varsState</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Pattern l -&gt; ((Query l, Var), VarsState)
+forall (lang :: * -&gt; *).
+Traversable lang =&gt;
+Pattern lang -&gt; ((Query lang, Var), VarsState)
+</span><a href="Data.Equality.Matching.html#compileToQuery"><span class="hs-identifier hs-var">compileToQuery</span></a></span><span> </span><span class="annot"><span class="annottext">Pattern l
+</span><a href="#local-6989586621679078417"><span class="hs-identifier hs-var">lhs</span></a></span><span>
+</span><span id="line-177"></span><span>
+</span><span id="line-178"></span><span>          </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; IntMap (Stat l schd) -&gt; Maybe (Stat l schd)
+forall a. ClassId -&gt; IntMap a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">IM.lookup</span></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078402"><span class="hs-identifier hs-var">rw_id</span></a></span><span> </span><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><a href="#local-6989586621679078401"><span class="hs-identifier hs-var">stats</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-179"></span><span>            </span><span class="hs-comment">-- If it's banned until some iteration, don't match this rule</span><span>
+</span><span id="line-180"></span><span>            </span><span class="hs-comment">-- against anything.</span><span>
+</span><span id="line-181"></span><span>            </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679078422"><span class="annot"><span class="annottext">Stat l schd
+</span><a href="#local-6989586621679078422"><span class="hs-identifier hs-var">s</span></a></span></span><span> </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">forall (l :: * -&gt; *) s.
+Scheduler l s =&gt;
+ClassId -&gt; Stat l s -&gt; Bool
+</span><a href="Data.Equality.Saturation.Scheduler.html#isBanned"><span class="hs-identifier hs-var">isBanned</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679078099"><span class="hs-identifier hs-type">schd</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078400"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Stat l schd
+</span><a href="#local-6989586621679078422"><span class="hs-identifier hs-var">s</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="hs-special">[</span><span class="hs-special">]</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><a href="#local-6989586621679078401"><span class="hs-identifier hs-var">stats</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078419"><span class="hs-identifier hs-var">varsState</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-182"></span><span>
+</span><span id="line-183"></span><span>            </span><span class="hs-comment">-- Otherwise, match and update stats</span><span>
+</span><span id="line-184"></span><span>            </span><span id="local-6989586621679078423"><span class="annot"><span class="annottext">Maybe (Stat l schd)
+</span><a href="#local-6989586621679078423"><span class="hs-identifier hs-var">x</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-185"></span><span>
+</span><span id="line-186"></span><span>                </span><span class="hs-comment">-- Match pattern</span><span>
+</span><span id="line-187"></span><span>                </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679078424"><span class="annot"><span class="annottext">matches' :: [Match]
+</span><a href="#local-6989586621679078424"><span class="hs-identifier hs-var hs-var hs-var">matches'</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Database l -&gt; (Query l, Var) -&gt; [Match]
+forall (l :: * -&gt; *).
+Language l =&gt;
+Database l -&gt; (Query l, Var) -&gt; [Match]
+</span><a href="Data.Equality.Matching.html#ematch"><span class="hs-identifier hs-var">ematch</span></a></span><span> </span><span class="annot"><span class="annottext">Database l
+</span><a href="#local-6989586621679078399"><span class="hs-identifier hs-var">db</span></a></span><span> </span><span class="annot"><span class="annottext">(Query l, Var)
+</span><a href="#local-6989586621679078418"><span class="hs-identifier hs-var">lhs_query</span></a></span><span> </span><span class="hs-comment">-- Add rewrite to the e-match substitutions</span><span>
+</span><span id="line-188"></span><span>
+</span><span id="line-189"></span><span>                </span><span class="hs-comment">-- Filter by all accumulated conditions BEFORE updating stats.</span><span>
+</span><span id="line-190"></span><span>                </span><span class="hs-comment">-- This is critical: the backoff scheduler should only count</span><span>
+</span><span id="line-191"></span><span>                </span><span class="hs-comment">-- matches where conditions actually pass, not all structural matches.</span><span>
+</span><span id="line-192"></span><span>                </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679078426"><span class="annot"><span class="annottext">filteredMatches :: [Match]
+</span><a href="#local-6989586621679078426"><span class="hs-identifier hs-var hs-var hs-var">filteredMatches</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">case</span><span> </span><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><a href="#local-6989586621679078416"><span class="hs-identifier hs-var">conds</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-193"></span><span>                      </span><span class="hs-special">[</span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">[Match]
+</span><a href="#local-6989586621679078424"><span class="hs-identifier hs-var">matches'</span></a></span><span>  </span><span class="hs-comment">-- No conditions, use all matches</span><span>
+</span><span id="line-194"></span><span>                      </span><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><span class="hs-identifier">_</span></span><span>  </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">(Match -&gt; Bool) -&gt; [Match] -&gt; [Match]
+forall a. (a -&gt; Bool) -&gt; [a] -&gt; [a]
+</span><span class="hs-identifier hs-var">filter</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">VarsState -&gt; [RewriteCondition a l] -&gt; Match -&gt; Bool
+</span><a href="#local-6989586621679078427"><span class="hs-identifier hs-var">matchSatisfiesConditions</span></a></span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078419"><span class="hs-identifier hs-var">varsState</span></a></span><span> </span><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><a href="#local-6989586621679078416"><span class="hs-identifier hs-var">conds</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Match]
+</span><a href="#local-6989586621679078424"><span class="hs-identifier hs-var">matches'</span></a></span><span>
+</span><span id="line-195"></span><span>
+</span><span id="line-196"></span><span>                </span><span class="hs-comment">-- Some scheduler: update stats on FILTERED matches</span><span>
+</span><span id="line-197"></span><span>                </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679078428"><span class="annot"><span class="annottext">newStats :: IntMap (Stat l schd)
+</span><a href="#local-6989586621679078428"><span class="hs-identifier hs-var hs-var">newStats</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">schd
+-&gt; ClassId
+-&gt; ClassId
+-&gt; Rewrite a l
+-&gt; Maybe (Stat l schd)
+-&gt; IntMap (Stat l schd)
+-&gt; [Match]
+-&gt; IntMap (Stat l schd)
+forall a.
+schd
+-&gt; ClassId
+-&gt; ClassId
+-&gt; Rewrite a l
+-&gt; Maybe (Stat l schd)
+-&gt; IntMap (Stat l schd)
+-&gt; [Match]
+-&gt; IntMap (Stat l schd)
+forall (l :: * -&gt; *) s a.
+Scheduler l s =&gt;
+s
+-&gt; ClassId
+-&gt; ClassId
+-&gt; Rewrite a l
+-&gt; Maybe (Stat l s)
+-&gt; IntMap (Stat l s)
+-&gt; [Match]
+-&gt; IntMap (Stat l s)
+</span><a href="Data.Equality.Saturation.Scheduler.html#updateStats"><span class="hs-identifier hs-var">updateStats</span></a></span><span> </span><span class="annot"><span class="annottext">schd
+</span><a href="#local-6989586621679078351"><span class="hs-identifier hs-var">schd</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078400"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078402"><span class="hs-identifier hs-var">rw_id</span></a></span><span> </span><span class="annot"><span class="annottext">Rewrite a l
+</span><a href="#local-6989586621679078403"><span class="hs-identifier hs-var">rw</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe (Stat l schd)
+</span><a href="#local-6989586621679078423"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><a href="#local-6989586621679078401"><span class="hs-identifier hs-var">stats</span></a></span><span> </span><span class="annot"><span class="annottext">[Match]
+</span><a href="#local-6989586621679078426"><span class="hs-identifier hs-var">filteredMatches</span></a></span><span>
+</span><span id="line-198"></span><span>
+</span><span id="line-199"></span><span>                </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Match]
+</span><a href="#local-6989586621679078426"><span class="hs-identifier hs-var">filteredMatches</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">IntMap (Stat l schd)
+</span><a href="#local-6989586621679078428"><span class="hs-identifier hs-var">newStats</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078419"><span class="hs-identifier hs-var">varsState</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-200"></span><span>
+</span><span id="line-201"></span><span>      </span><span class="hs-comment">-- Check if a match satisfies ALL accumulated conditions</span><span>
+</span><span id="line-202"></span><span>      </span><span class="annot"><a href="#local-6989586621679078427"><span class="hs-identifier hs-type">matchSatisfiesConditions</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#RewriteCondition"><span class="hs-identifier hs-type">RewriteCondition</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-type">Match</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-203"></span><span>      </span><span id="local-6989586621679078427"><span class="annot"><span class="annottext">matchSatisfiesConditions :: VarsState -&gt; [RewriteCondition a l] -&gt; Match -&gt; Bool
+</span><a href="#local-6989586621679078427"><span class="hs-identifier hs-var hs-var">matchSatisfiesConditions</span></a></span></span><span> </span><span id="local-6989586621679078430"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078430"><span class="hs-identifier hs-var">vss</span></a></span></span><span> </span><span id="local-6989586621679078431"><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><a href="#local-6989586621679078431"><span class="hs-identifier hs-var">conds</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-type">Match</span></a></span><span> </span><span id="local-6989586621679078433"><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078433"><span class="hs-identifier hs-var">subst</span></a></span></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-204"></span><span>          </span><span class="annot"><span class="annottext">(RewriteCondition a l -&gt; Bool) -&gt; [RewriteCondition a l] -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; (a -&gt; Bool) -&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">all</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679078435"><span class="annot"><span class="annottext">RewriteCondition a l
+</span><a href="#local-6989586621679078435"><span class="hs-identifier hs-var">cond</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">RewriteCondition a l
+</span><a href="#local-6989586621679078435"><span class="hs-identifier hs-var">cond</span></a></span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078430"><span class="hs-identifier hs-var">vss</span></a></span><span> </span><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078433"><span class="hs-identifier hs-var">subst</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078398"><span class="hs-identifier hs-var">egr</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[RewriteCondition a l]
+</span><a href="#local-6989586621679078431"><span class="hs-identifier hs-var">conds</span></a></span><span>
+</span><span id="line-205"></span><span>
+</span><span id="line-206"></span><span>  </span><span class="annot"><a href="#local-6989586621679078376"><span class="hs-identifier hs-type">applyMatchesRhs</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#Rewrite"><span class="hs-identifier hs-type">Rewrite</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-type">Match</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Monad.html#EGraphM"><span class="hs-identifier hs-type">EGraphM</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-207"></span><span>  </span><span id="local-6989586621679078376"><span class="annot"><span class="annottext">applyMatchesRhs :: (Rewrite a l, Match, VarsState) -&gt; EGraphM a l ()
+</span><a href="#local-6989586621679078376"><span class="hs-identifier hs-var hs-var">applyMatchesRhs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-208"></span><span>      </span><span class="hs-glyph">\</span><span class="hs-glyph">case</span><span>
+</span><span id="line-209"></span><span>          </span><span class="hs-special">(</span><span id="local-6989586621679078436"><span class="annot"><span class="annottext">Rewrite a l
+</span><a href="#local-6989586621679078436"><span class="hs-identifier hs-var">rw</span></a></span></span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#%3A%7C"><span class="hs-operator hs-type">:|</span></a></span><span> </span><span id="local-6989586621679078437"><span class="annot"><span class="annottext">RewriteCondition a l
+</span><a href="#local-6989586621679078437"><span class="hs-identifier hs-var">cond</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078438"><span class="annot"><span class="annottext">m :: Match
+</span><a href="#local-6989586621679078438"><span class="hs-identifier hs-var">m</span></a></span></span><span class="hs-glyph">@</span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-type">Match</span></a></span><span> </span><span id="local-6989586621679078439"><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078439"><span class="hs-identifier hs-var">subst</span></a></span></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078440"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078440"><span class="hs-identifier hs-var">vss</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-210"></span><span>              </span><span class="hs-comment">-- If the rewrite condition is satisfied, applyMatchesRhs on the rewrite rule.</span><span>
+</span><span id="line-211"></span><span>              </span><span id="local-6989586621679078441"><span class="annot"><a href="#local-6989586621679078441"><span class="hs-identifier hs-var">egr</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">StateT (EGraph a l) Identity (EGraph a l)
+forall (m :: * -&gt; *) s. Monad m =&gt; StateT s m s
+</span><span class="hs-identifier hs-var">get</span></span><span>
+</span><span id="line-212"></span><span>              </span><span class="annot"><span class="hs-identifier hs-type">when</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679078437"><span class="hs-identifier hs-type">cond</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078440"><span class="hs-identifier hs-type">vss</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078439"><span class="hs-identifier hs-type">subst</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078441"><span class="hs-identifier hs-type">egr</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span>
+</span><span id="line-213"></span><span>                 </span><span class="annot"><a href="#local-6989586621679078376"><span class="hs-identifier hs-type">applyMatchesRhs</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679078436"><span class="hs-identifier hs-type">rw</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679078438"><span class="hs-identifier hs-type">m</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679078440"><span class="hs-identifier hs-type">vss</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-214"></span><span>
+</span><span id="line-215"></span><span>          </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Pattern l
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#%3A%3D"><span class="hs-operator hs-type">:=</span></a></span><span> </span><span class="annot"><a href="Data.Equality.Matching.Pattern.html#VariablePattern"><span class="hs-identifier hs-type">VariablePattern</span></a></span><span> </span><span id="local-6989586621679078444"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679078444"><span class="hs-identifier hs-var">v</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-type">Match</span></a></span><span> </span><span id="local-6989586621679078445"><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078445"><span class="hs-identifier hs-var">subst</span></a></span></span><span> </span><span id="local-6989586621679078446"><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078446"><span class="hs-identifier hs-var">eclass</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078447"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078447"><span class="hs-identifier hs-var">vss</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-216"></span><span>              </span><span class="hs-comment">-- rhs is equal to a variable, simply merge class where lhs</span><span>
+</span><span id="line-217"></span><span>              </span><span class="hs-comment">-- pattern was found (@eclass@) and the eclass the pattern</span><span>
+</span><span id="line-218"></span><span>              </span><span class="hs-comment">-- variable matched (@lookup v subst@)</span><span>
+</span><span id="line-219"></span><span>              </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679078448"><span class="annot"><span class="annottext">n :: ClassId
+</span><a href="#local-6989586621679078448"><span class="hs-identifier hs-var hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Var -&gt; Subst -&gt; ClassId
+</span><a href="Data.Equality.Matching.Database.html#findSubst"><span class="hs-identifier hs-var">findSubst</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">VarsState -&gt; String -&gt; Var
+</span><a href="Data.Equality.Matching.html#findVarName"><span class="hs-identifier hs-var">findVarName</span></a></span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078447"><span class="hs-identifier hs-var">vss</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679078444"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078445"><span class="hs-identifier hs-var">subst</span></a></span><span>
+</span><span id="line-220"></span><span>              </span><span class="annot"><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; ClassId -&gt; EGraphM a l ClassId
+forall anl (l :: * -&gt; *).
+(Analysis anl l, Language l) =&gt;
+ClassId -&gt; ClassId -&gt; EGraphM anl l ClassId
+</span><a href="Data.Equality.Graph.Monad.html#merge"><span class="hs-identifier hs-var">merge</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078448"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078446"><span class="hs-identifier hs-var">eclass</span></a></span><span>
+</span><span id="line-221"></span><span>              </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-222"></span><span>
+</span><span id="line-223"></span><span>          </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Pattern l
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#%3A%3D"><span class="hs-operator hs-type">:=</span></a></span><span> </span><span class="annot"><a href="Data.Equality.Matching.Pattern.html#NonVariablePattern"><span class="hs-identifier hs-type">NonVariablePattern</span></a></span><span> </span><span id="local-6989586621679078453"><span class="annot"><span class="annottext">l (Pattern l)
+</span><a href="#local-6989586621679078453"><span class="hs-identifier hs-var">rhs</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-type">Match</span></a></span><span> </span><span id="local-6989586621679078454"><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078454"><span class="hs-identifier hs-var">subst</span></a></span></span><span> </span><span id="local-6989586621679078455"><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078455"><span class="hs-identifier hs-var">eclass</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078456"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078456"><span class="hs-identifier hs-var">vss</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-224"></span><span>              </span><span class="hs-comment">-- rhs is (at the top level) a non-variable pattern, so substitute</span><span>
+</span><span id="line-225"></span><span>              </span><span class="hs-comment">-- all pattern variables in the pattern and create a new e-node (and</span><span>
+</span><span id="line-226"></span><span>              </span><span class="hs-comment">-- e-class that represents it), then merge the e-class of the</span><span>
+</span><span id="line-227"></span><span>              </span><span class="hs-comment">-- substituted rhs with the class that matched the left hand side</span><span>
+</span><span id="line-228"></span><span>              </span><span id="local-6989586621679078457"><span class="annot"><a href="#local-6989586621679078457"><span class="hs-identifier hs-var">eclass'</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">VarsState -&gt; Subst -&gt; l (Pattern l) -&gt; EGraphM a l ClassId
+</span><a href="#local-6989586621679078458"><span class="hs-identifier hs-var">reprPat</span></a></span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078456"><span class="hs-identifier hs-var">vss</span></a></span><span> </span><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078454"><span class="hs-identifier hs-var">subst</span></a></span><span> </span><span class="annot"><span class="annottext">l (Pattern l)
+</span><a href="#local-6989586621679078453"><span class="hs-identifier hs-var">rhs</span></a></span><span>
+</span><span id="line-229"></span><span>              </span><span class="annot"><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Monad.html#merge"><span class="hs-identifier hs-type">merge</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078455"><span class="hs-identifier hs-type">eclass</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078457"><span class="hs-identifier hs-type">eclass'</span></a></span><span>
+</span><span id="line-230"></span><span>              </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-231"></span><span>
+</span><span id="line-232"></span><span>          </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Pattern l
+</span><span class="hs-identifier">_</span></span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#%3A%3D%3E"><span class="hs-operator hs-type">:=&gt;</span></a></span><span> </span><span id="local-6989586621679078459"><span class="annot"><span class="annottext">RewriteFun a l
+</span><a href="#local-6989586621679078459"><span class="hs-identifier hs-var">f</span></a></span></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#Match"><span class="hs-identifier hs-type">Match</span></a></span><span> </span><span id="local-6989586621679078460"><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078460"><span class="hs-identifier hs-var">subst</span></a></span></span><span> </span><span id="local-6989586621679078461"><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078461"><span class="hs-identifier hs-var">eclass</span></a></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679078462"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078462"><span class="hs-identifier hs-var">vss</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-233"></span><span>              </span><span id="local-6989586621679078463"><span class="annot"><a href="#local-6989586621679078463"><span class="hs-identifier hs-var">egr</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">StateT (EGraph a l) Identity (EGraph a l)
+forall (m :: * -&gt; *) s. Monad m =&gt; StateT s m s
+</span><span class="hs-identifier hs-var">get</span></span><span>
+</span><span id="line-234"></span><span>              </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679078464"><span class="annot"><a href="#local-6989586621679078464"><span class="hs-identifier hs-var hs-var">matchCtx</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">VarsState -&gt; Subst -&gt; EGraph a l -&gt; Map String (MatchInfo a l)
+</span><a href="#local-6989586621679078465"><span class="hs-identifier hs-var">buildMatchContext</span></a></span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078462"><span class="hs-identifier hs-var">vss</span></a></span><span> </span><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078460"><span class="hs-identifier hs-var">subst</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078463"><span class="hs-identifier hs-var">egr</span></a></span><span>
+</span><span id="line-235"></span><span>              </span><span class="hs-keyword">case</span><span> </span><span class="annot"><a href="#local-6989586621679078459"><span class="hs-identifier hs-type">f</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078464"><span class="hs-identifier hs-type">matchCtx</span></a></span><span> </span><span class="hs-keyword">of</span><span>
+</span><span id="line-236"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">Just</span></span><span> </span><span id="local-6989586621679078466"><span class="annot"><span class="annottext">Fix l
+</span><a href="#local-6989586621679078466"><span class="hs-identifier hs-var">rhs</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-237"></span><span>                  </span><span id="local-6989586621679078467"><span class="annot"><a href="#local-6989586621679078467"><span class="hs-identifier hs-var">eclass'</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Fix l -&gt; EGraphM a l ClassId
+</span><a href="#local-6989586621679078468"><span class="hs-identifier hs-var">reprExpr</span></a></span><span> </span><span class="annot"><span class="annottext">Fix l
+</span><a href="#local-6989586621679078466"><span class="hs-identifier hs-var">rhs</span></a></span><span>
+</span><span id="line-238"></span><span>                  </span><span class="annot"><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Monad.html#merge"><span class="hs-identifier hs-type">merge</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078461"><span class="hs-identifier hs-type">eclass</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078467"><span class="hs-identifier hs-type">eclass'</span></a></span><span>
+</span><span id="line-239"></span><span>                  </span><span class="annot"><span class="hs-identifier hs-type">return</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-240"></span><span>                </span><span class="annot"><span class="annottext">Maybe (Fix l)
+</span><span class="hs-identifier hs-var">Nothing</span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-241"></span><span>                  </span><span class="annot"><span class="annottext">() -&gt; EGraphM a l ()
+forall a. a -&gt; StateT (EGraph a l) Identity a
+forall (m :: * -&gt; *) a. Monad m =&gt; a -&gt; m a
+</span><span class="hs-identifier hs-var">return</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-242"></span><span>
+</span><span id="line-243"></span><span>  </span><span class="hs-comment">-- | Build the match context mapping variable names to their matched class info</span><span>
+</span><span id="line-244"></span><span>  </span><span class="annot"><a href="#local-6989586621679078465"><span class="hs-identifier hs-type">buildMatchContext</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Subst"><span class="hs-identifier hs-type">Subst</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier hs-type">G.EGraph</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">M.Map</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#MatchInfo"><span class="hs-identifier hs-type">MatchInfo</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-245"></span><span>  </span><span id="local-6989586621679078465"><span class="annot"><span class="annottext">buildMatchContext :: VarsState -&gt; Subst -&gt; EGraph a l -&gt; Map String (MatchInfo a l)
+</span><a href="#local-6989586621679078465"><span class="hs-identifier hs-var hs-var">buildMatchContext</span></a></span></span><span> </span><span id="local-6989586621679078469"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078469"><span class="hs-identifier hs-var">vss</span></a></span></span><span> </span><span id="local-6989586621679078470"><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078470"><span class="hs-identifier hs-var">subst</span></a></span></span><span> </span><span id="local-6989586621679078471"><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078471"><span class="hs-identifier hs-var">egr</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-246"></span><span>      </span><span class="annot"><span class="annottext">(String -&gt; Var -&gt; MatchInfo a l)
+-&gt; Map String Var -&gt; Map String (MatchInfo a l)
+forall k a b. (k -&gt; a -&gt; b) -&gt; Map k a -&gt; Map k b
+</span><span class="hs-identifier hs-var">M.mapWithKey</span></span><span> </span><span class="annot"><span class="annottext">String -&gt; Var -&gt; MatchInfo a l
+</span><a href="#local-6989586621679078473"><span class="hs-identifier hs-var">lookupInfo</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">VarsState -&gt; Map String Var
+</span><a href="Data.Equality.Matching.html#varNames"><span class="hs-identifier hs-var">varNames</span></a></span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078469"><span class="hs-identifier hs-var">vss</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-247"></span><span>    </span><span class="hs-keyword">where</span><span>
+</span><span id="line-248"></span><span>      </span><span class="annot"><a href="#local-6989586621679078473"><span class="hs-identifier hs-type">lookupInfo</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">String</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Var"><span class="hs-identifier hs-type">Var</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.Rewrites.html#MatchInfo"><span class="hs-identifier hs-type">MatchInfo</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span>
+</span><span id="line-249"></span><span>      </span><span id="local-6989586621679078473"><span class="annot"><span class="annottext">lookupInfo :: String -&gt; Var -&gt; MatchInfo a l
+</span><a href="#local-6989586621679078473"><span class="hs-identifier hs-var hs-var">lookupInfo</span></a></span></span><span> </span><span id="local-6989586621679078475"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679078475"><span class="hs-identifier hs-var">_name</span></a></span></span><span> </span><span id="local-6989586621679078476"><span class="annot"><span class="annottext">Var
+</span><a href="#local-6989586621679078476"><span class="hs-identifier hs-var">var</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-250"></span><span>          </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679078477"><span class="annot"><span class="annottext">classId :: ClassId
+</span><a href="#local-6989586621679078477"><span class="hs-identifier hs-var hs-var">classId</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Var -&gt; Subst -&gt; ClassId
+</span><a href="Data.Equality.Matching.Database.html#findSubst"><span class="hs-identifier hs-var">findSubst</span></a></span><span> </span><span class="annot"><span class="annottext">Var
+</span><a href="#local-6989586621679078476"><span class="hs-identifier hs-var">var</span></a></span><span> </span><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078470"><span class="hs-identifier hs-var">subst</span></a></span><span>
+</span><span id="line-251"></span><span>              </span><span id="local-6989586621679078478"><span class="annot"><span class="annottext">canonId :: ClassId
+</span><a href="#local-6989586621679078478"><span class="hs-identifier hs-var hs-var">canonId</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; EGraph a l -&gt; ClassId
+forall a (l :: * -&gt; *). ClassId -&gt; EGraph a l -&gt; ClassId
+</span><a href="Data.Equality.Graph.html#find"><span class="hs-identifier hs-var">G.find</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078477"><span class="hs-identifier hs-var">classId</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078471"><span class="hs-identifier hs-var">egr</span></a></span><span>
+</span><span id="line-252"></span><span>              </span><span id="local-6989586621679078480"><span class="annot"><span class="annottext">eclass :: EClass a l
+</span><a href="#local-6989586621679078480"><span class="hs-identifier hs-var hs-var">eclass</span></a></span></span><span>  </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679078471"><span class="hs-identifier hs-var">egr</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph a l -&gt; Lens' (EGraph a l) (EClass a l) -&gt; EClass a l
+forall s a. s -&gt; Lens' s a -&gt; a
+</span><a href="Data.Equality.Graph.Lens.html#%5E."><span class="hs-operator hs-var">^.</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; Lens' (EGraph a l) (EClass a l)
+forall a (l :: * -&gt; *). ClassId -&gt; Lens' (EGraph a l) (EClass a l)
+</span><a href="Data.Equality.Graph.Lens.html#_class"><span class="hs-identifier hs-var">_class</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679078478"><span class="hs-identifier hs-var">canonId</span></a></span><span>
+</span><span id="line-253"></span><span>          </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">a -&gt; Set (ENode l) -&gt; MatchInfo a l
+forall anl (lang :: * -&gt; *).
+anl -&gt; Set (ENode lang) -&gt; MatchInfo anl lang
+</span><a href="Data.Equality.Saturation.Rewrites.html#MatchInfo"><span class="hs-identifier hs-var">MatchInfo</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">EClass a l
+</span><a href="#local-6989586621679078480"><span class="hs-identifier hs-var">eclass</span></a></span><span> </span><span class="annot"><span class="annottext">EClass a l -&gt; Lens' (EClass a l) a -&gt; a
+forall s a. s -&gt; Lens' s a -&gt; a
+</span><a href="Data.Equality.Graph.Lens.html#%5E."><span class="hs-operator hs-var">^.</span></a></span><span> </span><span class="annot"><span class="annottext">(a -&gt; f a) -&gt; EClass a l -&gt; f (EClass a l)
+forall domain (l :: * -&gt; *) domain' (f :: * -&gt; *).
+Functor f =&gt;
+(domain -&gt; f domain') -&gt; EClass domain l -&gt; f (EClass domain' l)
+Lens' (EClass a l) a
+</span><a href="Data.Equality.Graph.Lens.html#_data"><span class="hs-identifier hs-var">_data</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">EClass a l
+</span><a href="#local-6989586621679078480"><span class="hs-identifier hs-var">eclass</span></a></span><span> </span><span class="annot"><span class="annottext">EClass a l -&gt; Lens' (EClass a l) (Set (ENode l)) -&gt; Set (ENode l)
+forall s a. s -&gt; Lens' s a -&gt; a
+</span><a href="Data.Equality.Graph.Lens.html#%5E."><span class="hs-operator hs-var">^.</span></a></span><span> </span><span class="annot"><span class="annottext">(Set (ENode l) -&gt; f (Set (ENode l)))
+-&gt; EClass a l -&gt; f (EClass a l)
+forall a (l :: * -&gt; *) (f :: * -&gt; *).
+Functor f =&gt;
+(Set (ENode l) -&gt; f (Set (ENode l)))
+-&gt; EClass a l -&gt; f (EClass a l)
+Lens' (EClass a l) (Set (ENode l))
+</span><a href="Data.Equality.Graph.Lens.html#_nodes"><span class="hs-identifier hs-var">_nodes</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-254"></span><span>
+</span><span id="line-255"></span><span>  </span><span class="hs-comment">-- | Represent a pattern in the e-graph given substitutions</span><span>
+</span><span id="line-256"></span><span>  </span><span class="annot"><a href="#local-6989586621679078458"><span class="hs-identifier hs-type">reprPat</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Matching.html#VarsState"><span class="hs-identifier hs-type">VarsState</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Matching.Database.html#Subst"><span class="hs-identifier hs-type">Subst</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Matching.Pattern.html#Pattern"><span class="hs-identifier hs-type">Pattern</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Monad.html#EGraphM"><span class="hs-identifier hs-type">EGraphM</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassId"><span class="hs-identifier hs-type">ClassId</span></a></span><span>
+</span><span id="line-257"></span><span>  </span><span id="local-6989586621679078458"><span class="annot"><span class="annottext">reprPat :: VarsState -&gt; Subst -&gt; l (Pattern l) -&gt; EGraphM a l ClassId
+</span><a href="#local-6989586621679078458"><span class="hs-identifier hs-var hs-var">reprPat</span></a></span></span><span> </span><span id="local-6989586621679078491"><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078491"><span class="hs-identifier hs-var">vss</span></a></span></span><span> </span><span id="local-6989586621679078492"><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078492"><span class="hs-identifier hs-var">subst</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ENode l -&gt; EGraphM a l ClassId
+forall anl (l :: * -&gt; *).
+(Analysis anl l, Language l) =&gt;
+ENode l -&gt; EGraphM anl l ClassId
+</span><a href="Data.Equality.Graph.Monad.html#add"><span class="hs-identifier hs-var">add</span></a></span><span> </span><span class="annot"><span class="annottext">(ENode l -&gt; EGraphM a l ClassId)
+-&gt; (l ClassId -&gt; ENode l) -&gt; l ClassId -&gt; EGraphM a l ClassId
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">l ClassId -&gt; ENode l
+forall (l :: * -&gt; *). l ClassId -&gt; ENode l
+</span><a href="Data.Equality.Graph.Nodes.html#Node"><span class="hs-identifier hs-var">Node</span></a></span><span> </span><span class="annot"><span class="annottext">(l ClassId -&gt; EGraphM a l ClassId)
+-&gt; (l (Pattern l) -&gt; StateT (EGraph a l) Identity (l ClassId))
+-&gt; l (Pattern l)
+-&gt; EGraphM a l ClassId
+forall (m :: * -&gt; *) b c a.
+Monad m =&gt;
+(b -&gt; m c) -&gt; (a -&gt; m b) -&gt; a -&gt; m c
+</span><span class="hs-operator hs-var">&lt;=&lt;</span></span><span> </span><span class="annot"><span class="annottext">(Pattern l -&gt; EGraphM a l ClassId)
+-&gt; l (Pattern l) -&gt; StateT (EGraph a l) Identity (l ClassId)
+forall (t :: * -&gt; *) (f :: * -&gt; *) a b.
+(Traversable t, Applicative f) =&gt;
+(a -&gt; f b) -&gt; t a -&gt; f (t b)
+forall (f :: * -&gt; *) a b.
+Applicative f =&gt;
+(a -&gt; f b) -&gt; l a -&gt; f (l b)
+</span><span class="hs-identifier hs-var">traverse</span></span><span> </span><span class="hs-glyph">\</span><span class="hs-glyph">case</span><span>
+</span><span id="line-258"></span><span>      </span><span class="annot"><a href="Data.Equality.Matching.Pattern.html#VariablePattern"><span class="hs-identifier hs-type">VariablePattern</span></a></span><span> </span><span id="local-6989586621679078498"><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679078498"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">ClassId -&gt; EGraphM a l ClassId
+forall a. a -&gt; StateT (EGraph a l) Identity a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="annot"><span class="annottext">(ClassId -&gt; EGraphM a l ClassId) -&gt; ClassId -&gt; EGraphM a l ClassId
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span>
+</span><span id="line-259"></span><span>          </span><span class="annot"><span class="annottext">Var -&gt; Subst -&gt; ClassId
+</span><a href="Data.Equality.Matching.Database.html#findSubst"><span class="hs-identifier hs-var">findSubst</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">VarsState -&gt; String -&gt; Var
+</span><a href="Data.Equality.Matching.html#findVarName"><span class="hs-identifier hs-var">findVarName</span></a></span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078491"><span class="hs-identifier hs-var">vss</span></a></span><span> </span><span class="annot"><span class="annottext">String
+</span><a href="#local-6989586621679078498"><span class="hs-identifier hs-var">v</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078492"><span class="hs-identifier hs-var">subst</span></a></span><span>
+</span><span id="line-260"></span><span>      </span><span class="annot"><a href="Data.Equality.Matching.Pattern.html#NonVariablePattern"><span class="hs-identifier hs-type">NonVariablePattern</span></a></span><span> </span><span id="local-6989586621679078499"><span class="annot"><span class="annottext">l (Pattern l)
+</span><a href="#local-6989586621679078499"><span class="hs-identifier hs-var">p</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">VarsState -&gt; Subst -&gt; l (Pattern l) -&gt; EGraphM a l ClassId
+</span><a href="#local-6989586621679078458"><span class="hs-identifier hs-var">reprPat</span></a></span><span> </span><span class="annot"><span class="annottext">VarsState
+</span><a href="#local-6989586621679078491"><span class="hs-identifier hs-var">vss</span></a></span><span> </span><span class="annot"><span class="annottext">Subst
+</span><a href="#local-6989586621679078492"><span class="hs-identifier hs-var">subst</span></a></span><span> </span><span class="annot"><span class="annottext">l (Pattern l)
+</span><a href="#local-6989586621679078499"><span class="hs-identifier hs-var">p</span></a></span><span>
+</span><span id="line-261"></span><span>
+</span><span id="line-262"></span><span>  </span><span class="hs-comment">-- | Represent an expression (Fix l) in the e-graph</span><span>
+</span><span id="line-263"></span><span>  </span><span class="annot"><a href="#local-6989586621679078468"><span class="hs-identifier hs-type">reprExpr</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Utils.html#Fix"><span class="hs-identifier hs-type">Fix</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Monad.html#EGraphM"><span class="hs-identifier hs-type">EGraphM</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078097"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679078098"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassId"><span class="hs-identifier hs-type">ClassId</span></a></span><span>
+</span><span id="line-264"></span><span>  </span><span id="local-6989586621679078468"><span class="annot"><span class="annottext">reprExpr :: Fix l -&gt; EGraphM a l ClassId
+</span><a href="#local-6989586621679078468"><span class="hs-identifier hs-var hs-var">reprExpr</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Utils.html#Fix"><span class="hs-identifier hs-type">Fix</span></a></span><span> </span><span id="local-6989586621679078501"><span class="annot"><span class="annottext">l (Fix l)
+</span><a href="#local-6989586621679078501"><span class="hs-identifier hs-var">e</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ENode l -&gt; EGraphM a l ClassId
+forall anl (l :: * -&gt; *).
+(Analysis anl l, Language l) =&gt;
+ENode l -&gt; EGraphM anl l ClassId
+</span><a href="Data.Equality.Graph.Monad.html#add"><span class="hs-identifier hs-var">add</span></a></span><span> </span><span class="annot"><span class="annottext">(ENode l -&gt; EGraphM a l ClassId)
+-&gt; (l ClassId -&gt; ENode l) -&gt; l ClassId -&gt; EGraphM a l ClassId
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">l ClassId -&gt; ENode l
+forall (l :: * -&gt; *). l ClassId -&gt; ENode l
+</span><a href="Data.Equality.Graph.Nodes.html#Node"><span class="hs-identifier hs-var">Node</span></a></span><span> </span><span class="annot"><span class="annottext">(l ClassId -&gt; EGraphM a l ClassId)
+-&gt; StateT (EGraph a l) Identity (l ClassId) -&gt; EGraphM a l ClassId
+forall (m :: * -&gt; *) a b. Monad m =&gt; (a -&gt; m b) -&gt; m a -&gt; m b
+</span><span class="hs-operator hs-var">=&lt;&lt;</span></span><span> </span><span class="annot"><span class="annottext">(Fix l -&gt; EGraphM a l ClassId)
+-&gt; l (Fix l) -&gt; StateT (EGraph a l) Identity (l ClassId)
+forall (t :: * -&gt; *) (f :: * -&gt; *) a b.
+(Traversable t, Applicative f) =&gt;
+(a -&gt; f b) -&gt; t a -&gt; f (t b)
+forall (f :: * -&gt; *) a b.
+Applicative f =&gt;
+(a -&gt; f b) -&gt; l a -&gt; f (l b)
+</span><span class="hs-identifier hs-var">traverse</span></span><span> </span><span class="annot"><span class="annottext">Fix l -&gt; EGraphM a l ClassId
+</span><a href="#local-6989586621679078468"><span class="hs-identifier hs-var">reprExpr</span></a></span><span> </span><span class="annot"><span class="annottext">l (Fix l)
+</span><a href="#local-6989586621679078501"><span class="hs-identifier hs-var">e</span></a></span><span>
+</span><span id="line-265"></span><span class="hs-pragma">{-# INLINEABLE</span><span> </span><span class="annot"><a href="Data.Equality.Saturation.html#runEqualitySaturation"><span class="hs-pragma hs-type">runEqualitySaturation</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-266"></span><span>
+</span><span id="line-267"></span></pre></body></html>

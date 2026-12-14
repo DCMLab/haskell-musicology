@@ -1,0 +1,816 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE BangPatterns #-}</span><span>
+</span><span id="line-2"></span><span>
+</span><span id="line-3"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html"><span class="hs-identifier">DataFrame.Internal.Column.Bitmap</span></a></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-4"></span><span>
+</span><span id="line-5"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">foldM_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">forM_</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">when</span></span><span class="hs-special">)</span><span>
+</span><span id="line-6"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Monad.ST</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">ST</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">runST</span></span><span class="hs-special">)</span><span>
+</span><span id="line-7"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Bits</span></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-8"></span><span>    </span><span class="annot"><span class="hs-identifier">complement</span></span><span class="hs-special">,</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><span class="hs-identifier">popCount</span></span><span class="hs-special">,</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><span class="hs-identifier">setBit</span></span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><span class="hs-identifier">shiftL</span></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><span class="hs-identifier">shiftR</span></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span>    </span><span class="annot"><span class="hs-identifier">testBit</span></span><span class="hs-special">,</span><span>
+</span><span id="line-14"></span><span>    </span><span class="annot"><span class="hs-operator">(.&amp;.)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-15"></span><span>    </span><span class="annot"><span class="hs-operator">(.|.)</span></span><span class="hs-special">,</span><span>
+</span><span id="line-16"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-17"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.List</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">L</span></span><span>
+</span><span id="line-18"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Maybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">fromMaybe</span></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="hs-identifier">isNothing</span></span><span class="hs-special">)</span><span>
+</span><span id="line-19"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VU</span></span><span>
+</span><span id="line-20"></span><span class="hs-keyword">import</span><span> </span><span class="hs-keyword">qualified</span><span> </span><span class="annot"><span class="hs-identifier">Data.Vector.Unboxed.Mutable</span></span><span> </span><span class="hs-keyword">as</span><span> </span><span class="annot"><span class="hs-identifier">VUM</span></span><span>
+</span><span id="line-21"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Word</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Word8</span></span><span class="hs-special">)</span><span>
+</span><span id="line-22"></span><span>
+</span><span id="line-23"></span><span class="annot"><span class="hs-comment">-- | A bit-packed validity bitmap; bit @i@ = 1 means row @i@ is valid.</span></span><span>
+</span><span id="line-24"></span><span class="hs-keyword">type</span><span> </span><span id="Bitmap"><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-var">Bitmap</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span>
+</span><span id="line-25"></span><span>
+</span><span id="line-26"></span><span class="annot"><span class="hs-comment">-- | A bitmap attached to its row counts so we can splice it.</span></span><span>
+</span><span id="line-27"></span><span class="hs-keyword">data</span><span> </span><span id="Validity"><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Validity"><span class="hs-identifier hs-var">Validity</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="Validity"><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Validity"><span class="hs-identifier hs-var">Validity</span></a></span></span><span> </span><span class="hs-glyph">!</span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-pragma">{-# UNPACK</span><span> </span><span class="hs-pragma">#-}</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-28"></span><span>
+</span><span id="line-29"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#vBitmap"><span class="hs-identifier hs-type">vBitmap</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Validity"><span class="hs-identifier hs-type">Validity</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span>
+</span><span id="line-30"></span><span id="vBitmap"><span class="annot"><span class="annottext">vBitmap :: Validity -&gt; Maybe Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#vBitmap"><span class="hs-identifier hs-var hs-var">vBitmap</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Validity"><span class="hs-identifier hs-type">Validity</span></a></span><span> </span><span id="local-6989586621679248070"><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679248070"><span class="hs-identifier hs-var">bm</span></a></span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-identifier">_</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679248070"><span class="hs-identifier hs-var">bm</span></a></span><span>
+</span><span id="line-31"></span><span>
+</span><span id="line-32"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#vRowCount"><span class="hs-identifier hs-type">vRowCount</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Validity"><span class="hs-identifier hs-type">Validity</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-33"></span><span id="vRowCount"><span class="annot"><span class="annottext">vRowCount :: Validity -&gt; Int
+</span><a href="DataFrame.Internal.Column.Bitmap.html#vRowCount"><span class="hs-identifier hs-var hs-var">vRowCount</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Validity"><span class="hs-identifier hs-type">Validity</span></a></span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><span class="hs-identifier">_</span></span><span> </span><span id="local-6989586621679248072"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248072"><span class="hs-identifier hs-var">n</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248072"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-34"></span><span>
+</span><span id="line-35"></span><span class="annot"><span class="hs-comment">-- | Test whether row @i@ is valid (not null) in a bitmap.</span></span><span>
+</span><span id="line-36"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#bitmapTestBit"><span class="hs-identifier hs-type">bitmapTestBit</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-37"></span><span id="bitmapTestBit"><span class="annot"><span class="annottext">bitmapTestBit :: Bitmap -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapTestBit"><span class="hs-identifier hs-var hs-var">bitmapTestBit</span></a></span></span><span> </span><span id="local-6989586621679248074"><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248074"><span class="hs-identifier hs-var">bm</span></a></span></span><span> </span><span id="local-6989586621679248075"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248075"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Bool
+forall a. Bits a =&gt; a -&gt; Int -&gt; Bool
+</span><span class="hs-identifier hs-var">testBit</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Word8
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248074"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248075"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248075"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span class="hs-special">)</span><span>
+</span><span id="line-38"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#bitmapTestBit"><span class="hs-pragma hs-type">bitmapTestBit</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-39"></span><span>
+</span><span id="line-40"></span><span class="annot"><span class="hs-comment">-- | Build a fully-valid bitmap for @n@ rows (all bits set).</span></span><span>
+</span><span id="line-41"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#allValidBitmap"><span class="hs-identifier hs-type">allValidBitmap</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span>
+</span><span id="line-42"></span><span id="allValidBitmap"><span class="annot"><span class="annottext">allValidBitmap :: Int -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#allValidBitmap"><span class="hs-identifier hs-var hs-var">allValidBitmap</span></a></span></span><span> </span><span id="local-6989586621679248078"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248078"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s Bitmap) -&gt; Bitmap
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; ST s (MVector s Word8)
+forall s. Int -&gt; ST s (MVector s Word8)
+</span><a href="DataFrame.Internal.Column.Bitmap.html#allValidBitmap%27"><span class="hs-identifier hs-var">allValidBitmap'</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248078"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">ST s (MVector s Word8)
+-&gt; (MVector s Word8 -&gt; ST s Bitmap) -&gt; ST s Bitmap
+forall a b. ST s a -&gt; (a -&gt; ST s b) -&gt; ST s b
+forall (m :: * -&gt; *) a b. Monad m =&gt; m a -&gt; (a -&gt; m b) -&gt; m b
+</span><span class="hs-operator hs-var">&gt;&gt;=</span></span><span> </span><span class="annot"><span class="annottext">MVector s Word8 -&gt; ST s Bitmap
+MVector (PrimState (ST s)) Word8 -&gt; ST s Bitmap
+forall a (m :: * -&gt; *).
+(Unbox a, PrimMonad m) =&gt;
+MVector (PrimState m) a -&gt; m (Vector a)
+</span><span class="hs-identifier hs-var">VU.unsafeFreeze</span></span><span class="hs-special">)</span><span>
+</span><span id="line-43"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#allValidBitmap"><span class="hs-pragma hs-type">allValidBitmap</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-44"></span><span>
+</span><span id="line-45"></span><span id="local-6989586621679247916"><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#allValidBitmap%27"><span class="hs-identifier hs-type">allValidBitmap'</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">ST</span></span><span> </span><span class="annot"><a href="#local-6989586621679247916"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VUM.MVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679247916"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span class="hs-special">)</span></span><span>
+</span><span id="line-46"></span><span id="allValidBitmap%27"><span class="annot"><span class="annottext">allValidBitmap' :: forall s. Int -&gt; ST s (MVector s Word8)
+</span><a href="DataFrame.Internal.Column.Bitmap.html#allValidBitmap%27"><span class="hs-identifier hs-var hs-var">allValidBitmap'</span></a></span></span><span> </span><span id="local-6989586621679248101"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248101"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-47"></span><span>    </span><span class="hs-keyword">let</span><span>
+</span><span id="line-48"></span><span>        </span><span id="local-6989586621679248105"><span class="annot"><span class="annottext">bytes :: Int
+</span><a href="#local-6989586621679248105"><span class="hs-identifier hs-var hs-var">bytes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248101"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-49"></span><span>        </span><span id="local-6989586621679248109"><span class="annot"><span class="annottext">lastBits :: Int
+</span><a href="#local-6989586621679248109"><span class="hs-identifier hs-var hs-var">lastBits</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248101"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span>
+</span><span id="line-50"></span><span>        </span><span id="local-6989586621679248119"><span class="annot"><span class="annottext">lastByte :: Word8
+</span><a href="#local-6989586621679248119"><span class="hs-identifier hs-var hs-var">lastByte</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248109"><span class="hs-identifier hs-var">lastBits</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0xFF</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Word8
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248109"><span class="hs-identifier hs-var">lastBits</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-51"></span><span>     </span><span class="hs-keyword">in</span><span>
+</span><span id="line-52"></span><span>        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248105"><span class="hs-identifier hs-var">bytes</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-53"></span><span>            </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ST s (MVector (PrimState (ST s)) Word8)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.new</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-54"></span><span>            </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-55"></span><span>                </span><span id="local-6989586621679248121"><span id="local-6989586621679248122"><span class="annot"><a href="#local-6989586621679248122"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Word8 -&gt; ST s (MVector (PrimState (ST s)) Word8)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; a -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.replicate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248105"><span class="hs-identifier hs-var">bytes</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0xFF</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">ST</span></span><span> </span><span class="annot"><a href="#local-6989586621679248121"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">VUM.MVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679248121"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span class="hs-special">)</span></span><span>
+</span><span id="line-56"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">when</span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679248109"><span class="hs-identifier hs-type">lastBits</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">/=</span></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeWrite</span></span><span> </span><span class="annot"><a href="#local-6989586621679248122"><span class="hs-identifier hs-type">mv</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679248105"><span class="hs-identifier hs-type">bytes</span></a></span><span> </span><span class="annot"><span class="hs-glyph hs-type">-</span></span><span> </span><span class="annot"><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679248119"><span class="hs-identifier hs-type">lastByte</span></a></span><span>
+</span><span id="line-57"></span><span>                </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><a href="#local-6989586621679248122"><span class="hs-identifier hs-type">mv</span></a></span><span>
+</span><span id="line-58"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#allValidBitmap%27"><span class="hs-pragma hs-type">allValidBitmap'</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-59"></span><span>
+</span><span id="line-60"></span><span class="annot"><span class="hs-comment">-- | Build a bitmap from a validity vector (1 = valid, 0 = null).</span></span><span>
+</span><span id="line-61"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#buildBitmapFromValid"><span class="hs-identifier hs-type">buildBitmapFromValid</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span>
+</span><span id="line-62"></span><span id="buildBitmapFromValid"><span class="annot"><span class="annottext">buildBitmapFromValid :: Bitmap -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#buildBitmapFromValid"><span class="hs-identifier hs-var hs-var">buildBitmapFromValid</span></a></span></span><span> </span><span id="local-6989586621679248130"><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248130"><span class="hs-identifier hs-var">valid</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-63"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248132"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679248132"><span class="hs-identifier hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248130"><span class="hs-identifier hs-var">valid</span></a></span><span>
+</span><span id="line-64"></span><span>        </span><span id="local-6989586621679248137"><span class="annot"><span class="annottext">bytes :: Int
+</span><a href="#local-6989586621679248137"><span class="hs-identifier hs-var hs-var">bytes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248132"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-65"></span><span>     </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Word8) -&gt; Bitmap
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248137"><span class="hs-identifier hs-var">bytes</span></a></span><span> </span><span class="annot"><span class="annottext">((Int -&gt; Word8) -&gt; Bitmap) -&gt; (Int -&gt; Word8) -&gt; Bitmap
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679248139"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248139"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-66"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248141"><span class="annot"><span class="annottext">base :: Int
+</span><a href="#local-6989586621679248141"><span class="hs-identifier hs-var hs-var">base</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248139"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-67"></span><span>                </span><span id="local-6989586621679248151"><span class="annot"><span class="annottext">setBitIf :: a -&gt; Int -&gt; a
+</span><a href="#local-6989586621679248151"><span class="hs-identifier hs-var hs-var">setBitIf</span></a></span></span><span> </span><span id="local-6989586621679248152"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679248152"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span id="local-6989586621679248153"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248153"><span class="hs-identifier hs-var">bit</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-68"></span><span>                    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248155"><span class="annot"><span class="annottext">idx :: Int
+</span><a href="#local-6989586621679248155"><span class="hs-identifier hs-var hs-var">idx</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248141"><span class="hs-identifier hs-var">base</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248153"><span class="hs-identifier hs-var">bit</span></a></span><span>
+</span><span id="line-69"></span><span>                     </span><span class="hs-keyword">in</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248155"><span class="hs-identifier hs-var">idx</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248132"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Word8
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248130"><span class="hs-identifier hs-var">valid</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248155"><span class="hs-identifier hs-var">idx</span></a></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-70"></span><span>                            </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">a -&gt; Int -&gt; a
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">setBit</span></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679248152"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248153"><span class="hs-identifier hs-var">bit</span></a></span><span>
+</span><span id="line-71"></span><span>                            </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679248152"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-72"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">(Word8 -&gt; Int -&gt; Word8) -&gt; Word8 -&gt; [Int] -&gt; Word8
+forall b a. (b -&gt; a -&gt; b) -&gt; b -&gt; [a] -&gt; b
+forall (t :: * -&gt; *) b a.
+Foldable t =&gt;
+(b -&gt; a -&gt; b) -&gt; b -&gt; t a -&gt; b
+</span><span class="hs-identifier hs-var">L.foldl'</span></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Word8
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><a href="#local-6989586621679248151"><span class="hs-identifier hs-var">setBitIf</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span class="hs-special">]</span><span>
+</span><span id="line-73"></span><span>
+</span><span id="line-74"></span><span class="annot"><span class="hs-comment">-- | Build a bitmap from a list of null-row indices.</span></span><span>
+</span><span id="line-75"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#buildBitmapFromNulls"><span class="hs-identifier hs-type">buildBitmapFromNulls</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">[</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span>
+</span><span id="line-76"></span><span id="buildBitmapFromNulls"><span class="annot"><span class="annottext">buildBitmapFromNulls :: Int -&gt; [Int] -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#buildBitmapFromNulls"><span class="hs-identifier hs-var hs-var">buildBitmapFromNulls</span></a></span></span><span> </span><span id="local-6989586621679248160"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248160"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679248161"><span class="annot"><span class="annottext">[Int]
+</span><a href="#local-6989586621679248161"><span class="hs-identifier hs-var">idxs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Vector Int -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#buildBitmapFromNulls%27"><span class="hs-identifier hs-var">buildBitmapFromNulls'</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248160"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">[Int] -&gt; Vector Int
+forall a. Unbox a =&gt; [a] -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.fromList</span></span><span> </span><span class="annot"><span class="annottext">[Int]
+</span><a href="#local-6989586621679248161"><span class="hs-identifier hs-var">idxs</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-77"></span><span>
+</span><span id="line-78"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#buildBitmapFromNulls%27"><span class="hs-identifier hs-type">buildBitmapFromNulls'</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.Vector</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span>
+</span><span id="line-79"></span><span id="buildBitmapFromNulls%27"><span class="annot"><span class="annottext">buildBitmapFromNulls' :: Int -&gt; Vector Int -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#buildBitmapFromNulls%27"><span class="hs-identifier hs-var hs-var">buildBitmapFromNulls'</span></a></span></span><span> </span><span id="local-6989586621679248164"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248164"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679248165"><span class="annot"><span class="annottext">Vector Int
+</span><a href="#local-6989586621679248165"><span class="hs-identifier hs-var">nullIdxs</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(forall s. ST s Bitmap) -&gt; Bitmap
+forall a. (forall s. ST s a) -&gt; a
+</span><span class="hs-identifier hs-var">runST</span></span><span> </span><span class="annot"><span class="annottext">((forall s. ST s Bitmap) -&gt; Bitmap)
+-&gt; (forall s. ST s Bitmap) -&gt; Bitmap
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-80"></span><span>    </span><span id="local-6989586621679248177"><span class="annot"><a href="#local-6989586621679248177"><span class="hs-identifier hs-var">bm'</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; ST s (MVector s Word8)
+forall s. Int -&gt; ST s (MVector s Word8)
+</span><a href="DataFrame.Internal.Column.Bitmap.html#allValidBitmap%27"><span class="hs-identifier hs-var">allValidBitmap'</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248164"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-81"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.forM_</span></span><span> </span><span class="annot"><a href="#local-6989586621679248165"><span class="hs-identifier hs-type">nullIdxs</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679248179"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248179"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-82"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248181"><span class="annot"><span class="annottext">byteIdx :: Int
+</span><a href="#local-6989586621679248181"><span class="hs-identifier hs-var hs-var hs-var">byteIdx</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248179"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-83"></span><span>            </span><span id="local-6989586621679248184"><span class="annot"><span class="annottext">bitIdx :: Int
+</span><a href="#local-6989586621679248184"><span class="hs-identifier hs-var hs-var hs-var">bitIdx</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248179"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span>
+</span><span id="line-84"></span><span>        </span><span id="local-6989586621679248185"><span class="annot"><a href="#local-6989586621679248185"><span class="hs-identifier hs-var">v</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Word8 -&gt; Int -&gt; ST s Word8
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.unsafeRead</span></span><span> </span><span class="annot"><span class="annottext">MVector s Word8
+MVector (PrimState (ST s)) Word8
+</span><a href="#local-6989586621679248177"><span class="hs-identifier hs-var">bm'</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248181"><span class="hs-identifier hs-var">byteIdx</span></a></span><span>
+</span><span id="line-85"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeWrite</span></span><span> </span><span class="annot"><a href="#local-6989586621679248177"><span class="hs-identifier hs-type">bm'</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679248181"><span class="hs-identifier hs-type">byteIdx</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679248187"><span class="hs-identifier hs-type">clearBit8</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679248185"><span class="hs-identifier hs-type">v</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679248184"><span class="hs-identifier hs-type">bitIdx</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-86"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">VU.unsafeFreeze</span></span><span> </span><span class="annot"><a href="#local-6989586621679248177"><span class="hs-identifier hs-type">bm'</span></a></span><span>
+</span><span id="line-87"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-88"></span><span>    </span><span class="annot"><a href="#local-6989586621679248187"><span class="hs-identifier hs-type">clearBit8</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span>
+</span><span id="line-89"></span><span>    </span><span id="local-6989586621679248187"><span class="annot"><span class="annottext">clearBit8 :: Word8 -&gt; Int -&gt; Word8
+</span><a href="#local-6989586621679248187"><span class="hs-identifier hs-var hs-var">clearBit8</span></a></span></span><span> </span><span id="local-6989586621679248188"><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679248188"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span id="local-6989586621679248189"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248189"><span class="hs-identifier hs-var">bit</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679248188"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8
+forall a. Bits a =&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">complement</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Word8
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248189"><span class="hs-identifier hs-var">bit</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-90"></span><span>
+</span><span id="line-91"></span><span class="annot"><span class="hs-comment">-- | Slice a bitmap for rows @[start .. start+len-1]@.</span></span><span>
+</span><span id="line-92"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#bitmapSlice"><span class="hs-identifier hs-type">bitmapSlice</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span>
+</span><span id="line-93"></span><span id="bitmapSlice"><span class="annot"><span class="annottext">bitmapSlice :: Int -&gt; Int -&gt; Bitmap -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapSlice"><span class="hs-identifier hs-var hs-var">bitmapSlice</span></a></span></span><span> </span><span id="local-6989586621679248191"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248191"><span class="hs-identifier hs-var">start</span></a></span></span><span> </span><span id="local-6989586621679248192"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248192"><span class="hs-identifier hs-var">len</span></a></span></span><span> </span><span id="local-6989586621679248193"><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248193"><span class="hs-identifier hs-var">bm</span></a></span></span><span>
+</span><span id="line-94"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248191"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-95"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248195"><span class="annot"><span class="annottext">startByte :: Int
+</span><a href="#local-6989586621679248195"><span class="hs-identifier hs-var hs-var">startByte</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248191"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-96"></span><span>            </span><span id="local-6989586621679248202"><span class="annot"><span class="annottext">bytes :: Int
+</span><a href="#local-6989586621679248202"><span class="hs-identifier hs-var hs-var">bytes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248192"><span class="hs-identifier hs-var">len</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bitmap -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248193"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248195"><span class="hs-identifier hs-var">startByte</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-97"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bitmap -&gt; Bitmap
+forall a. Unbox a =&gt; Int -&gt; Int -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.slice</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248195"><span class="hs-identifier hs-var">startByte</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248202"><span class="hs-identifier hs-var">bytes</span></a></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248193"><span class="hs-identifier hs-var">bm</span></a></span><span>
+</span><span id="line-98"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-99"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248209"><span class="annot"><span class="annottext">n :: Int
+</span><a href="#local-6989586621679248209"><span class="hs-identifier hs-var hs-var">n</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248192"><span class="hs-identifier hs-var">len</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bitmap -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248193"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248191"><span class="hs-identifier hs-var">start</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-100"></span><span>         </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#buildBitmapFromValid"><span class="hs-identifier hs-var">buildBitmapFromValid</span></a></span><span> </span><span class="annot"><span class="annottext">(Bitmap -&gt; Bitmap) -&gt; Bitmap -&gt; Bitmap
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span>
+</span><span id="line-101"></span><span>                </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Word8) -&gt; Bitmap
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248209"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">((Int -&gt; Word8) -&gt; Bitmap) -&gt; (Int -&gt; Word8) -&gt; Bitmap
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span>
+</span><span id="line-102"></span><span>                    </span><span class="hs-glyph">\</span><span id="local-6989586621679248210"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248210"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapTestBit"><span class="hs-identifier hs-var">bitmapTestBit</span></a></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248193"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248191"><span class="hs-identifier hs-var">start</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248210"><span class="hs-identifier hs-var">i</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-103"></span><span>
+</span><span id="line-104"></span><span class="annot"><span class="hs-comment">-- | Count the set bits among the first @n@ bits of a bitmap.</span></span><span>
+</span><span id="line-105"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#popCountUpTo"><span class="hs-identifier hs-type">popCountUpTo</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-106"></span><span id="popCountUpTo"><span class="annot"><span class="annottext">popCountUpTo :: Int -&gt; Bitmap -&gt; Int
+</span><a href="DataFrame.Internal.Column.Bitmap.html#popCountUpTo"><span class="hs-identifier hs-var hs-var">popCountUpTo</span></a></span></span><span> </span><span id="local-6989586621679248212"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248212"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679248213"><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248213"><span class="hs-identifier hs-var">bm</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248214"><span class="hs-identifier hs-var">whole</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248215"><span class="hs-identifier hs-var">partial</span></a></span><span>
+</span><span id="line-107"></span><span>  </span><span class="hs-keyword">where</span><span>
+</span><span id="line-108"></span><span>    </span><span class="hs-glyph">!</span><span id="local-6989586621679248219"><span class="annot"><span class="annottext">fullBytes :: Int
+</span><a href="#local-6989586621679248219"><span class="hs-identifier hs-var hs-var">fullBytes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248212"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bitmap -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248213"><span class="hs-identifier hs-var">bm</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-109"></span><span>    </span><span class="hs-glyph">!</span><span id="local-6989586621679248222"><span class="annot"><span class="annottext">rest :: Int
+</span><a href="#local-6989586621679248222"><span class="hs-identifier hs-var hs-var">rest</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248212"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span>
+</span><span id="line-110"></span><span>    </span><span id="local-6989586621679248214"><span class="annot"><span class="annottext">whole :: Int
+</span><a href="#local-6989586621679248214"><span class="hs-identifier hs-var hs-var">whole</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Int -&gt; Word8 -&gt; Int) -&gt; Int -&gt; Bitmap -&gt; Int
+forall b a. Unbox b =&gt; (a -&gt; b -&gt; a) -&gt; a -&gt; Vector b -&gt; a
+</span><span class="hs-identifier hs-var">VU.foldl'</span></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">\</span><span id="local-6989586621679248229"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248229"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span id="local-6989586621679248230"><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679248230"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248229"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int
+</span><span class="hs-identifier hs-var">popCount</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679248230"><span class="hs-identifier hs-var">b</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Bitmap -&gt; Bitmap
+forall a. Unbox a =&gt; Int -&gt; Vector a -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.take</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248219"><span class="hs-identifier hs-var">fullBytes</span></a></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248213"><span class="hs-identifier hs-var">bm</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-111"></span><span>    </span><span id="local-6989586621679248215"><span class="annot"><span class="annottext">partial :: Int
+</span><a href="#local-6989586621679248215"><span class="hs-identifier hs-var hs-var">partial</span></a></span></span><span>
+</span><span id="line-112"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248222"><span class="hs-identifier hs-var">rest</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">||</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248219"><span class="hs-identifier hs-var">fullBytes</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int
+forall a. Unbox a =&gt; Vector a -&gt; Int
+</span><span class="hs-identifier hs-var">VU.length</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248213"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-113"></span><span>        </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-114"></span><span>            </span><span class="annot"><span class="annottext">Word8 -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int
+</span><span class="hs-identifier hs-var">popCount</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Word8
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248213"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248219"><span class="hs-identifier hs-var">fullBytes</span></a></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Word8
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248222"><span class="hs-identifier hs-var">rest</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-115"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#popCountUpTo"><span class="hs-pragma hs-type">popCountUpTo</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-116"></span><span>
+</span><span id="line-117"></span><span class="annot"><span class="hs-comment">-- | Whether any of the first @n@ rows is null.</span></span><span>
+</span><span id="line-118"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#bitmapHasNulls"><span class="hs-identifier hs-type">bitmapHasNulls</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span><span>
+</span><span id="line-119"></span><span id="bitmapHasNulls"><span class="annot"><span class="annottext">bitmapHasNulls :: Int -&gt; Bitmap -&gt; Bool
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapHasNulls"><span class="hs-identifier hs-var hs-var">bitmapHasNulls</span></a></span></span><span> </span><span id="local-6989586621679248246"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248246"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679248247"><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248247"><span class="hs-identifier hs-var">bm</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Bitmap -&gt; Int
+</span><a href="DataFrame.Internal.Column.Bitmap.html#popCountUpTo"><span class="hs-identifier hs-var">popCountUpTo</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248246"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248247"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248246"><span class="hs-identifier hs-var">n</span></a></span><span>
+</span><span id="line-120"></span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#bitmapHasNulls"><span class="hs-pragma hs-type">bitmapHasNulls</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-121"></span><span>
+</span><span id="line-122"></span><span class="annot"><span class="hs-comment">-- | Concatenate two bitmaps covering @n1@ and @n2@ rows respectively.</span></span><span>
+</span><span id="line-123"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#bitmapConcat"><span class="hs-identifier hs-type">bitmapConcat</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span>
+</span><span id="line-124"></span><span id="bitmapConcat"><span class="annot"><span class="annottext">bitmapConcat :: Int -&gt; Bitmap -&gt; Int -&gt; Bitmap -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapConcat"><span class="hs-identifier hs-var hs-var">bitmapConcat</span></a></span></span><span> </span><span id="local-6989586621679248249"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248249"><span class="hs-identifier hs-var">n1</span></a></span></span><span> </span><span id="local-6989586621679248250"><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248250"><span class="hs-identifier hs-var">bm1</span></a></span></span><span> </span><span id="local-6989586621679248251"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248251"><span class="hs-identifier hs-var">n2</span></a></span></span><span> </span><span id="local-6989586621679248252"><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248252"><span class="hs-identifier hs-var">bm2</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-125"></span><span>    </span><span class="annot"><span class="annottext">Bitmap -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#buildBitmapFromValid"><span class="hs-identifier hs-var">buildBitmapFromValid</span></a></span><span> </span><span class="annot"><span class="annottext">(Bitmap -&gt; Bitmap) -&gt; Bitmap -&gt; Bitmap
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span>
+</span><span id="line-126"></span><span>        </span><span class="annot"><span class="annottext">Int -&gt; (Int -&gt; Word8) -&gt; Bitmap
+forall a. Unbox a =&gt; Int -&gt; (Int -&gt; a) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.generate</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248249"><span class="hs-identifier hs-var">n1</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248251"><span class="hs-identifier hs-var">n2</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">((Int -&gt; Word8) -&gt; Bitmap) -&gt; (Int -&gt; Word8) -&gt; Bitmap
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679248253"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248253"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span>
+</span><span id="line-127"></span><span>            </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248253"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248249"><span class="hs-identifier hs-var">n1</span></a></span><span>
+</span><span id="line-128"></span><span>                </span><span class="hs-keyword">then</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapTestBit"><span class="hs-identifier hs-var">bitmapTestBit</span></a></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248250"><span class="hs-identifier hs-var">bm1</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248253"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-129"></span><span>                </span><span class="hs-keyword">else</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Bool
+</span><a href="DataFrame.Internal.Column.Bitmap.html#bitmapTestBit"><span class="hs-identifier hs-var">bitmapTestBit</span></a></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248252"><span class="hs-identifier hs-var">bm2</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248253"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248249"><span class="hs-identifier hs-var">n1</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-130"></span><span>
+</span><span id="line-131"></span><span class="annot"><span class="hs-comment">-- | Combine two bitmaps with AND (both must be valid for result to be valid).</span></span><span>
+</span><span id="line-132"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#andBitmaps"><span class="hs-identifier hs-type">andBitmaps</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span>
+</span><span id="line-133"></span><span id="andBitmaps"><span class="annot"><span class="annottext">andBitmaps :: Bitmap -&gt; Bitmap -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#andBitmaps"><span class="hs-identifier hs-var hs-var">andBitmaps</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">(Word8 -&gt; Word8 -&gt; Word8) -&gt; Bitmap -&gt; Bitmap -&gt; Bitmap
+forall a b c.
+(Unbox a, Unbox b, Unbox c) =&gt;
+(a -&gt; b -&gt; c) -&gt; Vector a -&gt; Vector b -&gt; Vector c
+</span><span class="hs-identifier hs-var">VU.zipWith</span></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">(.&amp;.)</span></span><span>
+</span><span id="line-134"></span><span>
+</span><span id="line-135"></span><span class="annot"><span class="hs-comment">-- | Splice chunk bitmaps end to end at the bit level.</span></span><span>
+</span><span id="line-136"></span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#concatValidity"><span class="hs-identifier hs-type">concatValidity</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">[</span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Validity"><span class="hs-identifier hs-type">Validity</span></a></span><span class="hs-special">]</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Maybe</span></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span><span>
+</span><span id="line-137"></span><span id="concatValidity"><span class="annot"><span class="annottext">concatValidity :: [Validity] -&gt; Maybe Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#concatValidity"><span class="hs-identifier hs-var hs-var">concatValidity</span></a></span></span><span> </span><span id="local-6989586621679248257"><span class="annot"><span class="annottext">[Validity]
+</span><a href="#local-6989586621679248257"><span class="hs-identifier hs-var">parts</span></a></span></span><span>
+</span><span id="line-138"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">(Validity -&gt; Bool) -&gt; [Validity] -&gt; Bool
+forall (t :: * -&gt; *) a. Foldable t =&gt; (a -&gt; Bool) -&gt; t a -&gt; Bool
+</span><span class="hs-identifier hs-var">all</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Maybe Bitmap -&gt; Bool
+forall a. Maybe a -&gt; Bool
+</span><span class="hs-identifier hs-var">isNothing</span></span><span> </span><span class="annot"><span class="annottext">(Maybe Bitmap -&gt; Bool)
+-&gt; (Validity -&gt; Maybe Bitmap) -&gt; Validity -&gt; Bool
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span> </span><span class="annot"><span class="annottext">Validity -&gt; Maybe Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#vBitmap"><span class="hs-identifier hs-var">vBitmap</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">[Validity]
+</span><a href="#local-6989586621679248257"><span class="hs-identifier hs-var">parts</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+forall a. Maybe a
+</span><span class="hs-identifier hs-var">Nothing</span></span><span>
+</span><span id="line-139"></span><span>    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Maybe Bitmap
+forall a. a -&gt; Maybe a
+</span><span class="hs-identifier hs-var">Just</span></span><span> </span><span class="annot"><span class="annottext">(Bitmap -&gt; Maybe Bitmap) -&gt; Bitmap -&gt; Maybe Bitmap
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="annot"><span class="annottext">(forall {s}. ST s (MVector s Word8)) -&gt; Bitmap
+forall a. Unbox a =&gt; (forall s. ST s (MVector s a)) -&gt; Vector a
+</span><span class="hs-identifier hs-var">VU.create</span></span><span> </span><span class="annot"><span class="annottext">((forall {s}. ST s (MVector s Word8)) -&gt; Bitmap)
+-&gt; (forall {s}. ST s (MVector s Word8)) -&gt; Bitmap
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-140"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248275"><span class="annot"><span class="annottext">total :: Int
+</span><a href="#local-6989586621679248275"><span class="hs-identifier hs-var hs-var hs-var">total</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">[Int] -&gt; Int
+forall a. Num a =&gt; [a] -&gt; a
+forall (t :: * -&gt; *) a. (Foldable t, Num a) =&gt; t a -&gt; a
+</span><span class="hs-identifier hs-var">sum</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(Validity -&gt; Int) -&gt; [Validity] -&gt; [Int]
+forall a b. (a -&gt; b) -&gt; [a] -&gt; [b]
+</span><span class="hs-identifier hs-var">map</span></span><span> </span><span class="annot"><span class="annottext">Validity -&gt; Int
+</span><a href="DataFrame.Internal.Column.Bitmap.html#vRowCount"><span class="hs-identifier hs-var">vRowCount</span></a></span><span> </span><span class="annot"><span class="annottext">[Validity]
+</span><a href="#local-6989586621679248257"><span class="hs-identifier hs-var">parts</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-141"></span><span>            </span><span id="local-6989586621679248280"><span class="annot"><span class="annottext">outBytes :: Int
+</span><a href="#local-6989586621679248280"><span class="hs-identifier hs-var hs-var hs-var">outBytes</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248275"><span class="hs-identifier hs-var">total</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-142"></span><span>        </span><span id="local-6989586621679248281"><span class="annot"><a href="#local-6989586621679248281"><span class="hs-identifier hs-var">mv</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Word8 -&gt; ST s (MVector (PrimState (ST s)) Word8)
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+Int -&gt; a -&gt; m (MVector (PrimState m) a)
+</span><span class="hs-identifier hs-var">VUM.replicate</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248280"><span class="hs-identifier hs-var">outBytes</span></a></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-143"></span><span>        </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248314"><span class="annot"><a href="#local-6989586621679248314"><span class="hs-identifier hs-var hs-var">orInto</span></a></span></span><span> </span><span id="local-6989586621679248315"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248315"><span class="hs-identifier hs-var">i</span></a></span></span><span> </span><span id="local-6989586621679248316"><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679248316"><span class="hs-identifier hs-var">w</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-144"></span><span>                </span><span class="annot"><span class="annottext">Bool -&gt; f () -&gt; f ()
+forall (f :: * -&gt; *). Applicative f =&gt; Bool -&gt; f () -&gt; f ()
+</span><span class="hs-identifier hs-var">when</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248315"><span class="hs-identifier hs-var">i</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&lt;</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248280"><span class="hs-identifier hs-var">outBytes</span></a></span><span> </span><span class="annot"><span class="annottext">Bool -&gt; Bool -&gt; Bool
+</span><span class="hs-operator hs-var">&amp;&amp;</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679248316"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(f () -&gt; f ()) -&gt; f () -&gt; f ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-145"></span><span>                    </span><span id="local-6989586621679248317"><span class="annot"><a href="#local-6989586621679248317"><span class="hs-identifier hs-var">old</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState f) Word8 -&gt; Int -&gt; f Word8
+forall (m :: * -&gt; *) a.
+(PrimMonad m, Unbox a) =&gt;
+MVector (PrimState m) a -&gt; Int -&gt; m a
+</span><span class="hs-identifier hs-var">VUM.unsafeRead</span></span><span> </span><span class="annot"><span class="annottext">MVector s Word8
+MVector (PrimState f) Word8
+</span><a href="#local-6989586621679248281"><span class="hs-identifier hs-var">mv</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248315"><span class="hs-identifier hs-var">i</span></a></span><span>
+</span><span id="line-146"></span><span>                    </span><span class="annot"><span class="hs-identifier hs-type">VUM.unsafeWrite</span></span><span> </span><span class="annot"><a href="#local-6989586621679248281"><span class="hs-identifier hs-type">mv</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679248315"><span class="hs-identifier hs-type">i</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679248317"><span class="hs-identifier hs-type">old</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">.|.</span></span><span> </span><span class="annot"><a href="#local-6989586621679248316"><span class="hs-identifier hs-type">w</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-147"></span><span>            </span><span id="local-6989586621679248360"><span class="annot"><a href="#local-6989586621679248360"><span class="hs-identifier hs-var hs-var">splice</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679248361"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248361"><span class="hs-identifier hs-var">bitPos</span></a></span></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Validity"><span class="hs-identifier hs-type">Validity</span></a></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679248362"><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679248362"><span class="hs-identifier hs-var">mb</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679248363"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248363"><span class="hs-identifier hs-var">len</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-148"></span><span>                </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248364"><span class="annot"><span class="annottext">bm :: Bitmap
+</span><a href="#local-6989586621679248364"><span class="hs-identifier hs-var hs-var hs-var">bm</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Maybe Bitmap -&gt; Bitmap
+forall a. a -&gt; Maybe a -&gt; a
+</span><span class="hs-identifier hs-var">fromMaybe</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#allValidBitmap"><span class="hs-identifier hs-var">allValidBitmap</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248363"><span class="hs-identifier hs-var">len</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Maybe Bitmap
+</span><a href="#local-6989586621679248362"><span class="hs-identifier hs-var">mb</span></a></span><span>
+</span><span id="line-149"></span><span>                    </span><span id="local-6989586621679248368"><span class="annot"><span class="annottext">sh :: Int
+</span><a href="#local-6989586621679248368"><span class="hs-identifier hs-var hs-var hs-var">sh</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248361"><span class="hs-identifier hs-var">bitPos</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span>
+</span><span id="line-150"></span><span>                    </span><span id="local-6989586621679248371"><span class="annot"><span class="annottext">byte0 :: Int
+</span><a href="#local-6989586621679248371"><span class="hs-identifier hs-var hs-var hs-var">byte0</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248361"><span class="hs-identifier hs-var">bitPos</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-151"></span><span>                    </span><span id="local-6989586621679248377"><span class="annot"><span class="annottext">lastIdx :: Int
+</span><a href="#local-6989586621679248377"><span class="hs-identifier hs-var hs-var hs-var">lastIdx</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248363"><span class="hs-identifier hs-var">len</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-152"></span><span>                    </span><span id="local-6989586621679248380"><span class="annot"><span class="annottext">tailBits :: Int
+</span><a href="#local-6989586621679248380"><span class="hs-identifier hs-var hs-var hs-var">tailBits</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248363"><span class="hs-identifier hs-var">len</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">7</span></span><span>
+</span><span id="line-153"></span><span>                    </span><span id="local-6989586621679248389"><span class="annot"><span class="annottext">lastMask :: Word8
+</span><a href="#local-6989586621679248389"><span class="hs-identifier hs-var hs-var hs-var">lastMask</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-154"></span><span>                        </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248380"><span class="hs-identifier hs-var">tailBits</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0xFF</span></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Word8
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248380"><span class="hs-identifier hs-var">tailBits</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">1</span></span><span>
+</span><span id="line-155"></span><span>                </span><span class="annot"><span class="annottext">[Int] -&gt; (Int -&gt; m ()) -&gt; m ()
+forall (t :: * -&gt; *) (m :: * -&gt; *) a b.
+(Foldable t, Monad m) =&gt;
+t a -&gt; (a -&gt; m b) -&gt; m ()
+</span><span class="hs-identifier hs-var">forM_</span></span><span> </span><span class="hs-special">[</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">..</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248377"><span class="hs-identifier hs-var">lastIdx</span></a></span><span class="hs-special">]</span><span> </span><span class="annot"><span class="annottext">((Int -&gt; m ()) -&gt; m ()) -&gt; (Int -&gt; m ()) -&gt; m ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span> </span><span class="hs-glyph">\</span><span id="local-6989586621679248390"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248390"><span class="hs-identifier hs-var">k</span></a></span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-156"></span><span>                    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248392"><span class="annot"><span class="annottext">raw :: Word8
+</span><a href="#local-6989586621679248392"><span class="hs-identifier hs-var hs-var hs-var">raw</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Word8
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248364"><span class="hs-identifier hs-var">bm</span></a></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248390"><span class="hs-identifier hs-var">k</span></a></span><span>
+</span><span id="line-157"></span><span>                        </span><span id="local-6989586621679248395"><span class="annot"><span class="annottext">masked :: Word8
+</span><a href="#local-6989586621679248395"><span class="hs-identifier hs-var hs-var hs-var">masked</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">if</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248390"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">==</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248377"><span class="hs-identifier hs-var">lastIdx</span></a></span><span> </span><span class="hs-keyword">then</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679248392"><span class="hs-identifier hs-var">raw</span></a></span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Word8
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.&amp;.</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679248389"><span class="hs-identifier hs-var">lastMask</span></a></span><span> </span><span class="hs-keyword">else</span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679248392"><span class="hs-identifier hs-var">raw</span></a></span><span>
+</span><span id="line-158"></span><span>                        </span><span id="local-6989586621679248400"><span class="annot"><span class="annottext">w :: Word
+</span><a href="#local-6989586621679248400"><span class="hs-identifier hs-var hs-var hs-var">w</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><a href="#local-6989586621679248395"><span class="hs-identifier hs-var">masked</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word</span></span><span>
+</span><span id="line-159"></span><span>                    </span><span class="annot"><span class="annottext">Int -&gt; Word8 -&gt; m ()
+forall {f :: * -&gt; *}.
+(PrimState f ~ s, PrimMonad f) =&gt;
+Int -&gt; Word8 -&gt; f ()
+</span><a href="#local-6989586621679248314"><span class="hs-identifier hs-var">orInto</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248371"><span class="hs-identifier hs-var">byte0</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248390"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word -&gt; Word8
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word
+</span><a href="#local-6989586621679248400"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Word -&gt; Int -&gt; Word
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248368"><span class="hs-identifier hs-var">sh</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-160"></span><span>                    </span><span class="annot"><span class="annottext">Bool -&gt; m () -&gt; m ()
+forall (f :: * -&gt; *). Applicative f =&gt; Bool -&gt; f () -&gt; f ()
+</span><span class="hs-identifier hs-var">when</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248368"><span class="hs-identifier hs-var">sh</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">(m () -&gt; m ()) -&gt; m () -&gt; m ()
+forall a b. (a -&gt; b) -&gt; a -&gt; b
+</span><span class="hs-operator hs-var">$</span></span><span>
+</span><span id="line-161"></span><span>                        </span><span class="annot"><span class="annottext">Int -&gt; Word8 -&gt; m ()
+forall {f :: * -&gt; *}.
+(PrimState f ~ s, PrimMonad f) =&gt;
+Int -&gt; Word8 -&gt; f ()
+</span><a href="#local-6989586621679248314"><span class="hs-identifier hs-var">orInto</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248371"><span class="hs-identifier hs-var">byte0</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248390"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word -&gt; Word8
+forall a b. (Integral a, Num b) =&gt; a -&gt; b
+</span><span class="hs-identifier hs-var">fromIntegral</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word
+</span><a href="#local-6989586621679248400"><span class="hs-identifier hs-var">w</span></a></span><span> </span><span class="annot"><span class="annottext">Word -&gt; Int -&gt; Word
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftR`</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8</span></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248368"><span class="hs-identifier hs-var">sh</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-162"></span><span>                </span><span class="annot"><span class="annottext">Int -&gt; m Int
+forall a. a -&gt; m a
+forall (f :: * -&gt; *) a. Applicative f =&gt; a -&gt; f a
+</span><span class="hs-identifier hs-var">pure</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248361"><span class="hs-identifier hs-var">bitPos</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248363"><span class="hs-identifier hs-var">len</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-163"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">foldM_</span></span><span> </span><span class="annot"><a href="#local-6989586621679248360"><span class="hs-identifier hs-type">splice</span></a></span><span> </span><span class="annot"><span class="hs-number">0</span></span><span> </span><span class="annot"><a href="#local-6989586621679248257"><span class="hs-identifier hs-type">parts</span></a></span><span>
+</span><span id="line-164"></span><span>        </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><a href="#local-6989586621679248281"><span class="hs-identifier hs-type">mv</span></a></span><span>
+</span><span id="line-165"></span><span>
+</span><span id="line-166"></span><span class="annot"><span class="hs-comment">-- | Pack a 0\/1 byte-per-row validity prefix into a bit-packed 'Bitmap'.</span></span><span>
+</span><span id="line-167"></span><span id="local-6989586621679247994"><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#packValidity"><span class="hs-identifier hs-type">packValidity</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">VUM.MVector</span></span><span> </span><span class="annot"><a href="#local-6989586621679247994"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">ST</span></span><span> </span><span class="annot"><a href="#local-6989586621679247994"><span class="hs-identifier hs-type">s</span></a></span><span> </span><span class="annot"><a href="DataFrame.Internal.Column.Bitmap.html#Bitmap"><span class="hs-identifier hs-type">Bitmap</span></a></span></span><span>
+</span><span id="line-168"></span><span id="packValidity"><span class="annot"><span class="annottext">packValidity :: forall s. Int -&gt; MVector s Word8 -&gt; ST s Bitmap
+</span><a href="DataFrame.Internal.Column.Bitmap.html#packValidity"><span class="hs-identifier hs-var hs-var">packValidity</span></a></span></span><span> </span><span id="local-6989586621679248411"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248411"><span class="hs-identifier hs-var">n</span></a></span></span><span> </span><span id="local-6989586621679248412"><span class="annot"><span class="annottext">MVector s Word8
+</span><a href="#local-6989586621679248412"><span class="hs-identifier hs-var">val</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-keyword">do</span><span>
+</span><span id="line-169"></span><span>    </span><span id="local-6989586621679248413"><span class="annot"><a href="#local-6989586621679248413"><span class="hs-identifier hs-var">bytes</span></a></span></span><span> </span><span class="hs-glyph">&lt;-</span><span> </span><span class="annot"><span class="annottext">MVector (PrimState (ST s)) Word8 -&gt; ST s Bitmap
+forall a (m :: * -&gt; *).
+(Unbox a, PrimMonad m) =&gt;
+MVector (PrimState m) a -&gt; m (Vector a)
+</span><span class="hs-identifier hs-var">VU.unsafeFreeze</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; MVector s Word8 -&gt; MVector s Word8
+forall a s. Unbox a =&gt; Int -&gt; Int -&gt; MVector s a -&gt; MVector s a
+</span><span class="hs-identifier hs-var">VUM.slice</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248411"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">MVector s Word8
+</span><a href="#local-6989586621679248412"><span class="hs-identifier hs-var">val</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-170"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248418"><span class="annot"><a href="#local-6989586621679248418"><span class="hs-identifier hs-var hs-var">assemble</span></a></span></span><span> </span><span id="local-6989586621679248419"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248419"><span class="hs-identifier hs-var">b</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-171"></span><span>            </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679248422"><span class="annot"><span class="annottext">base :: Int
+</span><a href="#local-6989586621679248422"><span class="hs-identifier hs-var hs-var">base</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248419"><span class="hs-identifier hs-var">b</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">3</span></span><span>
+</span><span id="line-172"></span><span>                </span><span id="local-6989586621679248426"><span class="annot"><span class="annottext">m :: Int
+</span><a href="#local-6989586621679248426"><span class="hs-identifier hs-var hs-var">m</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Ord a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-identifier hs-var">min</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248411"><span class="hs-identifier hs-var">n</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-glyph hs-var">-</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248422"><span class="hs-identifier hs-var">base</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-173"></span><span>                </span><span id="local-6989586621679248443"><span class="annot"><span class="annottext">go :: t -&gt; Int -&gt; t
+</span><a href="#local-6989586621679248443"><span class="hs-identifier hs-var hs-var">go</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679248444"><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679248444"><span class="hs-identifier hs-var">acc</span></a></span></span><span> </span><span class="hs-glyph">!</span><span id="local-6989586621679248445"><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248445"><span class="hs-identifier hs-var">k</span></a></span></span><span>
+</span><span id="line-174"></span><span>                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248445"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Bool
+forall a. Ord a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">&gt;=</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248426"><span class="hs-identifier hs-var">m</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679248444"><span class="hs-identifier hs-var">acc</span></a></span><span>
+</span><span id="line-175"></span><span>                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bitmap -&gt; Int -&gt; Word8
+forall a. Unbox a =&gt; Vector a -&gt; Int -&gt; a
+</span><span class="hs-identifier hs-var">VU.unsafeIndex</span></span><span> </span><span class="annot"><span class="annottext">Bitmap
+</span><a href="#local-6989586621679248413"><span class="hs-identifier hs-var">bytes</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248422"><span class="hs-identifier hs-var">base</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248445"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Word8 -&gt; Bool
+forall a. Eq a =&gt; a -&gt; a -&gt; Bool
+</span><span class="hs-operator hs-var">/=</span></span><span> </span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-176"></span><span>                        </span><span class="annot"><span class="annottext">t -&gt; Int -&gt; t
+</span><a href="#local-6989586621679248443"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679248444"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="annot"><span class="annottext">t -&gt; t -&gt; t
+forall a. Bits a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">.|.</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">t
+</span><span class="hs-number">1</span></span><span> </span><span class="annot"><span class="annottext">t -&gt; Int -&gt; t
+forall a. Bits a =&gt; a -&gt; Int -&gt; a
+</span><span class="hs-operator hs-var">`shiftL`</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248445"><span class="hs-identifier hs-var">k</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248445"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-177"></span><span>                    </span><span class="hs-glyph">|</span><span> </span><span class="annot"><span class="annottext">Bool
+</span><span class="hs-identifier hs-var">otherwise</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">t -&gt; Int -&gt; t
+</span><a href="#local-6989586621679248443"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="annot"><span class="annottext">t
+</span><a href="#local-6989586621679248444"><span class="hs-identifier hs-var">acc</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Int
+</span><a href="#local-6989586621679248445"><span class="hs-identifier hs-var">k</span></a></span><span> </span><span class="annot"><span class="annottext">Int -&gt; Int -&gt; Int
+forall a. Num a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">+</span></span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1</span></span><span class="hs-special">)</span><span>
+</span><span id="line-178"></span><span>             </span><span class="hs-keyword">in</span><span> </span><span class="annot"><span class="annottext">Word8 -&gt; Int -&gt; Word8
+forall {t}. (Bits t, Num t) =&gt; t -&gt; Int -&gt; t
+</span><a href="#local-6989586621679248443"><span class="hs-identifier hs-var">go</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">Word8
+</span><span class="hs-number">0</span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Word8</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">0</span></span><span>
+</span><span id="line-179"></span><span>    </span><span class="annot"><span class="hs-identifier hs-type">pure</span></span><span> </span><span class="annot"><span class="hs-operator hs-type">$!</span></span><span> </span><span class="annot"><span class="hs-identifier hs-type">VU.generate</span></span><span> </span><span class="hs-special">(</span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679248411"><span class="hs-identifier hs-type">n</span></a></span><span> </span><span class="annot"><span class="hs-operator hs-type">+</span></span><span> </span><span class="annot"><span class="hs-number">7</span></span><span class="hs-special">)</span><span> </span><span class="annot"><span class="hs-operator hs-type">`shiftR`</span></span><span> </span><span class="annot"><span class="hs-number">3</span></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679248418"><span class="hs-identifier hs-type">assemble</span></a></span><span>
+</span><span id="line-180"></span></pre></body></html>

@@ -1,0 +1,325 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE AllowAmbiguousTypes #-}</span><span> </span><span class="hs-comment">-- joinA</span><span>
+</span><span id="line-2"></span><span class="hs-pragma">{-# LANGUAGE InstanceSigs #-}</span><span>
+</span><span id="line-3"></span><span class="hs-pragma">{-# LANGUAGE TypeApplications #-}</span><span>
+</span><span id="line-4"></span><span class="hs-pragma">{-# LANGUAGE ScopedTypeVariables #-}</span><span>
+</span><span id="line-5"></span><span class="hs-pragma">{-# LANGUAGE FlexibleInstances #-}</span><span>
+</span><span id="line-6"></span><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-7"></span><span class="hs-pragma">{-# LANGUAGE TypeFamilies #-}</span><span>
+</span><span id="line-8"></span><span class="hs-pragma">{-# LANGUAGE MultiParamTypeClasses #-}</span><span>
+</span><span id="line-9"></span><span class="hs-pragma">{-# LANGUAGE ImpredicativeTypes #-}</span><span>
+</span><span id="line-10"></span><span class="annot"><span class="hs-comment">{-|
+
+E-class analysis, which allows the concise expression of a program analysis over
+the e-graph.
+
+An e-class analysis resembles abstract interpretation lifted to the e-graph
+level, attaching analysis data from a semilattice to each e-class.
+
+The e-graph maintains and propagates this data as e-classes get merged and new
+e-nodes are added.
+
+Analysis data can be used directly to modify the e-graph, to inform how or if
+rewrites apply their right-hand sides, or to determine the cost of terms during
+the extraction process.
+
+References: https://arxiv.org/pdf/2004.03082.pdf
+
+-}</span></span><span>
+</span><span id="line-28"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="Data.Equality.Analysis.html"><span class="hs-identifier">Data.Equality.Analysis</span></a></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-29"></span><span>
+</span><span id="line-30"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Kind</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Type</span></span><span class="hs-special">)</span><span>
+</span><span id="line-31"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Control.Arrow</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-operator">(***)</span></span><span class="hs-special">)</span><span>
+</span><span id="line-32"></span><span>
+</span><span id="line-33"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">Data.Function</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-operator">(&amp;)</span></span><span class="hs-special">)</span><span>
+</span><span id="line-34"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Lens.html"><span class="hs-identifier">Data.Equality.Graph.Lens</span></a></span><span>
+</span><span id="line-35"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Language.html"><span class="hs-identifier">Data.Equality.Language</span></a></span><span>
+</span><span id="line-36"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html"><span class="hs-identifier">Data.Equality.Graph.Internal</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier">EGraph</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-37"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.html"><span class="hs-identifier">Data.Equality.Graph.Classes</span></a></span><span>
+</span><span id="line-38"></span><span>
+</span><span id="line-39"></span><span class="hs-comment">-- | An e-class analysis with domain @domain@&#160;defined for a language @l@.</span><span>
+</span><span id="line-40"></span><span class="hs-comment">--</span><span>
+</span><span id="line-41"></span><span class="hs-comment">-- The @domain@ is the type of the domain of the e-class analysis, that is, the</span><span>
+</span><span id="line-42"></span><span class="hs-comment">-- type of the data stored in an e-class according to this e-class analysis</span><span>
+</span><span id="line-43"></span><span class="hs-keyword">class</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Eq</span></span><span> </span><span class="annot"><a href="#local-6989586621679075917"><span class="hs-identifier hs-type">domain</span></a></span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span id="Analysis"><span class="annot"><a href="Data.Equality.Analysis.html#Analysis"><span class="hs-identifier hs-var">Analysis</span></a></span></span><span> </span><span id="local-6989586621679075917"><span class="annot"><a href="#local-6989586621679075917"><span class="hs-identifier hs-type">domain</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679075918"><span class="annot"><a href="#local-6989586621679075918"><span class="hs-identifier hs-type">l</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Type</span></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Type</span></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-44"></span><span>
+</span><span id="line-45"></span><span>    </span><span class="hs-comment">-- | When a new e-node is added into a new, singleton e-class, construct a</span><span>
+</span><span id="line-46"></span><span>    </span><span class="hs-comment">-- new value of the domain to be associated with the new e-class, by</span><span>
+</span><span id="line-47"></span><span>    </span><span class="hs-comment">-- accessing the associated data of the node's children</span><span>
+</span><span id="line-48"></span><span>    </span><span class="hs-comment">--</span><span>
+</span><span id="line-49"></span><span>    </span><span class="hs-comment">-- The argument is the e-node term populated with its children data</span><span>
+</span><span id="line-50"></span><span>    </span><span class="hs-comment">--</span><span>
+</span><span id="line-51"></span><span>    </span><span class="hs-comment">-- === Example</span><span>
+</span><span id="line-52"></span><span>    </span><span class="hs-comment">--</span><span>
+</span><span id="line-53"></span><span>    </span><span class="hs-comment">-- @</span><span>
+</span><span id="line-54"></span><span>    </span><span class="hs-comment">-- -- domain = Maybe Double</span><span>
+</span><span id="line-55"></span><span>    </span><span class="hs-comment">-- makeA :: Expr (Maybe Double) -&gt; Maybe Double</span><span>
+</span><span id="line-56"></span><span>    </span><span class="hs-comment">-- makeA = \case</span><span>
+</span><span id="line-57"></span><span>    </span><span class="hs-comment">--     BinOp Div e1 e2 -&gt; liftA2 (/) e1 e2</span><span>
+</span><span id="line-58"></span><span>    </span><span class="hs-comment">--     BinOp Sub e1 e2 -&gt; liftA2 (-) e1 e2</span><span>
+</span><span id="line-59"></span><span>    </span><span class="hs-comment">--     BinOp Mul e1 e2 -&gt; liftA2 (*) e1 e2</span><span>
+</span><span id="line-60"></span><span>    </span><span class="hs-comment">--     BinOp Add e1 e2 -&gt; liftA2 (+) e1 e2</span><span>
+</span><span id="line-61"></span><span>    </span><span class="hs-comment">--     Const x -&gt; Just x</span><span>
+</span><span id="line-62"></span><span>    </span><span class="hs-comment">--     Sym _ -&gt; Nothing</span><span>
+</span><span id="line-63"></span><span>    </span><span class="hs-comment">-- @</span><span>
+</span><span id="line-64"></span><span>    </span><span id="makeA"><span class="annot"><a href="Data.Equality.Analysis.html#makeA"><span class="hs-identifier hs-type">makeA</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="#local-6989586621679075918"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679075917"><span class="hs-identifier hs-type">domain</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679075917"><span class="hs-identifier hs-type">domain</span></a></span><span>
+</span><span id="line-65"></span><span>
+</span><span id="line-66"></span><span>    </span><span class="hs-comment">-- | When e-classes c1 c2 are being merged into c, join d_c1 and</span><span>
+</span><span id="line-67"></span><span>    </span><span class="hs-comment">-- d_c2 into a new value d_c to be associated with the new</span><span>
+</span><span id="line-68"></span><span>    </span><span class="hs-comment">-- e-class c</span><span>
+</span><span id="line-69"></span><span>    </span><span id="joinA"><span class="annot"><a href="Data.Equality.Analysis.html#joinA"><span class="hs-identifier hs-type">joinA</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="#local-6989586621679075917"><span class="hs-identifier hs-type">domain</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679075917"><span class="hs-identifier hs-type">domain</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="#local-6989586621679075917"><span class="hs-identifier hs-type">domain</span></a></span><span>
+</span><span id="line-70"></span><span>
+</span><span id="line-71"></span><span>    </span><span class="hs-comment">-- | Optionally modify the e-class c (based on d_c), typically by adding an</span><span>
+</span><span id="line-72"></span><span>    </span><span class="hs-comment">-- e-node to c. Modify should be idempotent if no other changes occur to</span><span>
+</span><span id="line-73"></span><span>    </span><span class="hs-comment">-- the e-class, i.e., modify(modify(c)) = modify(c)</span><span>
+</span><span id="line-74"></span><span>    </span><span class="hs-comment">--</span><span>
+</span><span id="line-75"></span><span>    </span><span class="hs-comment">-- === Example</span><span>
+</span><span id="line-76"></span><span>    </span><span class="hs-comment">--</span><span>
+</span><span id="line-77"></span><span>    </span><span class="hs-comment">-- Pruning an e-class with a constant value of all its nodes except for the</span><span>
+</span><span id="line-78"></span><span>    </span><span class="hs-comment">-- leaf values, and adding a constant value node</span><span>
+</span><span id="line-79"></span><span>    </span><span class="hs-comment">--</span><span>
+</span><span id="line-80"></span><span>    </span><span class="hs-comment">-- @</span><span>
+</span><span id="line-81"></span><span>    </span><span class="hs-comment">-- modifyA cl eg0</span><span>
+</span><span id="line-82"></span><span>    </span><span class="hs-comment">--   = case eg0^._class cl._data of</span><span>
+</span><span id="line-83"></span><span>    </span><span class="hs-comment">--       Nothing -&gt; eg0</span><span>
+</span><span id="line-84"></span><span>    </span><span class="hs-comment">--       Just d  -&gt;</span><span>
+</span><span id="line-85"></span><span>    </span><span class="hs-comment">--             -- Add constant as e-node</span><span>
+</span><span id="line-86"></span><span>    </span><span class="hs-comment">--         let (new_c,eg1) = represent (Fix (Const d)) eg0</span><span>
+</span><span id="line-87"></span><span>    </span><span class="hs-comment">--             (rep, eg2)  = merge cl new_c eg1</span><span>
+</span><span id="line-88"></span><span>    </span><span class="hs-comment">--             -- Prune all except leaf e-nodes</span><span>
+</span><span id="line-89"></span><span>    </span><span class="hs-comment">--          in eg2 &amp; _class rep._nodes %~ S.filter (F.null .unNode)</span><span>
+</span><span id="line-90"></span><span>    </span><span class="hs-comment">-- @</span><span>
+</span><span id="line-91"></span><span>    </span><span id="modifyA"><span class="annot"><a href="Data.Equality.Analysis.html#modifyA"><span class="hs-identifier hs-type">modifyA</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassId"><span class="hs-identifier hs-type">ClassId</span></a></span><span>
+</span><span id="line-92"></span><span>            </span><span class="annot"><span class="hs-comment">-- ^ Id of class @c@ whose new data @d_c@ triggered the modify call</span></span><span>
+</span><span id="line-93"></span><span>            </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier hs-type">EGraph</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679075917"><span class="hs-identifier hs-type">domain</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679075918"><span class="hs-identifier hs-type">l</span></a></span><span>
+</span><span id="line-94"></span><span>            </span><span class="annot"><span class="hs-comment">-- ^ E-graph where class @c@&#160;being modified exists</span></span><span>
+</span><span id="line-95"></span><span>            </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier hs-type">EGraph</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679075917"><span class="hs-identifier hs-type">domain</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679075918"><span class="hs-identifier hs-type">l</span></a></span><span>
+</span><span id="line-96"></span><span>            </span><span class="annot"><span class="hs-comment">-- ^ E-graph resulting from the modification</span></span><span>
+</span><span id="line-97"></span><span>    </span><span id="local-6989586621679076003"><span class="annot"><a href="Data.Equality.Analysis.html#modifyA"><span class="hs-identifier hs-var hs-var">modifyA</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">EGraph domain l -&gt; EGraph domain l
+forall a. a -&gt; a
+</span><span class="hs-identifier hs-var">id</span></span></span><span>
+</span><span id="line-98"></span><span>    </span><span class="hs-pragma">{-# INLINE</span><span> </span><span class="annot"><a href="Data.Equality.Analysis.html#modifyA"><span class="hs-pragma hs-type">modifyA</span></a></span><span> </span><span class="hs-pragma">#-}</span><span>
+</span><span id="line-99"></span><span>
+</span><span id="line-100"></span><span>
+</span><span id="line-101"></span><span class="hs-comment">-- | The simplest analysis that defines the domain to be () and does nothing</span><span>
+</span><span id="line-102"></span><span class="hs-comment">-- otherwise</span><span>
+</span><span id="line-103"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679076011"><span class="hs-keyword">forall</span><span> </span><span id="local-6989586621679075924"><span class="annot"><a href="#local-6989586621679075924"><span class="hs-identifier hs-type">l</span></a></span></span><span class="hs-operator">.</span><span> </span><span class="annot"><a href="Data.Equality.Analysis.html#Analysis"><span class="hs-identifier hs-type">Analysis</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679075924"><span class="hs-identifier hs-type">l</span></a></span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-104"></span><span>  </span><span id="local-6989586621679076015"><span class="annot"><span class="annottext">makeA :: l () -&gt; ()
+</span><a href="Data.Equality.Analysis.html#makeA"><span class="hs-identifier hs-var hs-var hs-var">makeA</span></a></span></span><span> </span><span class="annot"><span class="annottext">l ()
+</span><span class="hs-identifier">_</span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="hs-special">)</span><span>
+</span><span id="line-105"></span><span>  </span><span id="local-6989586621679076018"><span class="annot"><span class="annottext">joinA :: () -&gt; () -&gt; ()
+</span><a href="Data.Equality.Analysis.html#joinA"><span class="hs-identifier hs-var hs-var hs-var">joinA</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">() -&gt; () -&gt; ()
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">(&lt;&gt;)</span></span><span>
+</span><span id="line-106"></span><span>
+</span><span id="line-107"></span><span>
+</span><span id="line-108"></span><span class="hs-comment">-- | This instance is not necessarily well behaved for any two analysis, so care</span><span>
+</span><span id="line-109"></span><span class="hs-comment">-- must be taken when using it.</span><span>
+</span><span id="line-110"></span><span class="hs-comment">--</span><span>
+</span><span id="line-111"></span><span class="hs-comment">-- A possible criterion is:</span><span>
+</span><span id="line-112"></span><span class="hs-comment">--</span><span>
+</span><span id="line-113"></span><span class="hs-comment">-- For any two analysis, where 'modifyA' is called @m1@ and @m2@ respectively,</span><span>
+</span><span id="line-114"></span><span class="hs-comment">-- this instance is well behaved if @m1@ and @m2@ commute, and the analysis</span><span>
+</span><span id="line-115"></span><span class="hs-comment">-- only change the e-class being modified.</span><span>
+</span><span id="line-116"></span><span class="hs-comment">--</span><span>
+</span><span id="line-117"></span><span class="hs-comment">-- That is, if @m1@ and @m2@ satisfy the following law:</span><span>
+</span><span id="line-118"></span><span class="hs-comment">-- @</span><span>
+</span><span id="line-119"></span><span class="hs-comment">-- m1 . m2 = m2 . m1</span><span>
+</span><span id="line-120"></span><span class="hs-comment">-- @</span><span>
+</span><span id="line-121"></span><span class="hs-comment">--</span><span>
+</span><span id="line-122"></span><span class="hs-comment">-- A simple criterion that should suffice for commutativity. If:</span><span>
+</span><span id="line-123"></span><span class="hs-comment">--  * The modify function only depends on the analysis value, and</span><span>
+</span><span id="line-124"></span><span class="hs-comment">--  * The modify function doesn't change the analysis value</span><span>
+</span><span id="line-125"></span><span class="hs-comment">-- Then any two such functions commute.</span><span>
+</span><span id="line-126"></span><span class="hs-comment">--</span><span>
+</span><span id="line-127"></span><span class="hs-comment">-- Note: there are weaker (or at least different) criteria for this instance to</span><span>
+</span><span id="line-128"></span><span class="hs-comment">-- be well behaved.</span><span>
+</span><span id="line-129"></span><span class="hs-keyword">instance</span><span> </span><span id="local-6989586621679075935"><span id="local-6989586621679075936"><span id="local-6989586621679075937"><span class="hs-special">(</span><span class="annot"><a href="Data.Equality.Language.html#Language"><span class="hs-identifier hs-type">Language</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679075935"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Analysis.html#Analysis"><span class="hs-identifier hs-type">Analysis</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679075935"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="Data.Equality.Analysis.html#Analysis"><span class="hs-identifier hs-type">Analysis</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span> </span><span class="annot"><a href="#local-6989586621679075935"><span class="hs-identifier hs-type">l</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Analysis.html#Analysis"><span class="hs-identifier hs-type">Analysis</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679075935"><span class="hs-identifier hs-type">l</span></a></span></span></span></span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-130"></span><span>
+</span><span id="line-131"></span><span>  </span><span class="annot"><a href="Data.Equality.Analysis.html#makeA"><span class="hs-identifier hs-type">makeA</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="#local-6989586621679075935"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-132"></span><span>  </span><span id="local-6989586621679076041"><span class="annot"><span class="annottext">makeA :: l (a, b) -&gt; (a, b)
+</span><a href="Data.Equality.Analysis.html#makeA"><span class="hs-identifier hs-var hs-var hs-var">makeA</span></a></span></span><span> </span><span id="local-6989586621679076042"><span class="annot"><span class="annottext">l (a, b)
+</span><a href="#local-6989586621679076042"><span class="hs-identifier hs-var">g</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">forall domain (l :: * -&gt; *).
+Analysis domain l =&gt;
+l domain -&gt; domain
+</span><a href="Data.Equality.Analysis.html#makeA"><span class="hs-identifier hs-var">makeA</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(a, b) -&gt; a
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span> </span><span class="annot"><span class="annottext">((a, b) -&gt; a) -&gt; l (a, b) -&gt; l a
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-operator hs-var">&lt;$&gt;</span></span><span> </span><span class="annot"><span class="annottext">l (a, b)
+</span><a href="#local-6989586621679076042"><span class="hs-identifier hs-var">g</span></a></span><span class="hs-special">)</span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">forall domain (l :: * -&gt; *).
+Analysis domain l =&gt;
+l domain -&gt; domain
+</span><a href="Data.Equality.Analysis.html#makeA"><span class="hs-identifier hs-var">makeA</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">(a, b) -&gt; b
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span> </span><span class="annot"><span class="annottext">((a, b) -&gt; b) -&gt; l (a, b) -&gt; l b
+forall (f :: * -&gt; *) a b. Functor f =&gt; (a -&gt; b) -&gt; f a -&gt; f b
+</span><span class="hs-operator hs-var">&lt;$&gt;</span></span><span> </span><span class="annot"><span class="annottext">l (a, b)
+</span><a href="#local-6989586621679076042"><span class="hs-identifier hs-var">g</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-133"></span><span>
+</span><span id="line-134"></span><span>  </span><span class="annot"><a href="Data.Equality.Analysis.html#joinA"><span class="hs-identifier hs-type">joinA</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-135"></span><span>  </span><span id="local-6989586621679076050"><span class="annot"><span class="annottext">joinA :: (a, b) -&gt; (a, b) -&gt; (a, b)
+</span><a href="Data.Equality.Analysis.html#joinA"><span class="hs-identifier hs-var hs-var hs-var">joinA</span></a></span></span><span> </span><span class="hs-special">(</span><span id="local-6989586621679076051"><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679076051"><span class="hs-identifier hs-var">x</span></a></span></span><span class="hs-special">,</span><span id="local-6989586621679076052"><span class="annot"><span class="annottext">b
+</span><a href="#local-6989586621679076052"><span class="hs-identifier hs-var">y</span></a></span></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">forall domain (l :: * -&gt; *).
+Analysis domain l =&gt;
+domain -&gt; domain -&gt; domain
+</span><a href="Data.Equality.Analysis.html#joinA"><span class="hs-identifier hs-var">joinA</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679075935"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><span class="annottext">a
+</span><a href="#local-6989586621679076051"><span class="hs-identifier hs-var">x</span></a></span><span> </span><span class="annot"><span class="annottext">(a -&gt; a) -&gt; (b -&gt; b) -&gt; (a, b) -&gt; (a, b)
+forall b c b' c'. (b -&gt; c) -&gt; (b' -&gt; c') -&gt; (b, b') -&gt; (c, c')
+forall (a :: * -&gt; * -&gt; *) b c b' c'.
+Arrow a =&gt;
+a b c -&gt; a b' c' -&gt; a (b, b') (c, c')
+</span><span class="hs-operator hs-var">***</span></span><span> </span><span class="annot"><span class="annottext">forall domain (l :: * -&gt; *).
+Analysis domain l =&gt;
+domain -&gt; domain -&gt; domain
+</span><a href="Data.Equality.Analysis.html#joinA"><span class="hs-identifier hs-var">joinA</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679075935"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="annot"><span class="annottext">b
+</span><a href="#local-6989586621679076052"><span class="hs-identifier hs-var">y</span></a></span><span>
+</span><span id="line-136"></span><span>
+</span><span id="line-137"></span><span>  </span><span class="annot"><a href="Data.Equality.Analysis.html#modifyA"><span class="hs-identifier hs-type">modifyA</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Classes.Id.html#ClassId"><span class="hs-identifier hs-type">ClassId</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier hs-type">EGraph</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679075935"><span class="hs-identifier hs-type">l</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="Data.Equality.Graph.Internal.html#EGraph"><span class="hs-identifier hs-type">EGraph</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span class="hs-special">)</span><span> </span><span class="annot"><a href="#local-6989586621679075935"><span class="hs-identifier hs-type">l</span></a></span><span>
+</span><span id="line-138"></span><span>  </span><span id="local-6989586621679076070"><span class="annot"><span class="annottext">modifyA :: ClassId -&gt; EGraph (a, b) l -&gt; EGraph (a, b) l
+</span><a href="Data.Equality.Analysis.html#modifyA"><span class="hs-identifier hs-var hs-var hs-var">modifyA</span></a></span></span><span> </span><span id="local-6989586621679076071"><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679076071"><span class="hs-identifier hs-var">c</span></a></span></span><span> </span><span id="local-6989586621679076072"><span class="annot"><span class="annottext">EGraph (a, b) l
+</span><a href="#local-6989586621679076072"><span class="hs-identifier hs-var">egr</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-139"></span><span>    </span><span class="hs-keyword">let</span><span> </span><span id="local-6989586621679076073"><span class="annot"><span class="annottext">egra :: EGraph a l
+</span><a href="#local-6989586621679076073"><span class="hs-identifier hs-var hs-var">egra</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">forall domain (l :: * -&gt; *).
+Analysis domain l =&gt;
+ClassId -&gt; EGraph domain l -&gt; EGraph domain l
+</span><a href="Data.Equality.Analysis.html#modifyA"><span class="hs-identifier hs-var">modifyA</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679075936"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679076071"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">EGraph (a, b) l
+</span><a href="#local-6989586621679076072"><span class="hs-identifier hs-var">egr</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph (a, b) l -&gt; (EGraph (a, b) l -&gt; EGraph a l) -&gt; EGraph a l
+forall a b. a -&gt; (a -&gt; b) -&gt; b
+</span><span class="hs-operator hs-var">&amp;</span></span><span> </span><span class="annot"><span class="annottext">(EClass (a, b) l -&gt; Identity (EClass a l))
+-&gt; EGraph (a, b) l -&gt; Identity (EGraph a l)
+forall a (l :: * -&gt; *) b (f :: * -&gt; *).
+Applicative f =&gt;
+(EClass a l -&gt; f (EClass b l)) -&gt; EGraph a l -&gt; f (EGraph b l)
+</span><a href="Data.Equality.Graph.Lens.html#_classes"><span class="hs-identifier hs-var">_classes</span></a></span><span class="annot"><span class="annottext">((EClass (a, b) l -&gt; Identity (EClass a l))
+ -&gt; EGraph (a, b) l -&gt; Identity (EGraph a l))
+-&gt; (((a, b) -&gt; Identity a)
+    -&gt; EClass (a, b) l -&gt; Identity (EClass a l))
+-&gt; ((a, b) -&gt; Identity a)
+-&gt; EGraph (a, b) l
+-&gt; Identity (EGraph a l)
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span class="annot"><span class="annottext">((a, b) -&gt; Identity a) -&gt; EClass (a, b) l -&gt; Identity (EClass a l)
+forall domain (l :: * -&gt; *) domain' (f :: * -&gt; *).
+Functor f =&gt;
+(domain -&gt; f domain') -&gt; EClass domain l -&gt; f (EClass domain' l)
+</span><a href="Data.Equality.Graph.Lens.html#_data"><span class="hs-identifier hs-var">_data</span></a></span><span> </span><span class="annot"><span class="annottext">(((a, b) -&gt; Identity a)
+ -&gt; EGraph (a, b) l -&gt; Identity (EGraph a l))
+-&gt; ((a, b) -&gt; a) -&gt; EGraph (a, b) l -&gt; EGraph a l
+forall s t a b. ASetter s t a b -&gt; (a -&gt; b) -&gt; s -&gt; t
+</span><a href="Data.Equality.Graph.Lens.html#%25~"><span class="hs-operator hs-var">%~</span></a></span><span> </span><span class="annot"><span class="annottext">(a, b) -&gt; a
+forall a b. (a, b) -&gt; a
+</span><span class="hs-identifier hs-var">fst</span></span><span class="hs-special">)</span><span>
+</span><span id="line-140"></span><span>        </span><span id="local-6989586621679076078"><span class="annot"><span class="annottext">egrb :: EGraph b l
+</span><a href="#local-6989586621679076078"><span class="hs-identifier hs-var hs-var">egrb</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">forall domain (l :: * -&gt; *).
+Analysis domain l =&gt;
+ClassId -&gt; EGraph domain l -&gt; EGraph domain l
+</span><a href="Data.Equality.Analysis.html#modifyA"><span class="hs-identifier hs-var">modifyA</span></a></span><span> </span><span class="hs-glyph">@</span><span class="annot"><a href="#local-6989586621679075937"><span class="hs-identifier hs-type">b</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679076071"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">EGraph (a, b) l
+</span><a href="#local-6989586621679076072"><span class="hs-identifier hs-var">egr</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph (a, b) l -&gt; (EGraph (a, b) l -&gt; EGraph b l) -&gt; EGraph b l
+forall a b. a -&gt; (a -&gt; b) -&gt; b
+</span><span class="hs-operator hs-var">&amp;</span></span><span> </span><span class="annot"><span class="annottext">(EClass (a, b) l -&gt; Identity (EClass b l))
+-&gt; EGraph (a, b) l -&gt; Identity (EGraph b l)
+forall a (l :: * -&gt; *) b (f :: * -&gt; *).
+Applicative f =&gt;
+(EClass a l -&gt; f (EClass b l)) -&gt; EGraph a l -&gt; f (EGraph b l)
+</span><a href="Data.Equality.Graph.Lens.html#_classes"><span class="hs-identifier hs-var">_classes</span></a></span><span class="annot"><span class="annottext">((EClass (a, b) l -&gt; Identity (EClass b l))
+ -&gt; EGraph (a, b) l -&gt; Identity (EGraph b l))
+-&gt; (((a, b) -&gt; Identity b)
+    -&gt; EClass (a, b) l -&gt; Identity (EClass b l))
+-&gt; ((a, b) -&gt; Identity b)
+-&gt; EGraph (a, b) l
+-&gt; Identity (EGraph b l)
+forall b c a. (b -&gt; c) -&gt; (a -&gt; b) -&gt; a -&gt; c
+</span><span class="hs-operator hs-var">.</span></span><span class="annot"><span class="annottext">((a, b) -&gt; Identity b) -&gt; EClass (a, b) l -&gt; Identity (EClass b l)
+forall domain (l :: * -&gt; *) domain' (f :: * -&gt; *).
+Functor f =&gt;
+(domain -&gt; f domain') -&gt; EClass domain l -&gt; f (EClass domain' l)
+</span><a href="Data.Equality.Graph.Lens.html#_data"><span class="hs-identifier hs-var">_data</span></a></span><span> </span><span class="annot"><span class="annottext">(((a, b) -&gt; Identity b)
+ -&gt; EGraph (a, b) l -&gt; Identity (EGraph b l))
+-&gt; ((a, b) -&gt; b) -&gt; EGraph (a, b) l -&gt; EGraph b l
+forall s t a b. ASetter s t a b -&gt; (a -&gt; b) -&gt; s -&gt; t
+</span><a href="Data.Equality.Graph.Lens.html#%25~"><span class="hs-operator hs-var">%~</span></a></span><span> </span><span class="annot"><span class="annottext">(a, b) -&gt; b
+forall a b. (a, b) -&gt; b
+</span><span class="hs-identifier hs-var">snd</span></span><span class="hs-special">)</span><span>
+</span><span id="line-141"></span><span>        </span><span id="local-6989586621679076079"><span class="annot"><span class="annottext">ca :: EClass a l
+</span><a href="#local-6989586621679076079"><span class="hs-identifier hs-var hs-var">ca</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">EGraph a l
+</span><a href="#local-6989586621679076073"><span class="hs-identifier hs-var">egra</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph a l -&gt; Lens' (EGraph a l) (EClass a l) -&gt; EClass a l
+forall s a. s -&gt; Lens' s a -&gt; a
+</span><a href="Data.Equality.Graph.Lens.html#%5E."><span class="hs-operator hs-var">^.</span></a></span><span class="annot"><span class="annottext">ClassId -&gt; Lens' (EGraph a l) (EClass a l)
+forall a (l :: * -&gt; *). ClassId -&gt; Lens' (EGraph a l) (EClass a l)
+</span><a href="Data.Equality.Graph.Lens.html#_class"><span class="hs-identifier hs-var">_class</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679076071"><span class="hs-identifier hs-var">c</span></a></span><span>
+</span><span id="line-142"></span><span>        </span><span id="local-6989586621679076084"><span class="annot"><span class="annottext">cb :: EClass b l
+</span><a href="#local-6989586621679076084"><span class="hs-identifier hs-var hs-var">cb</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">EGraph b l
+</span><a href="#local-6989586621679076078"><span class="hs-identifier hs-var">egrb</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph b l -&gt; Lens' (EGraph b l) (EClass b l) -&gt; EClass b l
+forall s a. s -&gt; Lens' s a -&gt; a
+</span><a href="Data.Equality.Graph.Lens.html#%5E."><span class="hs-operator hs-var">^.</span></a></span><span class="annot"><span class="annottext">ClassId -&gt; Lens' (EGraph b l) (EClass b l)
+forall a (l :: * -&gt; *). ClassId -&gt; Lens' (EGraph a l) (EClass a l)
+</span><a href="Data.Equality.Graph.Lens.html#_class"><span class="hs-identifier hs-var">_class</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679076071"><span class="hs-identifier hs-var">c</span></a></span><span>
+</span><span id="line-143"></span><span>     </span><span class="hs-keyword">in</span><span>
+</span><span id="line-144"></span><span>      </span><span class="annot"><span class="annottext">EGraph (a, b) l
+</span><a href="#local-6989586621679076072"><span class="hs-identifier hs-var">egr</span></a></span><span> </span><span class="annot"><span class="annottext">EGraph (a, b) l
+-&gt; (EGraph (a, b) l -&gt; EGraph (a, b) l) -&gt; EGraph (a, b) l
+forall a b. a -&gt; (a -&gt; b) -&gt; b
+</span><span class="hs-operator hs-var">&amp;</span></span><span>
+</span><span id="line-145"></span><span>        </span><span class="annot"><span class="annottext">ClassId
+-&gt; forall {f :: * -&gt; *}.
+   Functor f =&gt;
+   (EClass (a, b) l -&gt; f (EClass (a, b) l))
+   -&gt; EGraph (a, b) l -&gt; f (EGraph (a, b) l)
+forall a (l :: * -&gt; *). ClassId -&gt; Lens' (EGraph a l) (EClass a l)
+</span><a href="Data.Equality.Graph.Lens.html#_class"><span class="hs-identifier hs-var">_class</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679076071"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="annot"><span class="annottext">(forall {f :: * -&gt; *}.
+ Functor f =&gt;
+ (EClass (a, b) l -&gt; f (EClass (a, b) l))
+ -&gt; EGraph (a, b) l -&gt; f (EGraph (a, b) l))
+-&gt; EClass (a, b) l -&gt; EGraph (a, b) l -&gt; EGraph (a, b) l
+forall s a. Lens' s a -&gt; a -&gt; s -&gt; s
+</span><a href="Data.Equality.Graph.Lens.html#.~"><span class="hs-operator hs-var">.~</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">ClassId
+-&gt; Set (ENode l)
+-&gt; (a, b)
+-&gt; SList (ClassId, ENode l)
+-&gt; EClass (a, b) l
+forall analysis_domain (language :: * -&gt; *).
+ClassId
+-&gt; Set (ENode language)
+-&gt; analysis_domain
+-&gt; SList (ClassId, ENode language)
+-&gt; EClass analysis_domain language
+</span><a href="Data.Equality.Graph.Classes.html#EClass"><span class="hs-identifier hs-var">EClass</span></a></span><span> </span><span class="annot"><span class="annottext">ClassId
+</span><a href="#local-6989586621679076071"><span class="hs-identifier hs-var">c</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">EClass a l -&gt; Set (ENode l)
+forall analysis_domain (language :: * -&gt; *).
+EClass analysis_domain language -&gt; Set (ENode language)
+</span><a href="Data.Equality.Graph.Classes.html#eClassNodes"><span class="hs-identifier hs-var">eClassNodes</span></a></span><span> </span><span class="annot"><span class="annottext">EClass a l
+</span><a href="#local-6989586621679076079"><span class="hs-identifier hs-var">ca</span></a></span><span> </span><span class="annot"><span class="annottext">Set (ENode l) -&gt; Set (ENode l) -&gt; Set (ENode l)
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">EClass b l -&gt; Set (ENode l)
+forall analysis_domain (language :: * -&gt; *).
+EClass analysis_domain language -&gt; Set (ENode language)
+</span><a href="Data.Equality.Graph.Classes.html#eClassNodes"><span class="hs-identifier hs-var">eClassNodes</span></a></span><span> </span><span class="annot"><span class="annottext">EClass b l
+</span><a href="#local-6989586621679076084"><span class="hs-identifier hs-var">cb</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">EClass a l -&gt; a
+forall analysis_domain (language :: * -&gt; *).
+EClass analysis_domain language -&gt; analysis_domain
+</span><a href="Data.Equality.Graph.Classes.html#eClassData"><span class="hs-identifier hs-var">eClassData</span></a></span><span> </span><span class="annot"><span class="annottext">EClass a l
+</span><a href="#local-6989586621679076079"><span class="hs-identifier hs-var">ca</span></a></span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">EClass b l -&gt; b
+forall analysis_domain (language :: * -&gt; *).
+EClass analysis_domain language -&gt; analysis_domain
+</span><a href="Data.Equality.Graph.Classes.html#eClassData"><span class="hs-identifier hs-var">eClassData</span></a></span><span> </span><span class="annot"><span class="annottext">EClass b l
+</span><a href="#local-6989586621679076084"><span class="hs-identifier hs-var">cb</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">EClass a l -&gt; SList (ClassId, ENode l)
+forall analysis_domain (language :: * -&gt; *).
+EClass analysis_domain language -&gt; SList (ClassId, ENode language)
+</span><a href="Data.Equality.Graph.Classes.html#eClassParents"><span class="hs-identifier hs-var">eClassParents</span></a></span><span> </span><span class="annot"><span class="annottext">EClass a l
+</span><a href="#local-6989586621679076079"><span class="hs-identifier hs-var">ca</span></a></span><span> </span><span class="annot"><span class="annottext">SList (ClassId, ENode l)
+-&gt; SList (ClassId, ENode l) -&gt; SList (ClassId, ENode l)
+forall a. Semigroup a =&gt; a -&gt; a -&gt; a
+</span><span class="hs-operator hs-var">&lt;&gt;</span></span><span> </span><span class="annot"><span class="annottext">EClass b l -&gt; SList (ClassId, ENode l)
+forall analysis_domain (language :: * -&gt; *).
+EClass analysis_domain language -&gt; SList (ClassId, ENode language)
+</span><a href="Data.Equality.Graph.Classes.html#eClassParents"><span class="hs-identifier hs-var">eClassParents</span></a></span><span> </span><span class="annot"><span class="annottext">EClass b l
+</span><a href="#local-6989586621679076084"><span class="hs-identifier hs-var">cb</span></a></span><span class="hs-special">)</span><span class="hs-special">)</span><span>
+</span><span id="line-146"></span></pre></body></html>

@@ -1,0 +1,198 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" type="text/css" href="style.css" /><script type="text/javascript" src="highlight.js"></script></head><body><pre><span class="hs-pragma">{-# LANGUAGE FlexibleContexts #-}</span><span>
+</span><span id="line-2"></span><span>
+</span><span id="line-3"></span><span class="annot"><span class="hs-comment">-- | Equality-saturation optimization and equivalence checking for 'Expr'.</span></span><span>
+</span><span id="line-4"></span><span class="hs-keyword">module</span><span> </span><span class="annot"><a href="DataFrame.Expression.Optimize.html"><span class="hs-identifier">DataFrame.Expression.Optimize</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-5"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#Ruleset"><span class="hs-identifier">Ruleset</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-6"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#ExprCost"><span class="hs-identifier">ExprCost</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-7"></span><span>    </span><span class="annot"><a href="DataFrame.Expression.Optimize.html#OptimizeConfig"><span class="hs-identifier">OptimizeConfig</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-8"></span><span>    </span><span class="annot"><a href="DataFrame.Expression.Optimize.html#defaultOptimizeConfig"><span class="hs-identifier">defaultOptimizeConfig</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-9"></span><span>    </span><span class="annot"><a href="DataFrame.Expression.Optimize.html#fastMathOptimizeConfig"><span class="hs-identifier">fastMathOptimizeConfig</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-10"></span><span>    </span><span class="annot"><a href="DataFrame.Expression.Optimize.html#optimizeExpr"><span class="hs-identifier">optimizeExpr</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-11"></span><span>    </span><span class="annot"><a href="DataFrame.Expression.Optimize.html#optimizeExprWith"><span class="hs-identifier">optimizeExprWith</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-12"></span><span>    </span><span class="annot"><a href="DataFrame.Expression.Optimize.html#equivExpr"><span class="hs-identifier">equivExpr</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-13"></span><span class="hs-special">)</span><span> </span><span class="hs-keyword">where</span><span>
+</span><span id="line-14"></span><span>
+</span><span id="line-15"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Column</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Columnable</span></span><span class="hs-special">)</span><span>
+</span><span id="line-16"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><span class="hs-identifier">DataFrame.Internal.Expression</span></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier">Expr</span></span><span class="hs-special">)</span><span>
+</span><span id="line-17"></span><span class="hs-keyword">import</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html"><span class="hs-identifier">DataFrame.Internal.Expression.EGraph</span></a></span><span> </span><span class="hs-special">(</span><span>
+</span><span id="line-18"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#ExprCost"><span class="hs-identifier">ExprCost</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-19"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#OptimizeParams"><span class="hs-identifier">OptimizeParams</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-20"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#Ruleset"><span class="hs-identifier">Ruleset</span></a></span><span> </span><span class="hs-special">(</span><span class="hs-glyph">..</span><span class="hs-special">)</span><span class="hs-special">,</span><span>
+</span><span id="line-21"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#equivTypedExpr"><span class="hs-identifier">equivTypedExpr</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-22"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#optimizeTypedExpr"><span class="hs-identifier">optimizeTypedExpr</span></a></span><span class="hs-special">,</span><span>
+</span><span id="line-23"></span><span> </span><span class="hs-special">)</span><span>
+</span><span id="line-24"></span><span>
+</span><span id="line-25"></span><span class="annot"><span class="hs-comment">-- | Configuration for 'hegg'-backed equality saturation over 'Expr'.</span></span><span>
+</span><span id="line-26"></span><span class="hs-keyword">data</span><span> </span><span id="OptimizeConfig"><span class="annot"><a href="DataFrame.Expression.Optimize.html#OptimizeConfig"><span class="hs-identifier hs-var">OptimizeConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span id="OptimizeConfig"><span class="annot"><a href="DataFrame.Expression.Optimize.html#OptimizeConfig"><span class="hs-identifier hs-var">OptimizeConfig</span></a></span></span><span>
+</span><span id="line-27"></span><span>    </span><span class="hs-special">{</span><span> </span><span id="ocRuleset"><span class="annot"><span class="annottext">OptimizeConfig -&gt; Ruleset
+</span><a href="DataFrame.Expression.Optimize.html#ocRuleset"><span class="hs-identifier hs-var hs-var">ocRuleset</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#Ruleset"><span class="hs-identifier hs-type">Ruleset</span></a></span><span>
+</span><span id="line-28"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Algebraic axiom set ('SoundRules' by default).</span></span><span>
+</span><span id="line-29"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="ocCost"><span class="annot"><span class="annottext">OptimizeConfig -&gt; ExprCost
+</span><a href="DataFrame.Expression.Optimize.html#ocCost"><span class="hs-identifier hs-var hs-var">ocCost</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#ExprCost"><span class="hs-identifier hs-type">ExprCost</span></a></span><span>
+</span><span id="line-30"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Extraction cost objective ('AstSize' by default).</span></span><span>
+</span><span id="line-31"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="ocMaxIters"><span class="annot"><span class="annottext">OptimizeConfig -&gt; Int
+</span><a href="DataFrame.Expression.Optimize.html#ocMaxIters"><span class="hs-identifier hs-var hs-var">ocMaxIters</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-32"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Maximum equality-saturation iterations (default 20).</span></span><span>
+</span><span id="line-33"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="ocNodeLimit"><span class="annot"><span class="annottext">OptimizeConfig -&gt; Int
+</span><a href="DataFrame.Expression.Optimize.html#ocNodeLimit"><span class="hs-identifier hs-var hs-var">ocNodeLimit</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-34"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Maximum e-nodes before stopping saturation early (default 8000).</span></span><span>
+</span><span id="line-35"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="ocMatchLimit"><span class="annot"><span class="annottext">OptimizeConfig -&gt; Int
+</span><a href="DataFrame.Expression.Optimize.html#ocMatchLimit"><span class="hs-identifier hs-var hs-var">ocMatchLimit</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-36"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Initial rule match threshold for 'BackoffScheduler' (default 1000).</span></span><span>
+</span><span id="line-37"></span><span>    </span><span class="hs-special">,</span><span> </span><span id="ocBanLength"><span class="annot"><span class="annottext">OptimizeConfig -&gt; Int
+</span><a href="DataFrame.Expression.Optimize.html#ocBanLength"><span class="hs-identifier hs-var hs-var">ocBanLength</span></a></span></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-glyph">!</span><span class="annot"><span class="hs-identifier hs-type">Int</span></span><span>
+</span><span id="line-38"></span><span>    </span><span class="annot"><span class="hs-comment">-- ^ Initial backoff ban duration in iterations (default 5).</span></span><span>
+</span><span id="line-39"></span><span>    </span><span class="hs-special">}</span><span>
+</span><span id="line-40"></span><span>    </span><span class="hs-keyword">deriving</span><span> </span><span class="hs-special">(</span><span id="local-6989586621679209911"><span id="local-6989586621679209922"><span class="annot"><span class="annottext">OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+(OptimizeConfig -&gt; OptimizeConfig -&gt; Bool)
+-&gt; (OptimizeConfig -&gt; OptimizeConfig -&gt; Bool) -&gt; Eq OptimizeConfig
+forall a. (a -&gt; a -&gt; Bool) -&gt; (a -&gt; a -&gt; Bool) -&gt; Eq a
+$c== :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+== :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+$c/= :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+/= :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var">Eq</span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679209929"><span id="local-6989586621679209940"><span id="local-6989586621679209948"><span id="local-6989586621679209952"><span id="local-6989586621679209955"><span id="local-6989586621679209958"><span id="local-6989586621679209961"><span class="annot"><span class="annottext">Eq OptimizeConfig
+Eq OptimizeConfig =&gt;
+(OptimizeConfig -&gt; OptimizeConfig -&gt; Ordering)
+-&gt; (OptimizeConfig -&gt; OptimizeConfig -&gt; Bool)
+-&gt; (OptimizeConfig -&gt; OptimizeConfig -&gt; Bool)
+-&gt; (OptimizeConfig -&gt; OptimizeConfig -&gt; Bool)
+-&gt; (OptimizeConfig -&gt; OptimizeConfig -&gt; Bool)
+-&gt; (OptimizeConfig -&gt; OptimizeConfig -&gt; OptimizeConfig)
+-&gt; (OptimizeConfig -&gt; OptimizeConfig -&gt; OptimizeConfig)
+-&gt; Ord OptimizeConfig
+OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+OptimizeConfig -&gt; OptimizeConfig -&gt; Ordering
+OptimizeConfig -&gt; OptimizeConfig -&gt; OptimizeConfig
+forall a.
+Eq a =&gt;
+(a -&gt; a -&gt; Ordering)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; Bool)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; (a -&gt; a -&gt; a)
+-&gt; Ord a
+$ccompare :: OptimizeConfig -&gt; OptimizeConfig -&gt; Ordering
+compare :: OptimizeConfig -&gt; OptimizeConfig -&gt; Ordering
+$c&lt; :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+&lt; :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+$c&lt;= :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+&lt;= :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+$c&gt; :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+&gt; :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+$c&gt;= :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+&gt;= :: OptimizeConfig -&gt; OptimizeConfig -&gt; Bool
+$cmax :: OptimizeConfig -&gt; OptimizeConfig -&gt; OptimizeConfig
+max :: OptimizeConfig -&gt; OptimizeConfig -&gt; OptimizeConfig
+$cmin :: OptimizeConfig -&gt; OptimizeConfig -&gt; OptimizeConfig
+min :: OptimizeConfig -&gt; OptimizeConfig -&gt; OptimizeConfig
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Ord</span></span></span></span></span></span></span></span></span><span class="hs-special">,</span><span> </span><span id="local-6989586621679209969"><span id="local-6989586621679209981"><span id="local-6989586621679209985"><span class="annot"><span class="annottext">Int -&gt; OptimizeConfig -&gt; ShowS
+[OptimizeConfig] -&gt; ShowS
+OptimizeConfig -&gt; String
+(Int -&gt; OptimizeConfig -&gt; ShowS)
+-&gt; (OptimizeConfig -&gt; String)
+-&gt; ([OptimizeConfig] -&gt; ShowS)
+-&gt; Show OptimizeConfig
+forall a.
+(Int -&gt; a -&gt; ShowS) -&gt; (a -&gt; String) -&gt; ([a] -&gt; ShowS) -&gt; Show a
+$cshowsPrec :: Int -&gt; OptimizeConfig -&gt; ShowS
+showsPrec :: Int -&gt; OptimizeConfig -&gt; ShowS
+$cshow :: OptimizeConfig -&gt; String
+show :: OptimizeConfig -&gt; String
+$cshowList :: [OptimizeConfig] -&gt; ShowS
+showList :: [OptimizeConfig] -&gt; ShowS
+</span><span class="hs-identifier hs-var hs-var hs-var hs-var hs-var hs-var hs-var hs-var">Show</span></span></span></span></span><span class="hs-special">)</span><span>
+</span><span id="line-41"></span><span>
+</span><span id="line-42"></span><span class="annot"><span class="hs-comment">-- | Default semantics-preserving configuration ('SoundRules' + 'AstSize').</span></span><span>
+</span><span id="line-43"></span><span class="annot"><a href="DataFrame.Expression.Optimize.html#defaultOptimizeConfig"><span class="hs-identifier hs-type">defaultOptimizeConfig</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Expression.Optimize.html#OptimizeConfig"><span class="hs-identifier hs-type">OptimizeConfig</span></a></span><span>
+</span><span id="line-44"></span><span id="defaultOptimizeConfig"><span class="annot"><span class="annottext">defaultOptimizeConfig :: OptimizeConfig
+</span><a href="DataFrame.Expression.Optimize.html#defaultOptimizeConfig"><span class="hs-identifier hs-var hs-var">defaultOptimizeConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-45"></span><span>    </span><span class="annot"><a href="DataFrame.Expression.Optimize.html#OptimizeConfig"><span class="hs-identifier hs-type">OptimizeConfig</span></a></span><span>
+</span><span id="line-46"></span><span>        </span><span class="hs-special">{</span><span> </span><span class="annot"><span class="annottext">ocRuleset :: Ruleset
+</span><a href="DataFrame.Expression.Optimize.html#ocRuleset"><span class="hs-identifier hs-var">ocRuleset</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Ruleset
+</span><a href="DataFrame.Internal.Expression.EGraph.html#SoundRules"><span class="hs-identifier hs-var">SoundRules</span></a></span><span>
+</span><span id="line-47"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">ocCost :: ExprCost
+</span><a href="DataFrame.Expression.Optimize.html#ocCost"><span class="hs-identifier hs-var">ocCost</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">ExprCost
+</span><a href="DataFrame.Internal.Expression.EGraph.html#AstSize"><span class="hs-identifier hs-var">AstSize</span></a></span><span>
+</span><span id="line-48"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">ocMaxIters :: Int
+</span><a href="DataFrame.Expression.Optimize.html#ocMaxIters"><span class="hs-identifier hs-var">ocMaxIters</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">20</span></span><span>
+</span><span id="line-49"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">ocNodeLimit :: Int
+</span><a href="DataFrame.Expression.Optimize.html#ocNodeLimit"><span class="hs-identifier hs-var">ocNodeLimit</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">8000</span></span><span>
+</span><span id="line-50"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">ocMatchLimit :: Int
+</span><a href="DataFrame.Expression.Optimize.html#ocMatchLimit"><span class="hs-identifier hs-var">ocMatchLimit</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">1000</span></span><span>
+</span><span id="line-51"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">ocBanLength :: Int
+</span><a href="DataFrame.Expression.Optimize.html#ocBanLength"><span class="hs-identifier hs-var">ocBanLength</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">Int
+</span><span class="hs-number">5</span></span><span>
+</span><span id="line-52"></span><span>        </span><span class="hs-special">}</span><span>
+</span><span id="line-53"></span><span>
+</span><span id="line-54"></span><span class="annot"><span class="hs-comment">-- | Real-field configuration ('FastMathRules') for finite numeric pipelines.</span></span><span>
+</span><span id="line-55"></span><span class="annot"><a href="DataFrame.Expression.Optimize.html#fastMathOptimizeConfig"><span class="hs-identifier hs-type">fastMathOptimizeConfig</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Expression.Optimize.html#OptimizeConfig"><span class="hs-identifier hs-type">OptimizeConfig</span></a></span><span>
+</span><span id="line-56"></span><span id="fastMathOptimizeConfig"><span class="annot"><span class="annottext">fastMathOptimizeConfig :: OptimizeConfig
+</span><a href="DataFrame.Expression.Optimize.html#fastMathOptimizeConfig"><span class="hs-identifier hs-var hs-var">fastMathOptimizeConfig</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="DataFrame.Expression.Optimize.html#defaultOptimizeConfig"><span class="hs-identifier hs-var">defaultOptimizeConfig</span></a></span><span class="hs-special">{</span><span class="annot"><a href="DataFrame.Expression.Optimize.html#ocRuleset"><span class="hs-identifier hs-var">ocRuleset</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#FastMathRules"><span class="hs-identifier hs-type">FastMathRules</span></a></span><span class="hs-special">}</span><span>
+</span><span id="line-57"></span><span>
+</span><span id="line-58"></span><span class="annot"><a href="DataFrame.Expression.Optimize.html#toParams"><span class="hs-identifier hs-type">toParams</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="annot"><a href="DataFrame.Expression.Optimize.html#OptimizeConfig"><span class="hs-identifier hs-type">OptimizeConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#OptimizeParams"><span class="hs-identifier hs-type">OptimizeParams</span></a></span><span>
+</span><span id="line-59"></span><span id="toParams"><span class="annot"><span class="annottext">toParams :: OptimizeConfig -&gt; OptimizeParams
+</span><a href="DataFrame.Expression.Optimize.html#toParams"><span class="hs-identifier hs-var hs-var">toParams</span></a></span></span><span> </span><span id="local-6989586621679209991"><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="#local-6989586621679209991"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-60"></span><span>    </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#OptimizeParams"><span class="hs-identifier hs-type">OptimizeParams</span></a></span><span>
+</span><span id="line-61"></span><span>        </span><span class="hs-special">{</span><span> </span><span class="annot"><span class="annottext">opRuleset :: Ruleset
+</span><a href="DataFrame.Internal.Expression.EGraph.html#opRuleset"><span class="hs-identifier hs-var">opRuleset</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">OptimizeConfig -&gt; Ruleset
+</span><a href="DataFrame.Expression.Optimize.html#ocRuleset"><span class="hs-identifier hs-var">ocRuleset</span></a></span><span> </span><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="#local-6989586621679209991"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-62"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">opCost :: ExprCost
+</span><a href="DataFrame.Internal.Expression.EGraph.html#opCost"><span class="hs-identifier hs-var">opCost</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">OptimizeConfig -&gt; ExprCost
+</span><a href="DataFrame.Expression.Optimize.html#ocCost"><span class="hs-identifier hs-var">ocCost</span></a></span><span> </span><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="#local-6989586621679209991"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-63"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">opMaxIters :: Int
+</span><a href="DataFrame.Internal.Expression.EGraph.html#opMaxIters"><span class="hs-identifier hs-var">opMaxIters</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">OptimizeConfig -&gt; Int
+</span><a href="DataFrame.Expression.Optimize.html#ocMaxIters"><span class="hs-identifier hs-var">ocMaxIters</span></a></span><span> </span><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="#local-6989586621679209991"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-64"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">opNodeLimit :: Int
+</span><a href="DataFrame.Internal.Expression.EGraph.html#opNodeLimit"><span class="hs-identifier hs-var">opNodeLimit</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">OptimizeConfig -&gt; Int
+</span><a href="DataFrame.Expression.Optimize.html#ocNodeLimit"><span class="hs-identifier hs-var">ocNodeLimit</span></a></span><span> </span><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="#local-6989586621679209991"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-65"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">opMatchLimit :: Int
+</span><a href="DataFrame.Internal.Expression.EGraph.html#opMatchLimit"><span class="hs-identifier hs-var">opMatchLimit</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">OptimizeConfig -&gt; Int
+</span><a href="DataFrame.Expression.Optimize.html#ocMatchLimit"><span class="hs-identifier hs-var">ocMatchLimit</span></a></span><span> </span><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="#local-6989586621679209991"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-66"></span><span>        </span><span class="hs-special">,</span><span> </span><span class="annot"><span class="annottext">opBanLength :: Int
+</span><a href="DataFrame.Internal.Expression.EGraph.html#opBanLength"><span class="hs-identifier hs-var">opBanLength</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">OptimizeConfig -&gt; Int
+</span><a href="DataFrame.Expression.Optimize.html#ocBanLength"><span class="hs-identifier hs-var">ocBanLength</span></a></span><span> </span><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="#local-6989586621679209991"><span class="hs-identifier hs-var">cfg</span></a></span><span>
+</span><span id="line-67"></span><span>        </span><span class="hs-special">}</span><span>
+</span><span id="line-68"></span><span>
+</span><span id="line-69"></span><span class="annot"><span class="hs-comment">-- | Simplify and optimize an expression using 'defaultOptimizeConfig'.</span></span><span>
+</span><span id="line-70"></span><span id="local-6989586621679209874"><span class="annot"><a href="DataFrame.Expression.Optimize.html#optimizeExpr"><span class="hs-identifier hs-type">optimizeExpr</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679209874"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679209874"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679209874"><span class="hs-identifier hs-type">a</span></a></span></span><span>
+</span><span id="line-71"></span><span id="optimizeExpr"><span class="annot"><span class="annottext">optimizeExpr :: forall a. Columnable a =&gt; Expr a -&gt; Expr a
+</span><a href="DataFrame.Expression.Optimize.html#optimizeExpr"><span class="hs-identifier hs-var hs-var">optimizeExpr</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">OptimizeConfig -&gt; Expr a -&gt; Expr a
+forall a. Columnable a =&gt; OptimizeConfig -&gt; Expr a -&gt; Expr a
+</span><a href="DataFrame.Expression.Optimize.html#optimizeExprWith"><span class="hs-identifier hs-var">optimizeExprWith</span></a></span><span> </span><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="DataFrame.Expression.Optimize.html#defaultOptimizeConfig"><span class="hs-identifier hs-var">defaultOptimizeConfig</span></a></span><span>
+</span><span id="line-72"></span><span>
+</span><span id="line-73"></span><span class="annot"><span class="hs-comment">-- | Optimize an expression under a custom 'OptimizeConfig'.</span></span><span>
+</span><span id="line-74"></span><span id="local-6989586621679209878"><span class="annot"><a href="DataFrame.Expression.Optimize.html#optimizeExprWith"><span class="hs-identifier hs-type">optimizeExprWith</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679209878"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Expression.Optimize.html#OptimizeConfig"><span class="hs-identifier hs-type">OptimizeConfig</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679209878"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679209878"><span class="hs-identifier hs-type">a</span></a></span></span><span>
+</span><span id="line-75"></span><span id="optimizeExprWith"><span class="annot"><span class="annottext">optimizeExprWith :: forall a. Columnable a =&gt; OptimizeConfig -&gt; Expr a -&gt; Expr a
+</span><a href="DataFrame.Expression.Optimize.html#optimizeExprWith"><span class="hs-identifier hs-var hs-var">optimizeExprWith</span></a></span></span><span> </span><span id="local-6989586621679210003"><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="#local-6989586621679210003"><span class="hs-identifier hs-var">cfg</span></a></span></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><span class="annottext">OptimizeParams -&gt; Expr a -&gt; Expr a
+forall a. Columnable a =&gt; OptimizeParams -&gt; Expr a -&gt; Expr a
+</span><a href="DataFrame.Internal.Expression.EGraph.html#optimizeTypedExpr"><span class="hs-identifier hs-var">optimizeTypedExpr</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">OptimizeConfig -&gt; OptimizeParams
+</span><a href="DataFrame.Expression.Optimize.html#toParams"><span class="hs-identifier hs-var">toParams</span></a></span><span> </span><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="#local-6989586621679210003"><span class="hs-identifier hs-var">cfg</span></a></span><span class="hs-special">)</span><span>
+</span><span id="line-76"></span><span>
+</span><span id="line-77"></span><span class="annot"><span class="hs-comment">-- | Test whether two expressions prove equivalent under the given 'Ruleset'.</span></span><span>
+</span><span id="line-78"></span><span id="local-6989586621679209881"><span class="annot"><a href="DataFrame.Expression.Optimize.html#equivExpr"><span class="hs-identifier hs-type">equivExpr</span></a></span><span> </span><span class="hs-glyph">::</span><span> </span><span class="hs-special">(</span><span class="annot"><span class="hs-identifier hs-type">Columnable</span></span><span> </span><span class="annot"><a href="#local-6989586621679209881"><span class="hs-identifier hs-type">a</span></a></span><span class="hs-special">)</span><span> </span><span class="hs-glyph">=&gt;</span><span> </span><span class="annot"><a href="DataFrame.Internal.Expression.EGraph.html#Ruleset"><span class="hs-identifier hs-type">Ruleset</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679209881"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Expr</span></span><span> </span><span class="annot"><a href="#local-6989586621679209881"><span class="hs-identifier hs-type">a</span></a></span><span> </span><span class="hs-glyph">-&gt;</span><span> </span><span class="annot"><span class="hs-identifier hs-type">Bool</span></span></span><span>
+</span><span id="line-79"></span><span id="equivExpr"><span class="annot"><span class="annottext">equivExpr :: forall a. Columnable a =&gt; Ruleset -&gt; Expr a -&gt; Expr a -&gt; Bool
+</span><a href="DataFrame.Expression.Optimize.html#equivExpr"><span class="hs-identifier hs-var hs-var">equivExpr</span></a></span></span><span> </span><span id="local-6989586621679210008"><span class="annot"><span class="annottext">Ruleset
+</span><a href="#local-6989586621679210008"><span class="hs-identifier hs-var">rules</span></a></span></span><span> </span><span class="hs-glyph">=</span><span>
+</span><span id="line-80"></span><span>    </span><span class="annot"><span class="annottext">OptimizeParams -&gt; Expr a -&gt; Expr a -&gt; Bool
+forall a. Typeable a =&gt; OptimizeParams -&gt; Expr a -&gt; Expr a -&gt; Bool
+</span><a href="DataFrame.Internal.Expression.EGraph.html#equivTypedExpr"><span class="hs-identifier hs-var">equivTypedExpr</span></a></span><span> </span><span class="hs-special">(</span><span class="annot"><span class="annottext">OptimizeConfig -&gt; OptimizeParams
+</span><a href="DataFrame.Expression.Optimize.html#toParams"><span class="hs-identifier hs-var">toParams</span></a></span><span> </span><span class="annot"><span class="annottext">OptimizeConfig
+</span><a href="DataFrame.Expression.Optimize.html#defaultOptimizeConfig"><span class="hs-identifier hs-var">defaultOptimizeConfig</span></a></span><span class="hs-special">{</span><span class="annot"><a href="DataFrame.Expression.Optimize.html#ocRuleset"><span class="hs-identifier hs-var">ocRuleset</span></a></span><span> </span><span class="hs-glyph">=</span><span> </span><span class="annot"><a href="#local-6989586621679210008"><span class="hs-identifier hs-type">rules</span></a></span><span class="hs-special">}</span><span class="hs-special">)</span><span>
+</span><span id="line-81"></span></pre></body></html>
