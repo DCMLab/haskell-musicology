@@ -13,12 +13,10 @@ import Data.Maybe (fromMaybe)
 import Data.Ratio (denominator, numerator)
 import Data.Text qualified as T
 import Data.Text.IO qualified as T
-import DataFrame ((|>))
-import DataFrame qualified as D
-import DataFrame.Functions qualified as F
-import DataFrame.Typed (SchemaOptions (nameTransform))
-import DataFrame.Typed qualified as DT
-import DataFrame.Typed.IO.CSV qualified as DT
+import DataFrame.Typed.Base ((|>))
+import DataFrame.Typed.Base qualified as DT
+import DataFrame.Typed.Functions qualified as TF
+import DataFrame.Typed.TH.Records qualified as DT
 import Options.Applicative
 import Options.Applicative (ParserInfo)
 import System.IO (hPrint, stderr)
@@ -71,14 +69,12 @@ main = do
         spines <- getKernSpines tokens
         kernSpines <- traverse parseKernSpine spines
         (notes, warnings) <- unzip <$> traverse getKernNotes kernSpines
-        let df = DT.fromRecordsTyped $ concat notes
+        let df = DT.fromRecords $ concat notes
             out =
               df
-                |> DT.sortBy [DT.Asc $ DT.col @"Onset"]
-                |> DT.applyColumn @"Onset" showRatio
-                |> DT.applyColumn @"Duration" showRatio
-                |> DT.thaw
-                |> D.toSeparated (sep options)
+                |> DT.sortBy [TF.asc $ TF.col @"Onset"]
+                |> DT.applyMany @'["Onset", "Duration"] showRatio
+                |> DT.toSeparated (sep options)
         pure (out, concat $ toList <$> warnings)
   case result of
     Left err -> T.hPutStrLn stderr err
